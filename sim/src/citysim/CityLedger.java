@@ -24,6 +24,7 @@ public class CityLedger {
         public int starvedCycles = 0;      // 连续拿不到预算的周期数（死锁警告）
         public boolean paused = false;     // 硬事件暂停（进度保留）
         public boolean atCheckpoint = false; // 刚到达分期验收点（换档只在此刻允许，Kimi #18）
+        public int targetId = -1, targetLevel = 1;
 
         Project(BuildingKind kind, int n, double requiredHours) {
             this.kind = kind; this.n = n; this.requiredHours = requiredHours;
@@ -39,6 +40,7 @@ public class CityLedger {
     }
 
     public final CityConfig config;
+    public final CityEconomy economy = new CityEconomy();
     public final Random random;
 
     public int dayCount = 1;
@@ -48,8 +50,9 @@ public class CityLedger {
     /** Derived from the world campaign ledger, including the local garrison. */
     int militaryDuty;
     int troopsAway;
+    public int transportDuty;
 
-    public int workforce() { return Math.max(0, population - militaryDuty); }
+    public int workforce() { return Math.max(0, population - militaryDuty - transportDuty); }
     public int mouthsAtHome() { return Math.max(0, population - troopsAway); }
 
     void assignMilitary(int standing, int garrison, boolean abroad) {
@@ -79,11 +82,49 @@ public class CityLedger {
         stone -= BUILD_STONE;
         return true;
     }
+    boolean payBuildingMaterials(BuildingKind kind) {
+        return economy.enabled ? economy.pay(this,kind) : payBuildingMaterials();
+    }
+    public void enableEconomy() { economy.enable(this); }
+    public boolean requestBuilding(BuildingKind kind,int target) {
+        if(!economy.enabled || activeProject!=null || !BuildingDefinitions.exists(kind) || kind==BuildingKind.PORT)return false;
+        var p=new Project(kind,1,target>=0?40:kind.buildHours(config));
+        if(target>=0) {
+            var entry=buildings.stream().filter(b->b.id==target && b.kind==kind && b.state==BuildingEntry.State.ACTIVE).findFirst().orElse(null);
+            if(entry==null||entry.level>=BuildingDefinitions.get(kind).maxLevel())return false;
+            p.targetId=target;p.targetLevel=entry.level+1;
+        }
+        activeProject=p;chronicle.log(dayCount,kind.displayName+(target>=0?"升级":"建设")+"已入队");return true;
+    }
+    public void addStone(double amount) {
+        if(economy.enabled){economy.credit(Stockpile.stacks(CityEconomy.STONE,(long)Math.ceil(amount),64),0);economy.refresh(this);}
+        else stone+=amount;
+    }
+    public boolean takeStone(int amount) {
+        if(!economy.enabled){if(stone<amount)return false;stone-=amount;return true;}
+        boolean ok=economy.stock.take(CityEconomy.STONE,amount);economy.refresh(this);return ok;
+    }
+    public void addTimber(double amount) {
+        if(economy.enabled){economy.credit(Stockpile.stacks("minecraft:oak_planks",(long)Math.ceil(amount),64),0);economy.refresh(this);}
+        else timber+=amount;
+    }
+    public boolean takeTimber(int amount) {
+        if(!economy.enabled){if(timber<amount)return false;timber-=amount;return true;}
+        boolean ok=economy.stock.take(economy.plankTypes(),amount);economy.refresh(this);return ok;
+    }
+    public void addFood(double points) {
+        if(economy.enabled){economy.addFood(points);economy.refresh(this);}else foodPoints+=points;
+    }
+    public double consumeFood(double points) {
+        if(economy.enabled){double n=economy.consumeFood(points);economy.refresh(this);return n;}
+        double n=Math.min(foodPoints,points);foodPoints-=n;return n;
+    }
 
     public boolean quarryActive() { return quarryLocated && quarryWork >= QUARRY_HOURS; }
 
     /** Production spends labor left after subsistence and operations. Stockpiles are bounded. */
     public double runIndustry(double budget) {
+        if(economy.enabled)return economy.runIndustry(this,budget);
         double left = Math.max(0, Math.min(INDUSTRY_HOUR_LIMIT, budget));
         double available = left;
         if (portLocated && !portActive() && timber >= PORT_TIMBER && stone >= PORT_STONE) {
@@ -194,6 +235,18 @@ public class CityLedger {
             if ((b.state == BuildingEntry.State.ACTIVE || b.state == BuildingEntry.State.STOPPED) && !placed.test(b.id)) {
                 b.state = BuildingEntry.State.UNDER_CONSTRUCTION;
                 b.stoppedSince = -1;
+            }
+        }
+    }
+
+    /** V1 projection mode: funded buildings operate independently of world placement.
+     * UNDER_CONSTRUCTION entries are already paid orders, not unfinished labor. */
+    public void allowVirtualBuildings() {
+        config.deferBuildingActivation = false;
+        for (BuildingEntry building : buildings) {
+            if (building.state == BuildingEntry.State.UNDER_CONSTRUCTION) {
+                building.state = BuildingEntry.State.ACTIVE;
+                building.stoppedSince = -1;
             }
         }
     }

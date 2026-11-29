@@ -23,14 +23,15 @@ public final class CityMapSnapshot {
         static Point at(BlockPos pos) { return new Point(pos.getX(), pos.getZ()); }
         static Point chunk(long key) { return new Point(CityData.xOf(key), CityData.zOf(key)); }
     }
-    public record Building(int id, String kind, int x, int z) {}
+    public record Building(int id, String kind, int x, int z, String sync, int level, int beds, int storage, double defense) {}
     public record Plot(int id, int x, int z, int width, int depth) {}
-    public record Project(String kind, double paidHours, double requiredHours, boolean paused) {}
+    public record Project(String kind, double paidHours, double requiredHours, boolean paused, int targetId, int targetLevel) {}
     public record City(int id, int nationId, String nationName, boolean capital, int foundedFrom, Point hall, boolean missing,
                        int pop, int beds, int pendingBeds, int pendingBuildings, long cycle, double food,
                        double wood, double stone, Point quarrySite, double quarry, int[] forestChunk,
                        boolean forestScanComplete, String siteStatus, String portStatus, Project project, List<Point> chunks,
-                       List<Point> roads, List<Building> buildings, List<Plot> plots, CityNeedsReport needs, CityTrade.AccountView trade) {}
+                       List<Point> roads, List<Building> buildings, List<Plot> plots, CityNeedsReport needs, CityTrade.AccountView trade,
+                       citysim.CityEconomy.View economy) {}
     public record Expedition(int nation, CityNations.Journey journey) {}
     public record State(String mode, boolean present, boolean editable, String world, long cycles, int speed,
                         double effective, boolean gamePaused, boolean unlimited, int limit, String layer,
@@ -78,25 +79,30 @@ public final class CityMapSnapshot {
         var land = city.land;
         List<Building> buildings = new ArrayList<>();
         for (var entry : ledger.buildings) {
-            BlockPos anchor = city.buildingAnchor(entry.id);
-            if (anchor != null) buildings.add(new Building(entry.id, entry.kind.name(), anchor.getX(), anchor.getZ()));
+            BlockPos anchor = land.mapBuilding(city, entry);
+            if (anchor != null && entry.state != citysim.BuildingEntry.State.RUIN)
+                buildings.add(new Building(entry.id, entry.kind.name(), anchor.getX(), anchor.getZ(), land.syncStatus(city, entry),entry.level,entry.bedCount,
+                        entry.kind==citysim.BuildingKind.WAREHOUSE?54*entry.level:0,
+                        citysim.BuildingDefinitions.exists(entry.kind)?citysim.BuildingDefinitions.get(entry.kind).defense()*entry.level:0));
         }
-        List<Plot> plots = land.mapPlots().entrySet().stream().map(entry -> {
+        var allPlots = new java.util.LinkedHashMap<>(land.mapVirtualPlots());
+        allPlots.putAll(land.mapPlots());
+        List<Plot> plots = allPlots.entrySet().stream().map(entry -> {
             var rect = entry.getValue();
             return new Plot(entry.getKey(), rect.x(), rect.z(), rect.width(), rect.depth());
         }).toList();
         var active = ledger.activeProject;
-        Project project = active == null ? null : new Project(active.kind.name(), active.paidHours, active.requiredHours, active.paused);
+        Project project = active == null ? null : new Project(active.kind.name(), active.paidHours, active.requiredHours, active.paused,active.targetId,active.targetLevel);
         Point forest = Point.chunk(land.mapForest());
         int[] forestChunk = ledger.forestAvailable ? new int[]{forest.x(), forest.z()} : null;
         return new City(city.id, city.nationId(), registry.nations().name(city.nationId()),
                 registry.nations().capital(city.nationId()) == city.id, city.foundedFrom(),
-                Point.at(city.townHallPos()), land.hallMissing, ledger.population, ledger.totalBeds(), ledger.pendingBeds(),
-                ledger.pendingBuildings(), ledger.cycleCount, ledger.foodPoints, ledger.timber, ledger.stone,
+                Point.at(city.townHallPos()), land.hallMissing, ledger.population, ledger.totalBeds(), land.pendingSyncBeds(city),
+                land.pendingSync(city), ledger.cycleCount, ledger.foodPoints, ledger.timber, ledger.stone,
                 land.mapQuarry() == null ? null : Point.at(land.mapQuarry()), ledger.quarryWork, forestChunk, land.forestScanComplete(),
                 CitySimTicker.siteStatus(server, city), land.portStatus(), project, land.chunks.stream().map(Point::chunk).toList(),
                 land.mapRoads().stream().map(Point::at).toList(), List.copyOf(buildings), plots, CityNeedsReport.read(ledger),
-                registry.trade().view(city, registry.worldCycle()));
+                registry.trade().view(city, registry.worldCycle()),ledger.economy.enabled?ledger.economy.view(ledger):null);
     }
 
     public static List<Tile> terrain(WorldChunk chunk) {

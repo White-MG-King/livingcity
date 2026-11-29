@@ -51,6 +51,11 @@ public final class CitySimTicker {
             city.land.surveyNext(server.getOverworld(),city);
         }
         var cities = List.copyOf(registry.cities());
+        for(var city:cities)com.livingcity.warehouse.CityRecipes.apply(server.getOverworld(),city);
+        if(server.getTicks()%2==0) {
+            var city=cities.get(Math.floorMod(server.getTicks()/2,cities.size()));
+            city.warehouse.tick(server.getOverworld(),city);
+        }
         registry.construction().tick(server.getOverworld(), registry, clock.speed() != 0,
                 server.getTickTime() < registry.rules().map().guardMs());
         if (clock.speed() != 0) {
@@ -58,6 +63,7 @@ public final class CitySimTicker {
             // when every funded order is waiting for its first timber and stone.
             var city = cities.get(work.nextResource(cities.size()));
             city.land.tickResources(server.getOverworld(), city);
+            city.land.tickVirtual(server.getOverworld(), city);
         }
         if (server.getTickTime() < registry.rules().map().guardMs()) {
             var world = server.getOverworld();
@@ -109,7 +115,7 @@ public final class CitySimTicker {
     public static String siteStatus(MinecraftServer server, CityData city) {
         String remote = com.livingcity.data.CityRegistry.get(server).construction().cityStatus(city.id);
         if (!remote.isEmpty()) return remote + " · " + city.land.siteStatus();
-        if (city.harness().city.pendingBuildings() > 0) {
+        if (city.land.pendingSync(city) > 0) {
             if (CityData.get(server).clock().speed() == 0) return "城市时钟已暂停";
             if (server.getTickTime() >= com.livingcity.data.CityRegistry.get(server).rules().map().guardMs()) {
                 return String.format(Locale.ROOT, "服务器每刻 %.1f 毫秒 · 暂缓施工", server.getTickTime());
@@ -121,6 +127,7 @@ public final class CitySimTicker {
     private static void advanceCycle(MinecraftServer server, CityData data) {
         List<String> echo = CitySensorBus.drainAndApply(data.harness(), data, server.getOverworld());
         data.harness().run(1);
+        data.land.tickVirtual(server.getOverworld(), data);
         data.harness().materializeUpTo(MaterializationManager.ENTITY_CAP);
 
         for (String line : echo) {

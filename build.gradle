@@ -55,6 +55,10 @@ sourceSets {
 		compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
 		runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
 	}
+	offlineTest {
+		compileClasspath += sourceSets.offline.output + sourceSets.offline.compileClasspath
+		runtimeClasspath += sourceSets.offline.output + sourceSets.offline.runtimeClasspath
+	}
 }
 
 dependencies {
@@ -135,6 +139,18 @@ tasks.named('ledgerSaveTest', JavaExec) {
     dependsOn offlineAgent
     jvmArgumentProviders.add(namedMinecraftAccess)
 }
+
+tasks.register('offlineEconomyTest', JavaExec) {
+    group = 'verification'
+    description = 'Verify land freight, carrier payments, escrow and warehouse delivery checkpoints'
+    dependsOn offlineTestClasses, offlineAgent
+    classpath = sourceSets.offlineTest.runtimeClasspath
+    mainClass = 'com.livingcity.offline.EconomyTest'
+    jvmArgumentProviders.add(namedMinecraftAccess)
+    jvmArgs '-Dfile.encoding=UTF-8'
+    maxHeapSize = '384m'
+}
+tasks.named('check') { dependsOn 'offlineEconomyTest' }
 
 def offlineMapPort = providers.gradleProperty('offlinePort').map { Integer.parseInt(it) }.getOrElse(8766)
 tasks.register('offlineCity', JavaExec) {

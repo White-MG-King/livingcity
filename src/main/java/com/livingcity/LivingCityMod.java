@@ -36,6 +36,7 @@ public class LivingCityMod implements ModInitializer {
 	@Override
 	public void onInitialize() {
 		LivingCityBlocks.register();
+		com.livingcity.warehouse.WarehouseScreens.register();
 		HourglassItem.register();
 		com.livingcity.item.CityHandbook.register();
 		com.livingcity.item.CityInspector.register();
@@ -43,6 +44,10 @@ public class LivingCityMod implements ModInitializer {
 		LivingCityEntities.register();
 		CityCommand.register();
 		CitySimTicker.register();
+		net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.END_DATA_PACK_RELOAD.register((server,manager,success)->{
+			if(success)com.livingcity.warehouse.CityRecipes.invalidate(server);
+		});
+		net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(com.livingcity.warehouse.CityRecipes::invalidate);
 		CityMapTerrain.register();
 		net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents.AFTER.register((world,player,pos,state,blockEntity)->{
 			if (state.getBlock() instanceof net.minecraft.block.BedBlock || state.isOf(net.minecraft.block.Blocks.DIRT_PATH)) {

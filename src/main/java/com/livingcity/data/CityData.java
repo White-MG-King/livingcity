@@ -32,6 +32,7 @@ public class CityData extends PersistentState {
 	int nationId;
 	int foundedFrom;
 	public final CityLand land = new CityLand();
+	public final com.livingcity.warehouse.CityWarehouse warehouse = new com.livingcity.warehouse.CityWarehouse();
 	public final java.util.Queue<com.livingcity.sensor.CitySensorBus.Input> pending = new java.util.ArrayDeque<>();
 
 	public Collection<BlockPos> anchors() { return Collections.unmodifiableCollection(buildingAnchors.values()); }
@@ -86,7 +87,8 @@ public class CityData extends PersistentState {
 	public void foundCity(BlockPos pos) {
 		this.townHallPos = pos.toImmutable();
 		harness().city.config.requireBuildingMaterials = true;
-		harness().city.requireBuildingPlacement(buildingAnchors::containsKey);
+		harness().city.allowVirtualBuildings();
+		harness().city.enableEconomy();
 		this.markDirty();
 	}
 
@@ -213,7 +215,7 @@ public class CityData extends PersistentState {
 		return this.buildingAnchors.get(buildingId);
 	}
 
-	void removeBuildingAnchor(int buildingId) {
+	public void removeBuildingAnchor(int buildingId) {
 		this.buildingAnchors.remove(buildingId);
 		this.citizenHomes.values().removeIf(home -> home == buildingId);
 		this.markDirty();
@@ -317,6 +319,7 @@ public class CityData extends PersistentState {
 		clockNbt.putInt("remainder", clock.remainder());
 		nbt.put("simulationClock", clockNbt);
 		land.write(nbt);
+		warehouse.write(nbt);
 		net.minecraft.nbt.NbtList queue = new net.minecraft.nbt.NbtList();
 		for (var input : pending) queue.add(input.save());
 		nbt.put("pending",queue);
@@ -388,6 +391,7 @@ public class CityData extends PersistentState {
 			data.foundedFrom = nbt.getInt("foundedFrom");
 		}
 		data.land.read(nbt, data);
+		data.warehouse.read(nbt);
 		for (var tag : nbt.getList("pending",10)) data.pending.add(com.livingcity.sensor.CitySensorBus.Input.read((NbtCompound)tag));
 		return data;
 	}

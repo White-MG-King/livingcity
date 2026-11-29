@@ -233,6 +233,11 @@ public final class OfflineServer {
             case "found" -> world.found(bound(body, "x", -1875000, 1875000), bound(body, "z", -1875000, 1875000));
             case "port" -> world.buildPort(new citysim.SeaLanes.Cell(
                     bound(body, "x", -7500000, 7500000), bound(body, "z", -7500000, 7500000)));
+            case "building" -> {
+                if(!world.buildingAction(bound(body,"city",1,Integer.MAX_VALUE),body.get("kind").getAsString(),
+                        citysim.BuildingKind.valueOf(body.get("buildingKind").getAsString()),body.has("id")?bound(body,"id",1,Integer.MAX_VALUE):-1))
+                    throw new IllegalArgumentException("已有工程进行中、建筑不存在或已到最高等级");
+            }
             case "speed" -> {
                 int next = bound(body, "speed", 0, FAST);
                 if (!SPEEDS.contains(next)) throw new IllegalArgumentException("不支持该倍率");

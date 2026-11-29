@@ -42,6 +42,8 @@ public final class CityLedgerSaveTest {
         CityRegistryTest.run();
         com.livingcity.sensor.CityWorkRotationTest.run();
         testBlueprintFloor();
+        CityEconomySaveTest.run();
+        CityVirtualBuildingsTest.run();
         com.livingcity.web.TerrainAtlasTest.run();
         var tradeLedger = new citysim.CityLedger(9, new citysim.CityConfig());
         tradeLedger.portLocated = true;

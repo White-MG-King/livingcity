@@ -14,6 +14,7 @@ public class BuildingEntry {
 
     /** 床数挂靠住宅条目（用户裁决 #8）：全城总床数 = Σ bed_count。 */
     public int bedCount = 0;
+    public int level = 1;
 
     /** 建成时刻（周期号），寿命窗摊销用。 */
     public long builtAtCycle = 0;

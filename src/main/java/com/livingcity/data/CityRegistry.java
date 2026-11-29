@@ -27,7 +27,7 @@ import net.minecraft.world.biome.Biome;
 
 /** All overworld cities and their exclusive chunk ownership are serialized together. */
 public final class CityRegistry extends PersistentState {
-    public static final int SAVE_VERSION = 8;
+    public static final int SAVE_VERSION = 10;
     private final TreeMap<Integer, CityData> cities = new TreeMap<>();
     private final Map<Long, CityData> owners = new HashMap<>();
     private final Map<Long, RegistryEntry<Biome>> perimeterBiomes = new HashMap<>();
@@ -56,6 +56,7 @@ public final class CityRegistry extends PersistentState {
     public CityTrade trade() { return trade; }
     public long worldCycle() { return worldCycle; }
     public WarSimulation.View warView() { return war.view(); }
+    public boolean hostile(int a,int b){return war.hostile(a,b);}
 
     public void advanceWorldCycle() {
         worldCycle++;

@@ -22,6 +22,7 @@ public class PlannerCycle {
 
     public static void step(CityLedger city) {
         CityConfig c = city.config;
+        city.economy.refresh(city);
         city.cycleCount++;
 
         // 事件通道推进（V1 桩：严冬；M3 接完整事件发生器）
@@ -56,7 +57,10 @@ public class PlannerCycle {
         Budget b = allocate(city, snap, neededPlazas);
 
         // ---- 4 生产结算：产出 = f(实际拨付工时)，物资缺口预留优先 ----
-        city.foodPoints += (b.farmHours + b.surplusHours) * c.pointsPerWorkHour * snap.farmEff;
+        if(city.economy.enabled) {
+            b.farmHours=city.economy.produceFood(city,b.farmHours,snap.farmEff);
+            b.surplusHours=0;
+        } else city.foodPoints += (b.farmHours + b.surplusHours) * c.pointsPerWorkHour * snap.farmEff;
 
         // ---- 5 消费结算：维持费单扣（每栋每周期一笔，已在 3b 按工时口径实扣）；
         //      饱食度制口粮在日终统一结算（dailySettlement） ----
@@ -67,6 +71,7 @@ public class PlannerCycle {
         // ---- 7 验收与解锁：分期验收→交付；≥0.8 入队 ----
         payConstruction(city, b.buildHours);
         checkUnlocks(city);
+        city.economy.resize(city,0);
 
         // ---- 8 记账入工时账 ----
         city.totalLaborProduced += b.labor;
@@ -145,8 +150,9 @@ public class PlannerCycle {
     }
 
     static void startProject(CityLedger city, MeansSelection.Candidate winner) {
-        double perUnit = winner.kind.buildHours(city.config);
+        double perUnit = winner.targetId>=0 ? 40 : winner.kind.buildHours(city.config);
         city.activeProject = new CityLedger.Project(winner.kind, winner.n, winner.n * perUnit);
+        city.activeProject.targetId=winner.targetId;city.activeProject.targetLevel=winner.targetLevel;
         city.chronicle.log(city.dayCount, winner.kind.displayName + "开工 ×" + winner.n);
     }
 
@@ -171,6 +177,7 @@ public class PlannerCycle {
 
         // a. 保底：口粮工时 + 最低光照（保底不关停）
         b.farmHours = Math.min(b.labor, snap.farmHoursNeeded + c.minLightHours);
+        if(city.economy.enabled && city.foodPoints>=2*snap.dailyNeedPoints)b.farmHours=0;
         double remaining = b.labor - b.farmHours;
 
         // b. 既有运营 + 救援；S = max(0, L − O实际 − B实际)，不足按 精神→社交→卫生→安全 逆序逐级停摆
@@ -217,7 +224,7 @@ public class PlannerCycle {
 
         double s = Math.max(0, remaining - b.opsHours);
 
-        if (snap.hardLayer != LayerId.FOOD) {
+        if (snap.hardLayer != LayerId.FOOD || city.economy.enabled && city.activeProject!=null && city.activeProject.kind==BuildingKind.WAREHOUSE) {
             b.industryHours = city.runIndustry(s * 0.5);
             s -= b.industryHours;
         }
@@ -259,11 +266,17 @@ public class PlannerCycle {
         // 分期验收点：每付满一个完整切片（4 工时）到达一次验收点，允许换档重选
         double slice = city.config.sliceCap;
         if (Math.floor(p.paidHours / slice) > Math.floor(prevPaid / slice)) p.atCheckpoint = true;
-        double perUnit = p.kind.buildHours(city.config);
+        double perUnit = p.targetId>=0 ? p.requiredHours : p.kind.buildHours(city.config);
         // Each fully funded unit becomes an order. Adapters may require a physical handoff.
         while (p.delivered < p.n && p.paidHours >= (p.delivered + 1) * perUnit - 1e-9) {
-            if (!city.payBuildingMaterials()) break;
-            deliver(city, p.kind);
+            if (!city.payBuildingMaterials(p.kind)) break;
+            if(p.targetId>=0) {
+                for(var building:city.buildings)if(building.id==p.targetId && building.kind==p.kind) {
+                    int previous=building.level;building.level=Math.max(building.level,p.targetLevel);
+                    if(building.kind==BuildingKind.HOUSE)building.bedCount+=(building.level-previous)*city.config.houseBeds;
+                    city.chronicle.log(city.dayCount,building.kind.displayName+" #"+building.id+" 升至 "+building.level+" 级");
+                }
+            } else deliver(city, p.kind);
             p.delivered++;
         }
         if (p.delivered >= p.n) {
@@ -300,10 +313,10 @@ public class PlannerCycle {
         // 无头端按点数记账（多种食物先扣工时估值低的——MC 侧规则）
         double need = city.mouthsAtHome() * (double) c.satietyPerCitizenPerDay;
         if (city.foodPoints + 1e-9 >= need) {
-            city.foodPoints -= need;
+            city.consumeFood(need);
         } else {
             double shortfall = need - city.foodPoints;
-            city.foodPoints = 0;
+            city.consumeFood(city.foodPoints);
             int starved = (int) (shortfall / c.satietyPerCitizenPerDay);
             for (int i = 0; i < starved && city.population > 0; i++) city.decrementPopulation("饥饿");
             city.chronicle.log(city.dayCount, "饥荒：口粮短缺 " + (int) Math.ceil(shortfall)

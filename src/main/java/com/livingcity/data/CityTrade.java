@@ -48,16 +48,21 @@ public final class CityTrade {
             var voyage = arrivals.next();
             var buyer = registry.byId(voyage.buyer());
             var seller = registry.byId(voyage.seller());
-            if (!buyer.land.portOperating(buyer) || !seller.land.portOperating(seller) || Boolean.FALSE.equals(loadedWater(world, voyage.position(now)))) {
+            var carrier=registry.byId(voyage.carrier());
+            if (!station(buyer,voyage.mode()) || !station(seller,voyage.mode()) || !station(carrier,voyage.mode()) || registry.hostile(buyer.nationId(),seller.nationId())
+                    ||registry.hostile(buyer.nationId(),carrier.nationId()) ||registry.hostile(seller.nationId(),carrier.nationId())
+                    || voyage.mode().equals("sea") && Boolean.FALSE.equals(loadedWater(world, voyage.position(now)))) {
                 buyer.harness().city.incomingStone = 0;
-                seller.harness().city.stone += voyage.units();
+                buyer.harness().city.economy.stock.cancelReservation("voyage/"+voyage.id());
+                seller.harness().city.addStone(voyage.units());
                 coins.put(buyer.id, balance(buyer.id) + voyage.price() + voyage.freight());
                 buyer.harness().city.chronicle.log(buyer.harness().city.dayCount, "港口或航道受阻 · 航次撤销并退回货款与货物");
                 arrivals.remove();
             } else if (now >= voyage.arrival()) {
-                buyer.harness().city.stone += voyage.units();
+                if(!deliver(buyer,voyage))continue;
                 buyer.harness().city.incomingStone = 0;
                 coins.put(seller.id, balance(seller.id) + voyage.price());
+                coins.put(carrier.id,balance(carrier.id)+voyage.freight());
                 buyer.harness().city.chronicle.log(buyer.harness().city.dayCount, "航次 #" + voyage.id() + " · 石材到港");
                 history.addFirst(voyage);
                 if (history.size() > 16) history.removeLast();
@@ -66,7 +71,7 @@ public final class CityTrade {
         }
         procurement.clear();
         var demands = new ArrayList<Bid>();
-        var ports = registry.cities().stream().filter(city -> city.isFounded() && city.land.portOperating(city)).toList();
+        var ports = registry.cities().stream().filter(city -> city.isFounded() && (station(city,"sea")||station(city,"land"))).toList();
         for (var city : ports) {
             var demand = PortTrade.request(city.harness().city);
             if (demand != null) demands.add(new Bid(city, demand));
@@ -80,24 +85,43 @@ public final class CityTrade {
             var offers = new ArrayList<PortTrade.Supply>();
             boolean busy = vessel(buyer.id) != null, pending = false;
             if (!busy) for (var seller : ports) {
-                if (buyer == seller || vessel(seller.id) != null) continue;
+                if (buyer == seller || vessel(seller.id) != null || registry.hostile(buyer.nationId(),seller.nationId())) continue;
                 int available = PortTrade.exportableStone(seller.harness().city);
                 if (available < demand.units()) continue;
-                var from = buyer.land.portSite().berth();
-                var to = seller.land.portSite().berth();
+                for(String mode:List.of("sea","land")) {
+                if(!station(buyer,mode)||!station(seller,mode))continue;
+                var from = site(buyer,mode);
+                var to = site(seller,mode);
                 if (Math.abs(from.x() - to.x()) + Math.abs(from.z() - to.z()) >= PortTrade.MAX_ROUTE_TILES) continue;
                 if (routeRequests++ >= 16) { pending = true; break; }
-                var route = CityMapTerrain.seaRoute(world, from, to);
+                var route = mode.equals("sea")?CityMapTerrain.seaRoute(world, from, to):CityMapTerrain.landRoute(world,from,to);
                 if (route == null) { pending = true; continue; }
-                if (!route.isEmpty()) offers.add(new PortTrade.Supply(seller.id, available, PortTrade.reservePrice(demand.units(), available), route));
+                if (!route.isEmpty()) {
+                    var base=new PortTrade.Supply(seller.id,available,PortTrade.reservePrice(demand.units(),available),route,mode);
+                    if(inUse(buyer.id)<capacity(buyer,mode))offers.add(base);
+                    int carriers=0;
+                    for(var provider:ports) {
+                        if(provider==buyer)continue;
+                        if(!station(provider,mode)||inUse(provider.id)>=capacity(provider,mode)||registry.hostile(buyer.nationId(),provider.nationId())||registry.hostile(seller.nationId(),provider.nationId()))continue;
+                        var origin=site(provider,mode);
+                        if(Math.abs(origin.x()-from.x())+Math.abs(origin.z()-from.z())>32)continue;
+                        if(++carriers>8 || routeRequests++>=24){pending=true;break;}
+                        var reposition=mode.equals("sea")?CityMapTerrain.seaRoute(world,origin,from):CityMapTerrain.landRoute(world,origin,from);
+                        if(reposition==null||reposition.isEmpty())continue;
+                        int preparation=Math.max(0,(reposition.size()-1)/(mode.equals("sea")?4:2));
+                        offers.add(base.carriedBy(provider.id,preparation,capacity(provider,mode)));
+                    }
+                }
+                }
             }
             var quote = PortTrade.choose(demand.units(), Math.min(PortTrade.ORDER_LIMIT, balance(buyer.id)),
                     demand.replacementBudget(), demand.deadline(), offers);
             String decision;
-            if (quote != null && !pending) {
+            if (quote != null && (!buyer.harness().city.economy.enabled || buyer.harness().city.economy.stock.canAdd(citysim.Stockpile.stacks(citysim.CityEconomy.STONE,demand.units(),64)))) {
                 var voyage = PortTrade.depart(nextId++, buyer.id, demand, quote, now);
+                if(buyer.harness().city.economy.enabled)buyer.harness().city.economy.stock.reserve("voyage/"+voyage.id(),citysim.Stockpile.stacks(citysim.CityEconomy.STONE,voyage.units(),64));
                 buyer.harness().city.incomingStone = voyage.units();
-                registry.byId(voyage.seller()).harness().city.stone -= voyage.units();
+                registry.byId(voyage.seller()).harness().city.takeStone(voyage.units());
                 coins.put(buyer.id, balance(buyer.id) - quote.landed());
                 active.put(voyage.id(), voyage);
                 buyer.harness().city.chronicle.log(buyer.harness().city.dayCount, "采购成交 · 航次 #" + voyage.id());
@@ -106,9 +130,25 @@ public final class CityTrade {
                     : offers.isEmpty() ? "本地开采 · 无连通且有余货的港口" : "本地开采 · 报价或船期超过本地方案";
             procurement.put(buyer.id, new Procurement(demand.units(), demand.deadline(), demand.localCost(), demand.localCycles(), decision));
         }
+        updateDuty(registry);
         registry.markDirty();
     }
 
+    private int inUse(int city){return (int)active.values().stream().filter(v->v.carrier()==city).count();}
+    private void updateDuty(CityRegistry registry){for(var city:registry.cities())city.harness().city.transportDuty=0;
+        for(var voyage:active.values())registry.byId(voyage.carrier()).harness().city.transportDuty+=voyage.mode().equals("sea")?4:2;}
+    private static int capacity(CityData city,String mode){int facilities=city.harness().city.buildings.stream()
+            .filter(b->b.state==citysim.BuildingEntry.State.ACTIVE&&b.kind==(mode.equals("sea")?citysim.BuildingKind.PORT:citysim.BuildingKind.TRADE_POST)).mapToInt(b->b.level).sum();
+        return Math.min(Math.max(0,city.harness().city.workforce()/(mode.equals("sea")?4:2))+city.harness().city.transportDuty/(mode.equals("sea")?4:2),facilities);}
+
+    private static boolean station(CityData city,String mode){return mode.equals("sea")?city.land.portOperating(city):city.harness().city.countActive(citysim.BuildingKind.TRADE_POST)>0;}
+    private static Cell site(CityData city,String mode){var p=city.townHallPos();return mode.equals("sea")?city.land.portSite().berth():new Cell(p.getX()>>2,p.getZ()>>2);}
+    private static boolean deliver(CityData city,Voyage voyage){
+        var ledger=city.harness().city;if(!ledger.economy.enabled){ledger.addStone(voyage.units());return true;}
+        String key="voyage/"+voyage.id();
+        if(!ledger.economy.stock.reserved(key)&&!ledger.economy.stock.reserve(key,citysim.Stockpile.stacks(citysim.CityEconomy.STONE,voyage.units(),64)))return false;
+        boolean ok=ledger.economy.stock.deliver(key);ledger.economy.refresh(ledger);return ok;
+    }
     private static Boolean loadedWater(ServerWorld world, Cell cell) {
         int x = cell.x() * 4 + 2, z = cell.z() * 4 + 2;
         var chunk = world.getChunkManager().getWorldChunk(x >> 4, z >> 4);
@@ -121,6 +161,8 @@ public final class CityTrade {
     public void syncShips(ServerWorld world, long now) {
         var visible = new java.util.HashSet<Long>();
         for (var voyage : active.values()) {
+            if(now<voyage.departure())continue;
+            if(voyage.mode().equals("land"))continue;
             if (visible.size() >= 32) break;
             Cell cell = voyage.position(now);
             if (!Boolean.TRUE.equals(loadedWater(world, cell))) continue;
@@ -163,7 +205,7 @@ public final class CityTrade {
 
     public List<Sailing> voyages(long now) {
         var result = new ArrayList<Sailing>();
-        for (var voyage : active.values()) result.add(new Sailing(voyage, voyage.position(now), now < voyage.pickup() ? "outbound" : "returning"));
+        for (var voyage : active.values()) result.add(new Sailing(voyage, voyage.position(now), now<voyage.departure()?"preparing":now>=voyage.arrival()?"waiting_storage":now < voyage.pickup() ? "outbound" : "returning"));
         for (var voyage : history) result.add(new Sailing(voyage, null, "delivered"));
         return result;
     }
@@ -183,7 +225,7 @@ public final class CityTrade {
         }
         var occupied = new java.util.HashSet<Integer>();
         for (var voyage : state.voyages()) {
-            if (!validVoyage(voyage, nextId) || registry.byId(voyage.buyer()) == null || registry.byId(voyage.seller()) == null
+            if (!validVoyage(voyage, nextId) || registry.byId(voyage.buyer()) == null || registry.byId(voyage.seller()) == null || registry.byId(voyage.carrier())==null
                     || !occupied.add(voyage.buyer()) || !occupied.add(voyage.seller()) || active.putIfAbsent(voyage.id(), voyage) != null) {
                 throw new IllegalArgumentException("贸易航次无效");
             }
@@ -192,6 +234,7 @@ public final class CityTrade {
             if (!validVoyage(voyage, nextId)) throw new IllegalArgumentException("贸易历史无效");
             history.add(voyage);
         }
+        updateDuty(registry);
     }
 
     public static boolean validVoyage(Voyage voyage, long nextId) {

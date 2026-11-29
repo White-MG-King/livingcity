@@ -34,7 +34,8 @@ import java.util.Random;
 public final class CityLedgerCodec {
 
     /** v3 增加木石库存与产业进度，v2 增加让位工程。 */
-    public static final int SCHEMA_VERSION = 4;
+    public static final int SCHEMA_VERSION = 5;
+    private static final com.google.gson.Gson JSON = new com.google.gson.Gson();
 
     private static final String KEY = "ledger";
     private static final int CHRONICLE_KEEP = 200;
@@ -59,6 +60,7 @@ public final class CityLedgerCodec {
         n.putDouble("portWork", city.portWork);
         n.putInt("incomingStone", city.incomingStone);
         n.putDouble("foodPoints", city.foodPoints);
+        if(city.economy.enabled)n.putByteArray("economy",JSON.toJson(city.economy.save()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         n.putLong("cycleCount", city.cycleCount);
         n.putInt("dayCount", city.dayCount);
         n.putInt("nextCitizenId", city.nextCitizenId);
@@ -169,6 +171,12 @@ public final class CityLedgerCodec {
             SimEvent event = readEvent((NbtCompound) e);
             if (event != null) city.activeEvents.add(event);
         }
+        if(n.contains("economy",NbtElement.BYTE_ARRAY_TYPE)) {
+            byte[] bytes=n.getByteArray("economy");
+            if(bytes.length>16*1024*1024)throw new IllegalArgumentException("城市库存过大");
+            city.economy.restore(JSON.fromJson(new String(bytes,java.nio.charset.StandardCharsets.UTF_8),citysim.CityEconomy.State.class));
+            city.economy.refresh(city);
+        }
     }
 
     // ================= schema 迁移 =================
@@ -182,7 +190,7 @@ public final class CityLedgerCodec {
             // v1 无让位工程，其余字段（含随机流）格式完全相同。
             n.remove("deferredProject");
             n.putInt("schemaVersion", SCHEMA_VERSION);
-        } else if (from == 2 || from == 3) {
+        } else if (from == 2 || from == 3 || from == 4) {
             n.putInt("schemaVersion", SCHEMA_VERSION); // Absent warehouse fields read as zero.
         } else if (from < SCHEMA_VERSION) {
             throw new IllegalStateException("缺少账本 schema 迁移函数: v" + from + " -> v" + SCHEMA_VERSION);
@@ -197,6 +205,7 @@ public final class CityLedgerCodec {
         n.putString("kind", b.kind.name());
         n.putString("state", b.state.name());
         n.putInt("bedCount", b.bedCount);
+        n.putInt("level", b.level);
         n.putLong("builtAtCycle", b.builtAtCycle);
         n.putInt("totalStructure", b.totalStructure);
         n.putLongArray("missingBits", b.missingBits);
@@ -218,6 +227,7 @@ public final class CityLedgerCodec {
             b.state = BuildingEntry.State.ACTIVE;
         }
         b.bedCount = n.getInt("bedCount");
+        b.level = Math.max(1,n.getInt("level"));
         b.builtAtCycle = n.getLong("builtAtCycle");
         b.totalStructure = Math.max(0, n.getInt("totalStructure"));
         int words = (b.totalStructure + 63) >> 6;
@@ -236,6 +246,7 @@ public final class CityLedgerCodec {
         n.putDouble("requiredHours", p.requiredHours);
         n.putDouble("paidHours", p.paidHours);
         n.putInt("delivered", p.delivered);
+        n.putInt("targetId",p.targetId);n.putInt("targetLevel",p.targetLevel);
         n.putInt("starvedCycles", p.starvedCycles);
         n.putBoolean("paused", p.paused);
         n.putBoolean("atCheckpoint", p.atCheckpoint);
@@ -252,6 +263,7 @@ public final class CityLedgerCodec {
         CityLedger.Project p = newProject(kind, n.getInt("n"), n.getDouble("requiredHours"));
         p.paidHours = n.getDouble("paidHours");
         p.delivered = n.getInt("delivered");
+        p.targetId=n.contains("targetId")?n.getInt("targetId"):-1;p.targetLevel=Math.max(1,n.getInt("targetLevel"));
         p.starvedCycles = n.getInt("starvedCycles");
         p.paused = n.getBoolean("paused");
         p.atCheckpoint = n.getBoolean("atCheckpoint");

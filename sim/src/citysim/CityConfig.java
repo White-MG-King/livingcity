@@ -28,7 +28,7 @@ public class CityConfig {
 
     // ---- 建筑基础量（测试卡） ----
     public boolean requireBuildingMaterials;
-    /** The adapter confirms placement before a funded building contributes capacity. */
+    /** Optional strict handoff for experiments; game and offline adapters keep this false. */
     public boolean deferBuildingActivation;
     public double houseBuildHours = 60;
     public int houseBeds = 4;

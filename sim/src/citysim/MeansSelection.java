@@ -16,6 +16,7 @@ public class MeansSelection {
         public final double unitTco;
         public final double totalCost;
         public final double weight;
+        public int targetId=-1,targetLevel=1;
 
         Candidate(BuildingKind kind, int layer, int n, double unitTco, double totalCost, double weight) {
             this.kind = kind; this.layer = layer; this.n = n;
@@ -67,6 +68,15 @@ public class MeansSelection {
                 best = new Candidate(k, layer, n, unit, total, w);
             }
         }
+        if(layer==LayerId.HOUSING && city.economy.enabled) {
+            for(var home:city.buildings)if(home.kind==BuildingKind.HOUSE && home.state==BuildingEntry.State.ACTIVE && home.level<3) {
+                double cost=40.0/city.config.lifespanCycles;
+                if(best==null || cost<best.totalCost) {
+                    best=new Candidate(BuildingKind.HOUSE,layer,1,cost,cost,weight(city,layer));
+                    best.targetId=home.id;best.targetLevel=home.level+1;
+                }
+            }
+        }
         return best;
     }
 
@@ -88,6 +98,8 @@ public class MeansSelection {
      * 本周期中标者：硬事件置顶（词典序第一个硬缺口层）；否则软层按权重最高且有候选者。
      */
     public static Candidate selectWinner(CityLedger city, Thermometer.Snapshot snap) {
+        var economic=city.economy.choice(city,snap);
+        if(economic!=null && economic.kind==BuildingKind.WAREHOUSE && snap.hardLayer!=LayerId.HOUSING)return economic;
         if (snap.hardLayer >= 0) {
             return best(city, snap, snap.hardLayer); // V1：温饱/安全无可建手段 → null（等库存/事件结束）
         }
@@ -102,8 +114,11 @@ public class MeansSelection {
         if (winner==null && city.activeProject==null && city.quarryActive() && city.population>0
                 && city.population==snap.beds && city.pendingBeds()==0 && city.foodPoints>=2*snap.dailyNeedPoints) {
             double cost=unitTco(city,BuildingKind.HOUSE);
-            return new Candidate(BuildingKind.HOUSE,LayerId.HOUSING,1,cost,cost,1);
+            winner=new Candidate(BuildingKind.HOUSE,LayerId.HOUSING,1,cost,cost,1);
+            if(city.economy.enabled)for(var home:city.buildings)if(home.kind==BuildingKind.HOUSE&&home.state==BuildingEntry.State.ACTIVE&&home.level<3){
+                winner.targetId=home.id;winner.targetLevel=home.level+1;break;
+            }
         }
-        return winner;
+        return economic!=null&&(winner==null||economic.weight>winner.weight)?economic:winner;
     }
 }

@@ -2,6 +2,7 @@ package com.livingcity.offline;
 
 import citysim.CityFrontier;
 import citysim.CityLedger;
+import citysim.PortTrade;
 import citysim.PortTrade.Voyage;
 import citysim.SeaLanes.Cell;
 import com.livingcity.data.CityLedgerCodec;
@@ -19,7 +20,7 @@ import java.util.List;
 import java.util.Set;
 
 final class OfflineCheckpoint {
-    private static final int VERSION = 3;
+    private static final int VERSION = 5;
     private static final String FORMAT = "LivingCityOffline";
 
     private OfflineCheckpoint() {}
@@ -45,8 +46,8 @@ final class OfflineCheckpoint {
         for (Town town : world.towns) towns.add(writeTown(town));
         root.put("towns", towns);
         var voyages = new NbtList();
-        for (Voyage voyage : world.market.active.values()) voyages.add(writeVoyage(voyage));
-        for (Voyage voyage : world.market.history) voyages.add(writeVoyage(voyage));
+        for (Voyage voyage : world.market.active.values()) voyages.add(writeVoyage(voyage,true));
+        for (Voyage voyage : world.market.history) voyages.add(writeVoyage(voyage,false));
         root.put("voyages", voyages);
         root.putLong("nextVoyage", world.market.nextId);
         return root;
@@ -73,10 +74,13 @@ final class OfflineCheckpoint {
         });
         record.put("streets", streets);
         var anchors = new NbtCompound();
+        var projectionStates = new NbtCompound();
         for (var building : town.buildings.values()) {
             anchors.putLong(Integer.toString(building.id()), packed(new Site(building.x(), building.z())));
+            projectionStates.putString(Integer.toString(building.id()), building.sync());
         }
         record.put("anchors", anchors);
+        record.put("projectionStates", projectionStates);
         record.putLong("coins", town.coins);
         if (town.port != null) {
             record.putLong("port", packed(town.port.land()));
@@ -87,9 +91,12 @@ final class OfflineCheckpoint {
         return record;
     }
 
-    private static NbtCompound writeVoyage(Voyage voyage) {
+    private static NbtCompound writeVoyage(Voyage voyage,boolean active) {
         var record = new NbtCompound();
+        record.putBoolean("active",active);
         record.putLong("id", voyage.id());
+        record.putString("mode",voyage.mode());
+        record.putInt("carrier",voyage.carrier());
         record.putInt("buyer", voyage.buyer());
         record.putInt("seller", voyage.seller());
         record.putInt("units", voyage.units());
@@ -181,7 +188,11 @@ final class OfflineCheckpoint {
             long id = v.getLong("id");
             require(id > 0 && id < nextId && ids.add(id));
             Town buyer = OfflineMarket.town(world, v.getInt("buyer")), seller = OfflineMarket.town(world, v.getInt("seller"));
-            require(buyer != seller && buyer.sim.city.portActive() && seller.sim.city.portActive());
+            boolean land=v.getString("mode").equals("land");
+            int carrier=v.contains("carrier")?v.getInt("carrier"):buyer.id;
+            OfflineMarket.town(world,carrier);
+            require(buyer != seller && (land?buyer.sim.city.countActive(citysim.BuildingKind.TRADE_POST)>0&&seller.sim.city.countActive(citysim.BuildingKind.TRADE_POST)>0
+                    :buyer.sim.city.portActive()&&seller.sim.city.portActive()));
             int units = v.getInt("units"), rivals = v.getInt("rivals");
             long price = v.getLong("price"), freight = v.getLong("freight"), floor = v.getLong("floor"), ceiling = v.getLong("ceiling");
             long departure = v.getLong("departure"), pickup = v.getLong("pickup"), arrival = v.getLong("arrival");
@@ -190,32 +201,33 @@ final class OfflineCheckpoint {
             require(units > 0 && units <= CityLedger.BUILD_STONE && rivals >= 0 && rivals <= 14);
             require(floor > 0 && floor < price && price < ceiling && ceiling <= OfflineMarket.INITIAL_COINS
                     && freight > 0 && freight <= OfflineMarket.INITIAL_COINS
-                    && departure > 0 && departure <= world.cycle && pickup > departure && arrival > pickup && latest >= arrival
+                    && departure >= 0 && departure <= world.cycle+PortTrade.MAX_ROUTE_TILES && pickup > departure && arrival > pickup && latest >= arrival
                     && (localCost == null || localCost > 0)
                     && arrival - departure <= 2 * (long) OfflineWorld.MAX_SAMPLES * 16 + 1);
             List<Cell> route = new ArrayList<>();
             for (long position : v.getLongArray("route")) {
                 Cell cell = cell(position);
                 var tile = world.tile(cell);
-                require(tile != null && tile.water()
+                require(tile != null && tile.water()!=land
                         && (route.isEmpty() || route.get(route.size() - 1).neighbors().contains(cell)));
                 route.add(cell);
             }
-            require(!route.isEmpty() && route.get(0).equals(buyer.port.berth())
-                    && route.get(route.size() - 1).equals(seller.port.berth()));
+            require(!route.isEmpty() && route.get(0).equals(land?buyer.hall.tile():buyer.port.berth())
+                    && route.get(route.size() - 1).equals(land?seller.hall.tile():seller.port.berth()));
             var restored = new Voyage(id, buyer.id, seller.id, units, price, freight, floor, ceiling, rivals,
-                    departure, pickup, arrival, latest, localCost, List.copyOf(route));
-            if (arrival <= world.cycle) {
+                    departure, pickup, arrival, latest, localCost, List.copyOf(route),land?"land":"sea",carrier);
+            if (v.contains("active")?!v.getBoolean("active"):arrival <= world.cycle) {
                 world.market.history.add(restored);
             } else {
                 require(portsInUse.add(buyer.id) && portsInUse.add(seller.id)
-                        && buyer.sim.city.stone >= 0 && buyer.sim.city.stone <= CityLedger.STOCK_LIMIT - units);
+                        && buyer.sim.city.stone >= 0 && (buyer.sim.city.economy.enabled || buyer.sim.city.stone <= CityLedger.STOCK_LIMIT - units));
                 buyer.sim.city.incomingStone = units;
                 world.market.active.put(id, restored);
             }
         }
         require(world.market.history.size() <= OfflineMarket.HISTORY_LIMIT);
         world.market.nextId = nextId;
+        world.market.updateDuty(world);
     }
 
     private static void require(boolean condition) {

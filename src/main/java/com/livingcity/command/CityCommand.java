@@ -351,8 +351,7 @@ public final class CityCommand {
 	private static int debugMaterials(ServerCommandSource source, int wood, int stone) {
 		CityData data = local(source);
 		var ledger = data.harness().city;
-		ledger.timber = wood;
-		ledger.stone = stone;
+		if(ledger.economy.enabled){ledger.economy.stock.take(ledger.economy.plankTypes(),(int)ledger.economy.planks());ledger.economy.stock.take(citysim.CityEconomy.STONE,(int)ledger.economy.stone());ledger.addTimber(wood);ledger.addStone(stone);}else {ledger.timber=wood;ledger.stone=stone;}
 		data.markDirty();
 		source.sendFeedback(() -> Text.translatable("message.livingcity.nation.debug_materials", wood, stone), false);
 		return 1;
@@ -430,7 +429,7 @@ public final class CityCommand {
 	/** 验收夹具：S1 需要「工程进行中」的存档；只用于进游戏验收，不是玩法入口。 */
 	private static int debugFood(ServerCommandSource source, int points) {
 		CityData data = local(source);
-		data.harness().city.foodPoints = points;
+		if(data.harness().city.economy.enabled){data.harness().city.economy.setFood(points);data.harness().city.economy.refresh(data.harness().city);}else data.harness().city.foodPoints=points;
 		data.markDirty();
 		source.sendFeedback(() -> Text.literal("[我的世界盒子][调试] 存粮=" + points + " 点"), false);
 		return points;

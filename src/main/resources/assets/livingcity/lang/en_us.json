@@ -93,7 +93,7 @@
 	"message.livingcity.inspector_no_city": "No city claims this position.",
 	"screen.livingcity.inspector.title": "City #%s",
 	"screen.livingcity.inspector.metrics": "Population %s · Usable beds %s · %s chunks · Cycle %s",
-	"screen.livingcity.inspector.site": "Awaiting placement %s buildings · %s beds · %s",
+	"screen.livingcity.inspector.site": "Awaiting sync %s buildings · includes %s effective beds · %s",
 	"screen.livingcity.inspector.stock": "Food %s points · Timber %s · Stone %s",
 	"screen.livingcity.inspector.none": "No eligible demand",
 	"screen.livingcity.inspector.priority": "Priority demand · %s",
@@ -121,5 +121,6 @@
 	"screen.livingcity.inspector.unit.6": "people",
 	"screen.livingcity.inspector.building.HOUSE": "House",
 	"screen.livingcity.inspector.building.WELL": "Well",
-	"screen.livingcity.inspector.building.PLAZA": "Plaza"
+	"screen.livingcity.inspector.building.PLAZA": "Plaza",
+	"block.livingcity.warehouse": "City Warehouse"
 }

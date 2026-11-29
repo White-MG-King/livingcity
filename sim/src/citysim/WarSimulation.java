@@ -158,6 +158,7 @@ public final class WarSimulation {
         recentLosses.values().removeIf(loss -> loss.until() <= cycle);
         var turn = new Turn(world, cycle);
         syncRoster(turn);
+        officerBook.supply(cycle);
         // The first release persisted fully secured cities without transferring them.
         var previouslySettled = occupations.values().stream().filter(c -> c.progress() >= SECURE_CYCLES).toList();
         if (!previouslySettled.isEmpty()) {
@@ -347,7 +348,7 @@ public final class WarSimulation {
         double available = Math.max(0, store.ledger().foodPoints - reserve(store.ledger()));
         double take = Math.min(Math.max(0, needed - army.food), available);
         if (army.food + take < needed) return false;
-        store.ledger().foodPoints -= take;
+        store.ledger().consumeFood(take);
         army.food += take;
         return true;
     }
@@ -586,7 +587,7 @@ public final class WarSimulation {
             double homeSupply = Math.min(1, town.ledger().foodPoints / Math.max(1, town.ledger().population * ration(town.ledger())));
             var entries = attacking.stream().map(Move::to).distinct().map(turn.world::ground).toList();
             int width = Math.max(1, entries.stream().mapToInt(Ground::width).sum());
-            double cover = entries.stream().mapToDouble(Ground::cover).average().orElse(1) * 1.12;
+            double cover = entries.stream().mapToDouble(Ground::cover).average().orElse(1) * 1.12 * (1+town.ledger().economy.defense(town.ledger()));
             var result = WarCombat.resolve(force(a, 0, 0), force(b, garrison, WarCombat.readiness(100, homeSupply)), width, 1, cover);
             boolean won = result.winner() > 0;
             fight(turn, a, 0, null, result.lossA(), result.fatigueA(), !won, committed);
@@ -628,7 +629,7 @@ public final class WarSimulation {
             int nation = capture.nation();
             if (!hostile(prior, nation) || !turn.world.transferCity(town.id(), prior, nation)) continue;
             Army oldArmy = armies.get(town.id());
-            town.ledger().foodPoints += oldArmy.food;
+            town.ledger().addFood(oldArmy.food);
             Town transferred = new Town(town.id(), nation, town.hall(), town.exterior(), town.ledger());
             armies.put(town.id(), formation(transferred, 0, 35));
             readyAt.put(town.id(), turn.cycle + RECOVERY_CYCLES);
@@ -693,7 +694,7 @@ public final class WarSimulation {
         Town home = turn.towns.get(army.city);
         boolean arrived = turn.world.cityAt(army.position) == home.id() && frontController(home) == army.nation;
         if (army.soldiers > 0 && (army.order != Order.RETURN || !arrived)) return;
-        home.ledger().foodPoints += army.food;
+        home.ledger().addFood(army.food);
         boolean losses = army.soldiers == 0;
         readyAt.put(army.city, turn.cycle + RECOVERY_CYCLES);
         log(turn.cycle, losses ? Event.REFORMED : Event.RETURNED, army.nation, 0, army.city, 0, home.hall(), null);

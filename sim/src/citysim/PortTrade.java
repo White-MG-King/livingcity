@@ -19,10 +19,14 @@ public final class PortTrade {
         }
     }
 
-    public record Supply(int seller, int units, long floor, List<SeaLanes.Cell> route) {
-        public int legCycles() { return Math.max(1, (route.size() + 2) / 4); }
-        public int deliveryCycles() { return legCycles() * 2 + 1; }
-        public long freight() { return (HANDLING + route.size() / 2L) * COIN; }
+    public record Supply(int seller, int units, long floor, List<SeaLanes.Cell> route,String mode,int carrier,int preparation,long servicePrice) {
+        public Supply(int seller,int units,long floor,List<SeaLanes.Cell> route){this(seller,units,floor,route,"sea",0,0,-1);}
+        public Supply(int seller,int units,long floor,List<SeaLanes.Cell> route,String mode){this(seller,units,floor,route,mode,0,0,-1);}
+        public int legCycles() { return Math.max(1, (route.size() + 2) / (mode.equals("land")?2:4)); }
+        public int deliveryCycles() { return preparation + legCycles() * 2 + 1; }
+        public long freight() { return servicePrice>=0?servicePrice:(mode.equals("land")?2+route.size():HANDLING+route.size()/2L) * COIN; }
+        public Supply carriedBy(int city,int positioning,int level){return new Supply(seller,units,floor,route,mode,city,positioning,
+                Math.max(COIN,Math.round(freight()/(1+.4*Math.max(0,level-1)))+positioning*COIN/2));}
     }
 
     public record Quote(Supply supply, long ceiling, long price, int rivals) {
@@ -31,8 +35,18 @@ public final class PortTrade {
 
     public record Voyage(long id, int buyer, int seller, int units, long price, long freight, long floor, long ceiling,
                          int rivals, long departure, long pickup, long arrival, long latest, Long localCost,
-                         List<SeaLanes.Cell> route) {
+                         List<SeaLanes.Cell> route,String mode,int carrier) {
+        public Voyage(long id,int buyer,int seller,int units,long price,long freight,long floor,long ceiling,int rivals,
+                      long departure,long pickup,long arrival,long latest,Long localCost,List<SeaLanes.Cell> route){
+            this(id,buyer,seller,units,price,freight,floor,ceiling,rivals,departure,pickup,arrival,latest,localCost,route,"sea",buyer);
+        }
+        public Voyage(long id,int buyer,int seller,int units,long price,long freight,long floor,long ceiling,int rivals,
+                      long departure,long pickup,long arrival,long latest,Long localCost,List<SeaLanes.Cell> route,String mode){
+            this(id,buyer,seller,units,price,freight,floor,ceiling,rivals,departure,pickup,arrival,latest,localCost,route,mode,buyer);
+        }
+        public Voyage{mode=mode==null?"sea":mode;carrier=carrier<1?buyer:carrier;if(!mode.equals("sea")&&!mode.equals("land"))throw new IllegalArgumentException("Unknown transport mode");}
         public SeaLanes.Cell position(long now) {
+            if(now<=departure)return route.get(0);
             if (now >= arrival) return route.get(0);
             if (now >= pickup) {
                 long traveled = (now - pickup) * (route.size() - 1) / (arrival - pickup);
@@ -46,7 +60,7 @@ public final class PortTrade {
 
     public static Demand request(CityLedger city) {
         CityLedger.Project project = city.activeProject;
-        if (!city.portActive() || city.population <= 0 || city.incomingStone > 0 || city.stone >= CityLedger.BUILD_STONE
+        if ((!city.portActive()&&city.countActive(BuildingKind.TRADE_POST)==0) || city.population <= 0 || city.incomingStone > 0 || city.stone >= CityLedger.BUILD_STONE
                 || project == null || project.paused || (city.hardEvent != null && city.hardEvent.layer == LayerId.FOOD)
                 || city.timber < CityLedger.BUILD_TIMBER && !city.forestAvailable) return null;
         int units = (int) Math.ceil(CityLedger.BUILD_STONE - city.stone);
@@ -69,7 +83,7 @@ public final class PortTrade {
     }
 
     public static int exportableStone(CityLedger city) {
-        if (!city.portActive() || city.population <= 0) return 0;
+        if ((!city.portActive()&&city.countActive(BuildingKind.TRADE_POST)==0) || city.population <= 0) return 0;
         int ownProject = city.activeProject == null ? 0 : CityLedger.BUILD_STONE;
         return Math.max(0, (int) Math.floor(city.stone) - RESERVE - ownProject);
     }
@@ -90,7 +104,7 @@ public final class PortTrade {
         return feasible.stream().map(offer -> {
             long ceiling = Math.min(funds, localCost) - offer.freight();
             long surplus = ceiling - offer.floor();
-            int rivals = feasible.size() - 1;
+            int rivals = (int)feasible.stream().map(Supply::seller).distinct().count() - 1;
             long margin = Math.max(1, Math.min(surplus - 1, Math.round(surplus * (.25 + .40 / (1 + rivals)))));
             return new Quote(offer, ceiling, offer.floor() + margin, rivals);
         }).min(Comparator.comparingLong(Quote::landed).thenComparingInt(q -> q.supply().deliveryCycles())
@@ -100,7 +114,7 @@ public final class PortTrade {
     public static Voyage depart(long id, int buyer, Demand demand, Quote quote, long now) {
         Supply supply = quote.supply();
         return new Voyage(id, buyer, supply.seller(), demand.units(), quote.price(), supply.freight(), supply.floor(),
-                quote.ceiling(), quote.rivals(), now, now + supply.legCycles() + 1,
-                now + supply.deliveryCycles(), now + demand.deadline(), demand.localCost(), supply.route());
+                quote.ceiling(), quote.rivals(), now+supply.preparation(), now+supply.preparation()+supply.legCycles()+1,
+                now + supply.deliveryCycles(), now + demand.deadline(), demand.localCost(), supply.route(),supply.mode(),supply.carrier()>0?supply.carrier():buyer);
     }
 }

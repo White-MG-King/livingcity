@@ -279,12 +279,23 @@ function parseNBT(bytes){
 }
 function pos(n){return [Number(n>>38n),Number(BigInt.asIntN(26,n>>12n))]}
 function chunk(n){return [Number(n>>32n),Number(BigInt.asIntN(32,n))]}
-const buildingNames={HOUSE:'住宅',PLAZA:'广场',WELL:'水井',QUARRY:'采石场',PORT:'港口',HALL:'市政厅',HALL_MISSING:'市政厅缺失',COLONY:'拓殖目标'};
+const buildingNames={HOUSE:'住宅',PLAZA:'广场',WELL:'水井',QUARRY:'采石场',PORT:'港口',HALL:'市政厅',HALL_MISSING:'市政厅缺失',COLONY:'拓殖目标',WAREHOUSE:'仓库',TRADE_POST:'商栈',CASTLE:'城堡',WALL:'城墙',SAWMILL:'锯木场',MINE:'矿场',SMELTER:'冶炼工坊',SMITHY:'铁匠铺'};
+const syncNames={pending:'等待同步',syncing:'同步中',unlocated:'等待同步·待选址',synced:'已同步',asset_pending:'外观待补充',core_only:'功能方块已接入'};
+function buildingLabel(kind,id,sync){return (buildingNames[kind]||kind||'建筑')+' #'+id+(sync?' · '+(syncNames[sync]||sync):'')}
 const needNames=['温饱','住房','安全','卫生','社交','精神','秩序'];
 const needUnits=['饱食点','床','人','人','人','人','人'];
+function snapshotEconomy(bytes){
+ if(!bytes)return null;
+ const state=JSON.parse(new TextDecoder().decode(bytes));
+ return {used:state.stock.slots.length,capacity:state.stock.capacity,legacyFood:state.legacyFood,
+  production:state.work?state.work.recipe.id+' · '+state.work.paid.toFixed(2)+'/'+state.work.recipe.hours+' 工时':'当前无加工任务',
+  items:state.stock.slots.slice(0,54).map(s=>({slot:s.index,item:s.goods.item,count:s.goods.count,max:s.goods.max,custom:!!s.goods.data})),court:[],overflowBatches:state.overflow.length};
+}
+const expandedEconomies=new Set();
+function itemName(id){const names={oak_log:'橡木原木',birch_log:'白桦原木',spruce_log:'云杉原木',oak_planks:'橡木木板',birch_planks:'白桦木板',spruce_planks:'云杉木板',cobblestone:'圆石',bread:'面包',raw_iron:'粗铁',raw_gold:'粗金',iron_ingot:'铁锭',gold_ingot:'金锭',charcoal:'木炭',diamond:'钻石',diamond_chestplate:'钻石胸甲',golden_helmet:'金头盔'};return names[id.replace('minecraft:','')]||id;}
 function mapData(root){
  const d=root.data;if(!d||(!d.ledger&&!d.cities))throw Error('未找到 LivingCity 数据');
- if(d.registryVersion && ![1,2,3,4,5,6,7,8].includes(d.registryVersion))throw Error('未知城市存档版本');
+ if(d.registryVersion && ![1,2,3,4,5,6,7,8,9,10].includes(d.registryVersion))throw Error('未知城市存档版本');
  const cells=new Map(), list=[], plots=[];
  function cell(x,z){const key=x+','+z;if(!cells.has(key))cells.set(key,{x,z,points:[],roads:[]});return cells.get(key)}
  function point(n,id,type,label,kind){const [x,z]=pos(n);cell(x>>4,z>>4).points.push({x,z,id,type,label,kind})}
@@ -294,16 +305,15 @@ function mapData(root){
   let beds=0,pendingBeds=0,pendingBuildings=0;
   for(const b of buildings){
    const placed=c.anchors?.[b.id]!==undefined;
-   if(placed&&b.state==='ACTIVE'&&b.kind==='HOUSE')beds+=b.bedCount;
-   // Older saves marked paid but unplaced orders active.
+   if(b.state==='ACTIVE'&&b.kind==='HOUSE')beds+=b.bedCount;
    if(!placed&&(b.state==='UNDER_CONSTRUCTION'||b.state==='ACTIVE'||b.state==='STOPPED')){
     pendingBuildings++;
-    if(b.kind==='HOUSE')pendingBeds+=b.bedCount;
+    if(b.kind==='HOUSE'&&b.state==='ACTIVE')pendingBeds+=b.bedCount;
    }
   }
   const nationId=c.nationId||Number(id), nation=d.nations?.catalog?.[nationId];
   list.push({
-   id,beds,pendingBeds,pendingBuildings,project:ledger.activeProject,nationId,
+   id,beds,pendingBeds,pendingBuildings,project:ledger.activeProject,nationId,economy:snapshotEconomy(ledger.economy),
    hall:c.townHall!==undefined?pos(c.townHall):null,
    nationName:nation?.name,capital:Number(id)===(nation?.capital??nationId),foundedFrom:c.foundedFrom,
    satisfaction:ledger.satisfaction,pop:ledger.population??0,cycle:String(ledger.cycleCount??0),
@@ -319,6 +329,14 @@ function mapData(root){
   const kinds=new Map(buildings.map(b=>[String(b.id),b.kind]));
   const name=(bid,fallback)=>buildingNames[kinds.get(bid)]||kinds.get(bid)||fallback;
   for(const [bid,n] of Object.entries(c.anchors||{}))point(n,id,'anchor',name(bid,'建筑')+' #'+bid,kinds.get(bid));
+  for(const b of buildings){
+   if(c.anchors?.[b.id]!==undefined||b.state==='RUIN')continue;
+   const p=c.buildingPlots?.[b.id]||c.virtualSites?.[b.id];
+   const [hx,hz]=c.townHall!==undefined?pos(c.townHall):[0,0];
+   const x=p?p.x+Math.floor(p.width/2):hx,z=p?p.z+Math.floor(p.depth/2):hz;
+   const sync=c.buildId===b.id?'syncing':p?'pending':'unlocated';
+   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind:b.kind,sync,label:buildingLabel(b.kind,b.id,sync)});
+  }
   for(const [bid,n] of Object.entries(c.entrances||{}))point(n,id,'entrance',name(bid,'工程')+'入口 #'+bid);
   function plot(bid,p){
    const label=(c.anchors?.[bid]!==undefined?'已建':'预留')+name(bid,'工程')+' #'+bid;
@@ -333,6 +351,7 @@ function mapData(root){
    plot(bid,{x:x*16,z:z*16,width:16,depth:16});
   }
   for(const [bid,p] of Object.entries(c.buildingPlots||{}))plot(bid,p);
+  for(const [bid,p] of Object.entries(c.virtualSites||{}))if(!c.buildingPlots?.[bid])plot(bid,p);
   if(c.quarry!==undefined)point(c.quarry,id,'quarry',(c.ledger?.quarryWork??0)>=8?'采石场 · 已投产':'采石场 · 建设中','QUARRY');
   for(const roads of Object.values(c.roads||{}))for(const n of roads){const [x,z]=pos(n);cell(x>>4,z>>4).roads.push([x,z])}
  }
@@ -433,6 +452,14 @@ const pinStyles={
  PLAZA:['#8a5527',new Path2D('M-4 -4 H4 V4 H-4 Z M0 -4 v8 M-4 0 h8')],
  QUARRY:['#72513d',new Path2D('M-4 4 L2 -2 M-2 -4 Q3 -4 4 1')],
  PORT:['#235751',new Path2D('M0 -5 v9 M-2 -3 h4 M-4 0 q0 4 4 4 q4 0 4 -4 M-5 0 h2 M3 0 h2')],
+ WAREHOUSE:['#87633e',new Path2D('M-5 -1 L0 -4 5 -1 V4 H-5 Z M-2 4 V0 H2 V4')],
+ TRADE_POST:['#916f2e',new Path2D('M-5 -2 H5 L3 -5 H-3 Z M-4 -2 V4 H4 V-2 M-5 1 H5')],
+ CASTLE:['#74596e',new Path2D('M-5 4 V-4 H-3 V-1 H-1 V-4 H1 V-1 H3 V-4 H5 V4 Z M-1 4 V1 H1 V4')],
+ WALL:['#6c7274',new Path2D('M-5 4 V-3 H-3 V-1 H-1 V-3 H1 V-1 H3 V-3 H5 V4 Z M-5 1 H5')],
+ SAWMILL:['#79603a',new Path2D('M-5 3 L3 -5 M-3 3 L-3 1 H-1 V-1 H1 V-3 H3 M-4 4 H5')],
+ MINE:['#62616d',new Path2D('M-5 4 L-2 -4 H2 L5 4 Z M-1 4 V0 H1 V4')],
+ SMELTER:['#a15436',new Path2D('M-4 4 V-2 H1 V-5 H3 V4 Z M-2 3 V0 H1 V3')],
+ SMITHY:['#556479',new Path2D('M-5 -3 H5 L3 0 H1 V3 H4 V4 H-4 V3 H-1 V0 H-3 Z')],
  HALL:['#253f42',new Path2D('M-5 -1 L0 -4.5 5 -1 Z M-3.5 0 v3.5 M0 0 v3.5 M3.5 0 v3.5 M-5 4 h10')],
  HALL_MISSING:['#92483e',new Path2D('M-3.5 -3.5 l7 7 m0 -7 l-7 7')],
  COLONY:['#865394',new Path2D('M-3 4 V-4 h7 l-1.5 2.5 L4 1 h-7')],
@@ -465,10 +492,10 @@ function drawBuildingMarkers(markers){
  for(const m of markers){
   const {px,py,kind,type}=m;
   if(scale>=30||type==='hall'||kind==='PORT'){
-   const name=buildingNames[kind]||kind||'建筑';
+   const name=(buildingNames[kind]||kind||'建筑')+(m.level>1?' Lv.'+m.level:'')+(m.sync&&m.sync!=='synced'?' · '+syncNames[m.sync]:'');
    if(!widths.has(name))widths.set(name,Math.max(10,g.measureText(name).width/2+3));
    const half=widths.get(name);
-   const offsets=kind==='PORT'?[[0,0],[0,28],[-34,12],[34,12],[0,-28]]:[[0,0]];
+   const offsets=kind==='PORT'||m.sync&&m.sync!=='synced'?[[0,0],[0,-28],[-34,12],[34,12],[0,28]]:[[0,0]];
    const placed=offsets.find(([dx,dy])=>{
     const x=px+dx,y=py+dy;
     return x-half>=0&&x+half<=w&&y>=23&&y+20<=h&&reserve(x-half,y-23,x+half,y+20);
@@ -578,7 +605,7 @@ function draw(){
    const px=x0+(m.x+.5)*unit,py=y0+(m.z+.5)*unit;
    if(m.type==='entrance'){
     g.fillStyle='#f3d795';g.fillRect(px-2,py-2,4,4);
-   }else markers.push({type:m.type,kind:m.kind,px,py});
+   }else markers.push({type:m.type,kind:m.kind,sync:m.sync,level:m.level,px,py});
   }
   if(key===selected){
    g.lineWidth=2;g.strokeStyle='#122e31';g.strokeRect(x,y,scale,scale);
@@ -802,7 +829,7 @@ function cityCard(c){
  const guards=current?.war?.guards.find(guard=>guard.city===Number(c.id));
  if(guards)line('驻防 '+guards.soldiers+' 人');
  line('存粮 '+Math.floor(c.food)+' 饱食点 · 木材 '+stock(c.wood)+' · 石材 '+stock(c.stone));
- line('口粮来源 · 抽象工时生产，当前不要求实体农田');
+ line(c.economy?'口粮来源 · 工时生产食物，旧存粮按点数逐步消耗':'口粮来源 · 抽象工时生产，当前不要求实体农田');
  if(c.portStatus)line('港口 · '+c.portStatus);
  if(c.trade){
   const t=c.trade;
@@ -818,14 +845,14 @@ function cityCard(c){
   }
  }
  if(c.claimed!==undefined)line('领地 '+c.claimed+' 区块'+(c.limit===0?' · 无限扩张':c.limit?' / '+c.limit:''));
- if(c.pendingBuildings>0)line('待落地 '+c.pendingBuildings+' 栋 · '+c.pendingBeds+' 床');
+ if(c.pendingBuildings>0)line('等待实景同步 '+c.pendingBuildings+' 栋 · 含 '+c.pendingBeds+' 床（已计入账本能力）');
  if(c.importedSiteStatus)line('游戏存档中的施工状态 · '+c.importedSiteStatus);
  if(c.siteStatus)line('工地 · '+c.siteStatus);
 
  if(c.project){
   const project=c.project, hours=Math.floor(project.paidHours)+' / '+Math.ceil(project.requiredHours)+' 工时';
   const state=project.paused?' · 暂停':c.wood!==undefined && project.paidHours>=project.requiredHours-1e-9?' · 待料':'';
-  line('账本工程 · '+(buildingNames[project.kind]||project.kind)+' · '+hours+state);
+  line('账本工程 · '+(buildingNames[project.kind]||project.kind)+(project.targetId>=0?'升级 #'+project.targetId+' → Lv.'+project.targetLevel:'')+' · '+hours+state);
  }else if(c.offline){
   const spare=c.beds-c.pop;
   line('当前无账本工程'+(spare>0?' · 空床 '+spare:''));
@@ -835,6 +862,37 @@ function cityCard(c){
   const quarry=c.quarry>=8?'采石场已投产':c.located?'采石场施工 '+c.quarry.toFixed(1)+'/8':'尚无采石场';
   line(forest+' · '+quarry);
   if(c.status!=='离线模拟')line(c.status);
+ }
+ if(c.economy){
+  const e=c.economy;line('仓储 '+e.used+' / '+e.capacity+' 格 · 木材栏为可用木板');
+  line('加工 · '+e.production);
+  if(e.defense)line('建筑防御加成 '+Math.round(e.defense*100)+'%');
+  const section=document.createElement('details');section.open=expandedEconomies.has(c.id);
+  const summary=document.createElement('summary');summary.textContent='查看库存与建筑';section.append(summary);
+  section.ontoggle=()=>section.open?expandedEconomies.add(c.id):expandedEconomies.delete(c.id);
+  const add=text=>{const row=document.createElement('output');row.textContent=text;section.append(row)};
+  add('旧粮食储备 '+Math.floor(e.legacyFood)+' 饱食点');
+  for(const item of e.items||[])add('格 '+(item.slot+1)+' · '+itemName(item.item)+' ×'+item.count+(item.custom?' · 含物品数据':''));
+  if(e.used>54)add('地图预览前 54 格；游戏内仓库可分页查看全部');
+  if(e.overflowBatches)add('待掉落批次 '+e.overflowBatches+' · 现场加载后投放');
+  for(const request of e.court||[])add((request.role==='KING'?'国王':'市长')+' #'+request.id+' · 身份权重 '+request.weight+' · '+itemName(request.desired)+' · '+(request.held===request.desired?'已持有':'待满足'));
+  const editable=!actionPending&&(liveAccess?liveConnected&&offlineState?.editable&&!offlineState?.gamePaused:offline&&offlineState?.present&&showOffline);
+  const choose=document.createElement('select');
+  for(const kind of ['WAREHOUSE','TRADE_POST','SAWMILL','MINE','SMELTER','SMITHY','CASTLE','WALL','HOUSE'])choose.add(new Option(buildingNames[kind],kind));
+  const build=document.createElement('button');build.textContent='排入建设工程';build.disabled=!editable||!!c.project;
+  build.onclick=()=>act({action:'building',city:Number(c.id),kind:'build',buildingKind:choose.value});section.append(choose,build);
+  for(const building of (c.buildings||[]).slice(0,60)){
+   add((buildingNames[building.kind]||building.kind)+' #'+building.id+' · Lv.'+(building.level||1)+' · '+(syncNames[building.sync]||'已记录')+(building.beds?' · '+building.beds+' 床':'')+(building.storage?' · '+building.storage+' 格':''));
+   if(['HOUSE','WAREHOUSE','TRADE_POST','CASTLE','SAWMILL','MINE','SMELTER','SMITHY','WALL'].includes(building.kind)){
+    const upgrade=document.createElement('button');upgrade.textContent='升级 #'+building.id;upgrade.disabled=!editable||!!c.project||(building.level||1)>=(['HOUSE','WAREHOUSE'].includes(building.kind)?3:2);
+    upgrade.onclick=()=>act({action:'building',city:Number(c.id),kind:'upgrade',buildingKind:building.kind,id:building.id});section.append(upgrade);
+   }
+   if(['asset_pending','core_only'].includes(building.sync)){
+    const demolish=document.createElement('button');demolish.textContent='拆除 #'+building.id;demolish.disabled=!editable;
+    demolish.onclick=()=>act({action:'building',city:Number(c.id),kind:'demolish',buildingKind:building.kind,id:building.id});section.append(demolish);
+   }
+  }
+  card.append(section);
  }
  const inspect=document.createElement('button');
  inspect.textContent='查看需求';
@@ -853,7 +911,7 @@ function renderTrade(){
  const voyages=current.voyages||[];
  const active=voyages.filter(r=>r.phase!=='delivered');
  const recent=voyages.filter(r=>r.phase==='delivered').slice(0,3);
- const phases={outbound:'去程',returning:'载货返航',delivered:'已交付'};
+ const phases={preparing:'承运调度中',outbound:'取货途中',returning:'载货返程',waiting_storage:'已到达·等待仓位',delivered:'已交付'};
  if(!voyages.length){
   const empty=document.createElement('output');
   empty.textContent='暂无航次';
@@ -865,13 +923,14 @@ function renderTrade(){
   card.className='voyage';
   card.dataset.active=String(phase!=='delivered');
   const label=document.createElement('strong');
-  label.textContent='#'+v.id+' · '+phases[phase]+' · '+v.units+' 石材';
+  label.textContent='#'+v.id+' · '+(v.mode==='land'?'陆运':'海运')+' · '+phases[phase]+' · '+v.units+' 石材';
   card.append(label);
   const lines=[
    '供货 #'+v.seller+' → #'+v.buyer+' · '+(phase==='delivered'?'交付于':'预计到港于')+'第 '+v.arrival+' 周期',
    '货价 '+gold(v.price)+' ＋ 运费 '+gold(v.freight)+' ＝ '+gold(v.price+v.freight)+' 金',
+   '承运城市 #'+(v.carrier||v.buyer)+' · '+((v.carrier||v.buyer)===v.buyer?'自行运输':'委托运输'),
    '底价 '+gold(v.floor)+' · 上限 '+gold(v.ceiling)+' · 备选卖家 '+v.rivals,
-   (v.localCost===undefined?'本地方案不可行':'本地估算 '+gold(v.localCost)+' 金')+' · 最晚周期 '+v.latest
+   (v.localCost==null?'本地方案不可行':'本地估算 '+gold(v.localCost)+' 金')+' · 最晚周期 '+v.latest
   ];
   for(const text of lines){
    const line=document.createElement('output');
@@ -1033,13 +1092,14 @@ function offlineMap(state) {
   if(town.trade?.port){
    const site=town.trade.port.land;
    const berth=town.trade.port.berth;
-   cell(site.x>>4,site.z>>4).points.push({id,...site,type:'port',kind:'PORT',
-    label:'港口 · '+(town.trade.operating?'运营中':'在建')+' · 泊位子格 '+berth.x+', '+berth.z});
+   const sync=town.buildings.find(b=>b.kind==='PORT')?.sync;
+   cell(site.x>>4,site.z>>4).points.push({id,...site,type:'port',kind:'PORT',sync,
+    label:'港口 · '+(town.trade.operating?'账本运营中':'在建')+(sync?' · '+syncNames[sync]:'')+' · 泊位子格 '+berth.x+', '+berth.z});
   }
   for(const road of town.roads)cell(road.x>>4,road.z>>4).roads.push([road.x,road.z]);
-  for(const {x,z,kind,id:bid} of town.buildings){
+  for(const {x,z,kind,id:bid,sync,level} of town.buildings){
    if(kind==='PORT'&&town.trade?.port)continue;
-   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind,label:(buildingNames[kind]||kind||'建筑')+' #'+bid});
+   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind,sync,level,label:buildingLabel(kind,bid,sync)+(level>1?' · Lv.'+level:'')});
   }
   if(town.plots?.length){
    const kinds=new Map(town.buildings.map(building=>[building.id,building.kind]));
@@ -1191,12 +1251,18 @@ async function atlasBitmap(tile){
  atlasTiles.get(key)?.image.close();
  atlasTiles.delete(key);
  atlasTiles.set(key,{...tile,image});
- while(atlasTiles.size>1024){
-  const oldest=atlasTiles.keys().next().value;
-  atlasTiles.get(oldest).image.close();
-  atlasTiles.delete(oldest);
- }
+ trimAtlasTiles();
  return true;
+}
+
+function trimAtlasTiles(view=terrainViewport()){
+ const visible=tile=>view&&tile.x>=view.x&&tile.x<view.x+view.width&&tile.z>=view.z&&tile.z<view.z+view.height;
+ const limit=Math.max(1024,view?view.width*view.height:0);
+ for(const [key,tile] of atlasTiles){
+  if(atlasTiles.size<=limit)break;
+  if(visible(tile))continue;
+  tile.image.close();atlasTiles.delete(key);
+ }
 }
 
 async function receiveState(state,number,refit){
@@ -1246,7 +1312,7 @@ function terrainViewport(){
   return [start,end-start];
  };
  const [x,width]=bounds(cx,w),[z,height]=bounds(cz,h);
- return width>0&&height>0?{step,query:'x='+x+'&z='+z+'&w='+width+'&h='+height+'&step='+step}:null;
+ return width>0&&height>0?{x,z,width,height,step,query:'x='+x+'&z='+z+'&w='+width+'&h='+height+'&step='+step}:null;
 }
 
 async function pollTerrainViewport(){
@@ -1254,6 +1320,7 @@ async function pollTerrainViewport(){
   const viewport=layers[6].checked&&w&&h?terrainViewport():null;
   try{
    if(viewport){
+    trimAtlasTiles(viewport);
     const data=await request('/api/map/view?'+viewport.query);
     if(viewport.query===terrainViewport()?.query){
      atlasView=viewport;

@@ -84,7 +84,7 @@ public final class CityMapTerrain {
     private final AtomicInteger renderBusy = new AtomicInteger();
     private final Set<Key> rendering = ConcurrentHashMap.newKeySet();
     private final Set<Key> changedTiles = ConcurrentHashMap.newKeySet();
-    private record Route(citysim.SeaLanes.Cell from, citysim.SeaLanes.Cell to) {}
+    private record Route(citysim.SeaLanes.Cell from, citysim.SeaLanes.Cell to,boolean land) {}
     private record Navigation(int revision, List<citysim.SeaLanes.Cell> path) {}
     private final AtomicInteger surfaceRevision = new AtomicInteger();
     private final Map<Route, Navigation> seaRoutes = new ConcurrentHashMap<>();
@@ -161,6 +161,18 @@ public final class CityMapTerrain {
                 && tile.material() != null && !tile.material().endsWith("_leaves") && !tile.material().endsWith("_log"));
     }
 
+    /** Cheap hints only: no disk read, seed computation or chunk loading on the simulation path. */
+    public static CityMapSnapshot.Tile cachedSurface(ServerWorld world, int x, int z) {
+        var service = SERVICES.get(world.getServer());
+        if (service == null || service.world != world) return null;
+        var observed = service.atlas.known(x >> 4, z >> 4);
+        if (observed != null) return observed.at(x, z);
+        var key = Key.at(x >> 4, z >> 4, 1);
+        var raster = service.atlas.ready(key);
+        var pixel = raster == null ? null : raster.pixel(key, x, z);
+        return pixel == null ? service.seed(x >> 2, z >> 2, false) : pixel.tile();
+    }
+
     /** Capture the service on the server thread. The returned work reads immutable map
      * records and the same background-safe vanilla generator used by the map renderer. */
     public static java.util.concurrent.Callable<List<Long>> constructionPreflight(ServerWorld world, List<Long> candidates, boolean shore) {
@@ -214,8 +226,14 @@ public final class CityMapTerrain {
     }
 
     public static List<citysim.SeaLanes.Cell> seaRoute(ServerWorld world, citysim.SeaLanes.Cell from, citysim.SeaLanes.Cell to) {
+        return transportRoute(world,from,to,false);
+    }
+    public static List<citysim.SeaLanes.Cell> landRoute(ServerWorld world, citysim.SeaLanes.Cell from, citysim.SeaLanes.Cell to) {
+        return transportRoute(world,from,to,true);
+    }
+    private static List<citysim.SeaLanes.Cell> transportRoute(ServerWorld world, citysim.SeaLanes.Cell from, citysim.SeaLanes.Cell to,boolean land) {
         var service = get(world.getServer());
-        var key = new Route(from, to);
+        var key = new Route(from, to,land);
         var cached = service.seaRoutes.get(key);
         int revision = service.surfaceRevision.get();
         if (cached != null && cached.revision() == revision) return cached.path();
@@ -259,6 +277,7 @@ public final class CityMapTerrain {
                 + Math.abs(key.minZ() + key.span() / 2.0 - cz));
         tiles.sort(near);
         var requested = List.copyOf(tiles);
+        atlas.keepVisible(requested);
         interest = new Interest(List.copyOf(requested), System.nanoTime() + VIEW_TTL);
         var ready = new ArrayList<TileInfo>();
         int fine = 0;
@@ -316,6 +335,7 @@ public final class CityMapTerrain {
         mspt = server.getTickTime();
         deferred = mspt >= settings.guardMs() || !Float.isFinite(mspt);
         if (!Float.isFinite(mspt)) mspt = settings.guardMs();
+        if (interest.expires <= System.nanoTime()) atlas.keepVisible(List.of());
         if (closed || deferred) return;
         long deadline = System.nanoTime() + (long) (Math.max(0, Math.min(settings.budgetMs(), settings.guardMs() - mspt)) * 1_000_000);
         if (server.getTicks() % 10 == 0) {
@@ -438,9 +458,8 @@ public final class CityMapTerrain {
                     var path = citysim.SeaLanes.findRoute(navigation.from(), navigation.to(), citysim.PortTrade.MAX_ROUTE_TILES, cell -> {
                         try {
                             var observed = atlas.observation(cell.x() >> 2, cell.z() >> 2);
-                            if (observed != null) return observed.at(cell.x() * 4 + 2, cell.z() * 4 + 2).water();
-                            var estimate = seed(cell.x(), cell.z(), parallelSeed);
-                            return estimate != null && estimate.water();
+                            var estimate = observed!=null?observed.at(cell.x()*4+2,cell.z()*4+2):seed(cell.x(), cell.z(), parallelSeed);
+                            return estimate!=null && (navigation.land()?!estimate.water()&&!estimate.lava()&&estimate.y()<generator.seaLevel()+160:estimate.water());
                         } catch (IOException unreadable) { return false; }
                     });
                     seaRoutes.put(navigation, new Navigation(revision, path));
@@ -462,7 +481,7 @@ public final class CityMapTerrain {
 
     private boolean queueVisible(List<Key> keys, long deadline) {
         for (Key key : keys) {
-            if (atlas.ready(key) == null && !rendering.contains(key)) return render(key, deadline);
+            if (atlas.needsRender(key) && !rendering.contains(key)) return render(key, deadline);
         }
         return false;
     }
@@ -471,7 +490,7 @@ public final class CityMapTerrain {
         var keys = queue.iterator();
         for (int i = 0; i < 24 && keys.hasNext(); i++) {
             Key key = keys.next();
-            if (atlas.ready(key) != null || rendering.contains(key)) {
+            if (!atlas.needsRender(key) || rendering.contains(key)) {
                 keys.remove();
                 continue;
             }

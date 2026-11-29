@@ -22,7 +22,10 @@ public final class NationExpansion {
     private static final int[][] BEARINGS = {{1, 0}, {1, 1}, {0, 1}, {-1, 1},
             {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
 
-    public record Supplies(int settlers, double food, double wood, double stone) {}
+    public record Supplies(int settlers, double food, double wood, double stone,List<Stockpile.Goods> lumber) {
+        public Supplies(int settlers,double food,double wood,double stone){this(settlers,food,wood,stone,List.of());}
+        public Supplies{lumber=lumber==null?List.of():List.copyOf(lumber);}
+    }
     public record Departure(Supplies supplies, List<Integer> retired) {}
     public record Target(long chunk, int steps) {
         public int travelTime() { return 6 + 2 * steps; }
@@ -49,9 +52,10 @@ public final class NationExpansion {
         if (!ready(source)) return null;
         Supplies supplies = needed(source);
         source.population -= supplies.settlers();
-        source.foodPoints -= supplies.food();
-        source.timber -= supplies.wood();
-        source.stone -= supplies.stone();
+        source.consumeFood(supplies.food());
+        if(source.economy.enabled)supplies=new Supplies(supplies.settlers(),supplies.food(),supplies.wood(),supplies.stone(),source.economy.stock.extract(source.economy.plankTypes(),(int)supplies.wood()));
+        else source.takeTimber((int)supplies.wood());
+        source.takeStone((int)supplies.stone());
 
         // Prefer residents who do not have an individual record. IDs of any retired records are never reused.
         List<Integer> retired = new ArrayList<>();
@@ -66,9 +70,10 @@ public final class NationExpansion {
     /** The same transfer credits a successful settlement or returns its supplies to the origin. */
     public static void receive(CityLedger receiving, Supplies supplies) {
         receiving.population += supplies.settlers();
-        receiving.foodPoints += supplies.food();
-        receiving.timber += supplies.wood();
-        receiving.stone += supplies.stone();
+        receiving.addFood(supplies.food());
+        if(receiving.economy.enabled&&!supplies.lumber().isEmpty()){receiving.economy.credit(supplies.lumber(),0);receiving.economy.refresh(receiving);}
+        else receiving.addTimber(supplies.wood());
+        receiving.addStone(supplies.stone());
     }
 
     public static Target find(Set<Long> frontier, long center, int direction,

@@ -333,6 +333,7 @@ public final class CityNations {
             tag.putDouble("food", team.cargo().food());
             tag.putDouble("wood", team.cargo().wood());
             tag.putDouble("stone", team.cargo().stone());
+            tag.putByteArray("lumber",new com.google.gson.Gson().toJson(team.cargo().lumber()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             if (team.hall() != null) tag.putLong("hall", team.hall().asLong());
             trips.add(tag);
         }
@@ -365,7 +366,9 @@ public final class CityNations {
             var tag = trips.getCompound(i);
             int nation = tag.getInt("nation"), sourceId = tag.getInt("source");
             var source = registry.byId(sourceId);
-            var cargo = new Supplies(tag.getInt("settlers"), tag.getDouble("food"), tag.getDouble("wood"), tag.getDouble("stone"));
+            var lumber=tag.contains("lumber",NbtElement.BYTE_ARRAY_TYPE)?new com.google.gson.Gson().fromJson(
+                    new String(tag.getByteArray("lumber"),java.nio.charset.StandardCharsets.UTF_8),citysim.Stockpile.Goods[].class):new citysim.Stockpile.Goods[0];
+            var cargo = new Supplies(tag.getInt("settlers"), tag.getDouble("food"), tag.getDouble("wood"), tag.getDouble("stone"),List.of(lumber));
             long target = tag.getLong("target"), departed = tag.getLong("departed"), arrival = tag.getLong("arrival");
             BlockPos hall = tag.contains("hall", NbtElement.LONG_TYPE) ? BlockPos.fromLong(tag.getLong("hall")) : null;
             if (source == null || !source.isFounded() || source.nationId != nation || !nations.containsKey(nation)

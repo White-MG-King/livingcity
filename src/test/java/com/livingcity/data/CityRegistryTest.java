@@ -66,7 +66,7 @@ final class CityRegistryTest {
                 "legacy repair kept an unreachable enclave or removed a competitor's territory");
         check(migrated.byId(1).buildingAnchor(3).equals(first.buildingAnchor(3)),
                 "legacy repair removed a building anchor");
-        var economy = first.harness().city;
+        var economy = new citysim.CityLedger(0,new citysim.CityConfig()); // Keep coverage of the legacy compatibility engine.
         check(economy.runIndustry(5)==0 && economy.timber==0,"timber without forest");
         economy.forestAvailable=true;
         economy.runIndustry(6);economy.runIndustry(6);
@@ -152,9 +152,9 @@ final class CityRegistryTest {
         ledger.cycleCount = 80;
         while (registry.worldCycle() < 80) registry.advanceWorldCycle();
         ledger.population = 32;
-        ledger.foodPoints = 2400;
-        ledger.timber = 64;
-        ledger.stone = 32;
+        ledger.addFood(2400);
+        ledger.addTimber(64);
+        ledger.addStone(32);
         check(registry.nations().dispatch(registry, source, k -> false, id -> {})
                 == CityNations.Dispatch.NO_LAND && ledger.population == 32, "failed search charged the city");
         check(registry.nations().dispatch(registry, source, k -> true, id -> {})

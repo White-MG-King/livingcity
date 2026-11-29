@@ -21,7 +21,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiFunction;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -87,14 +89,34 @@ final class TerrainAtlas {
 
     private final Object io = new Object();
     private final Path directory;
+    private final int imageCache;
     private final Map<Key, Raster> images = new LinkedHashMap<>(256, .75f, true);
     private final Map<Long, Optional<Observation>> observed = new LinkedHashMap<>(256, .75f, true);
     private final Map<Key, RenderJob> rendering = new LinkedHashMap<>();
+    private final Set<Key> dirty = ConcurrentHashMap.newKeySet();
+    private Set<Key> visible = Set.of(); // guarded by images; viewport comes from the HTTP reader
 
-    TerrainAtlas(Path directory) { this.directory = directory; }
+    TerrainAtlas(Path directory) { this(directory, IMAGE_CACHE); }
+    TerrainAtlas(Path directory, int imageCache) {
+        if (imageCache < 1) throw new IllegalArgumentException("Image cache must be positive");
+        this.directory = directory;
+        this.imageCache = imageCache;
+    }
 
     Raster ready(Key key) {
         synchronized (images) { return images.get(key); }
+    }
+
+    boolean needsRender(Key key) { return dirty.contains(key) || ready(key) == null; }
+
+    /** Keep the requested full-resolution view resident, evicting offscreen images first. */
+    void keepVisible(List<Key> keys) {
+        var next = Set.copyOf(keys);
+        synchronized (images) {
+            if (visible.equals(next)) return;
+            visible = next;
+            trimImages();
+        }
     }
 
     Observation known(int x, int z) {
@@ -111,7 +133,8 @@ final class TerrainAtlas {
             for (Key key : affected(surface.x, surface.z)) {
                 RenderJob job = rendering.get(key);
                 if (job != null) job.stale = true;
-                synchronized (images) { images.remove(key); }
+                // A stale raster is still a valid display fallback until its replacement is ready.
+                synchronized (images) { if (images.containsKey(key)) dirty.add(key); }
                 Files.deleteIfExists(rasterPath(key));
             }
             write(surfacePath(surface.x, surface.z), surface);
@@ -126,6 +149,7 @@ final class TerrainAtlas {
             Raster cached = read(rasterPath(key), Raster.class);
             if (cached != null && cached.format() == RENDER_FORMAT) {
                 rememberImage(key, cached);
+                dirty.remove(key);
                 return cached;
             }
             rendering.put(key, job);
@@ -171,6 +195,7 @@ final class TerrainAtlas {
                 if (job.stale) return null;
                 write(rasterPath(key), raster);
                 rememberImage(key, raster);
+                dirty.remove(key);
             }
             return raster;
         } finally {
@@ -210,7 +235,16 @@ final class TerrainAtlas {
     private void rememberImage(Key key, Raster image) {
         synchronized (images) {
             images.put(key, image);
-            if (images.size() > IMAGE_CACHE) images.remove(images.keySet().iterator().next());
+            trimImages();
+        }
+    }
+
+    private void trimImages() {
+        int limit = Math.max(imageCache, visible.size());
+        var keys = images.keySet().iterator();
+        while (images.size() > limit && keys.hasNext()) {
+            Key key = keys.next();
+            if (!visible.contains(key)) { keys.remove(); dirty.remove(key); }
         }
     }
 

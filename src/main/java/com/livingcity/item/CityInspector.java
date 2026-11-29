@@ -64,8 +64,8 @@ public final class CityInspector extends Item {
         data.putInt("id", city.id);
         data.putInt("population", ledger.population);
         data.putInt("beds", ledger.totalBeds());
-        data.putInt("pendingBeds", ledger.pendingBeds());
-        data.putInt("pendingBuildings", ledger.pendingBuildings());
+        data.putInt("pendingBeds", city.land.pendingSyncBeds(city));
+        data.putInt("pendingBuildings", city.land.pendingSync(city));
         data.putString("siteStatus", com.livingcity.sensor.CitySimTicker.siteStatus(server, city));
         data.putString("portStatus", city.land.portStatus());
         data.putString("resourceStatus", ledger.forestAvailable ? "林业已接通 · 采集消耗工时"

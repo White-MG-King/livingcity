@@ -23,11 +23,13 @@ public final class TerrainAtlasTest {
         testSeedGrid();
         testShading();
         testWaterDepth();
+        testVisibleCache();
+        testInterruptedRefresh();
         var origin = new citysim.SeaLanes.Cell(0, 0);
         var goal = new citysim.SeaLanes.Cell(3, 0);
         var route = citysim.SeaLanes.findRoute(origin, goal, 8, cell -> cell.z() == 1 || cell.z() == 0 && cell.x() != 1);
         require(route.size() == 6 && route.get(0).equals(origin) && route.get(5).equals(goal), "Lazy sea route crossed land");
-        System.out.println("ATLAS PASS: per-block saved surface, plants, 4x4 seed grid, gold, shading and tile boundaries");
+        System.out.println("ATLAS PASS: per-block saved surface, plants, 4x4 seed grid, gold, shading, tile boundaries, visible cache retention and atomic refresh");
     }
 
     private static void testWaterDepth() throws IOException {
@@ -124,7 +126,52 @@ public final class TerrainAtlasTest {
         var changed = new ArrayList<>(old.tiles());
         changed.set(5 * 16 + 15, new Tile(66, "plains", false, "grass_block", false, 0x80a060));
         atlas.put(new TerrainAtlas.Observation(7, 0, 2, true, changed));
-        require(atlas.ready(left) == null && atlas.ready(right) == null, "Edit left a stale neighbouring tile shadow");
+        require(atlas.ready(left) == a && atlas.ready(right) == b && atlas.needsRender(left) && atlas.needsRender(right),
+                "An edit removed the old display image or failed to queue neighbouring shadows");
+        var refreshed = atlas.render(left, (x, z) -> new Tile(64, "plains", false, null, false));
+        require(refreshed != a && atlas.ready(left) == refreshed && !atlas.needsRender(left)
+                && atlas.ready(right) == b && atlas.needsRender(right), "Refresh was not published independently for each tile");
+    }
+
+    private static void testVisibleCache() throws IOException {
+        var atlas = new TerrainAtlas(Files.createTempDirectory("livingcity-visible-test-"), 4);
+        var visible = java.util.stream.IntStream.range(0, 6).mapToObj(x -> new TerrainAtlas.Key(x, 0, 1)).toList();
+        atlas.keepVisible(visible);
+        for (var key : visible) atlas.render(key, (x, z) -> new Tile(64, "plains", false, null, false));
+        for (var key : visible) require(atlas.ready(key) != null, "A visible tile was evicted by the fixed cache limit");
+        var offscreen = new TerrainAtlas.Key(20, 0, 1);
+        atlas.render(offscreen, (x, z) -> new Tile(64, "plains", false, null, false));
+        require(atlas.ready(offscreen) == null, "Offscreen render displaced a pinned view");
+        for (var key : visible) require(atlas.ready(key) != null, "Offscreen work created a visible hole");
+        atlas.keepVisible(List.of(visible.get(0)));
+        require(atlas.ready(visible.get(0)) != null && visible.stream().filter(k -> atlas.ready(k) != null).count() == 4,
+                "Moving the view failed to release offscreen cache entries");
+        atlas.keepVisible(List.of(offscreen));
+        require(atlas.render(offscreen, (x, z) -> { throw new AssertionError("saved raster unnecessarily recomputed"); }) != null,
+                "Evicted raster was not available from disk");
+    }
+
+    private static void testInterruptedRefresh() throws IOException {
+        var atlas = new TerrainAtlas(Files.createTempDirectory("livingcity-refresh-test-"));
+        var key = new TerrainAtlas.Key(0, 0, 1);
+        var old = atlas.render(key, (x, z) -> new Tile(64, "plains", false, null, false));
+        var ground = java.util.Collections.nCopies(256, new Tile(64, "plains", false, "grass_block", false));
+        atlas.put(new TerrainAtlas.Observation(0, 0, 1, true, ground));
+        require(atlas.render(key, (x, z) -> null) == null && atlas.ready(key) == old && atlas.needsRender(key),
+                "Incomplete refresh removed the display fallback");
+        var changed = new java.util.concurrent.atomic.AtomicBoolean();
+        var interrupted = atlas.render(key, (x, z) -> {
+            if (changed.compareAndSet(false, true)) try {
+                atlas.put(new TerrainAtlas.Observation(0, 0, 2, true,
+                        java.util.Collections.nCopies(256, new Tile(65, "plains", false, "gold_block", false))));
+            } catch (IOException error) { throw new java.io.UncheckedIOException(error); }
+            return new Tile(64, "plains", false, null, false);
+        });
+        require(interrupted == null && atlas.ready(key) == old && atlas.needsRender(key),
+                "A stale in-flight refresh replaced the old display image");
+        var latest = atlas.render(key, (x, z) -> new Tile(64, "plains", false, null, false));
+        require(latest != null && latest != old && atlas.ready(key) == latest && !atlas.needsRender(key),
+                "Completed refresh was not swapped in");
     }
 
     private static void require(boolean value, String message) {

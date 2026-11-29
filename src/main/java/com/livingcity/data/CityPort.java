@@ -38,6 +38,29 @@ final class CityPort {
     record Planned(Site site, CityTerrain.Plan blocks, CityRoads.Access road) {}
     record Attempt(Planned plan, String reason) {}
 
+    /** Provisional coast from existing map hints; physical validation is a separate job. */
+    static Site forecast(CityData city, long chunk, int index,
+                         java.util.function.BiFunction<Integer, Integer, CityMapSnapshot.Tile> map) {
+        int x = CityData.xOf(chunk) * 16 + (index / 4 % 4) * 4 + 2;
+        int z = CityData.zOf(chunk) * 16 + index / 16 * 4 + 2;
+        var land = map.apply(x, z);
+        if (land == null || land.water() || land.lava()) return null;
+        var turn = BlockRotation.values()[index % 4];
+        var design = CityBlueprint.design("port", turn);
+        var water = new BlockPos(x, land.y(), z).offset(design.facing().getOpposite(), Math.max(design.width(), design.depth()) + 4);
+        var berth = new Cell(water.getX() >> 2, water.getZ() >> 2);
+        var wet = map.apply(berth.x() * 4 + 2, berth.z() * 4 + 2);
+        if (wet == null || !wet.water() || wet.lava() || land.y() > wet.y() + 1 || wet.y() + 1 - land.y() > 2) return null;
+        var site = new Site(new BlockPos(x, wet.y() + 1, z).subtract(design.entrance()), turn, berth);
+        var plot = site.plot();
+        var hall = city.townHallPos();
+        if (plot.intersects(new CityPlot(hall.getX() - 1, hall.getZ() - 1, 3, 3))
+                || city.land.mapQuarry() != null && plot.contains(city.land.mapQuarry())
+                || !city.registry.canClaimPlot(city, plot) || city.land.overlapsParcel(plot, plot.chunkKeys())
+                || city.land.mapVirtualPlots().values().stream().anyMatch(plot::intersects)) return null;
+        return site;
+    }
+
     static Site candidate(ServerWorld world, CityData city, long chunk, int index) {
         int column = COLUMN_ORDER.get(index / 4);
         int x = (CityData.xOf(chunk) << 4) + column % 16;

@@ -258,6 +258,15 @@ public final class LiveCityMap {
         }
         CityData root = CityData.get(game);
         switch (action) {
+            case "building" -> {
+                var registry=CityRegistry.get(game);var city=registry.byId(integer(command,"city"));
+                if(city==null||!city.isFounded())throw new HttpProblem(400,"城市不存在");
+                String kind=command.get("kind").getAsString();int id=command.has("id")?integer(command,"id"):-1;
+                boolean ok=kind.equals("demolish")?city.land.queueDemolition(game.getOverworld(),city,id)
+                        :city.harness().city.requestBuilding(citysim.BuildingKind.valueOf(command.get("buildingKind").getAsString()),kind.equals("upgrade")?id:-1);
+                if(!ok)throw new HttpProblem(409,"已有工程进行中、建筑不存在或已到最高等级");
+                city.markDirty();
+            }
             case "surveySettings" -> {
                 try {
                     var registry = CityRegistry.get(game);

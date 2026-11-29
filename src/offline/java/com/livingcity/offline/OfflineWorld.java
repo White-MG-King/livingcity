@@ -36,23 +36,26 @@ final class OfflineWorld implements WarSimulation.World {
     record Sample(int x, int z, int y, String biome, boolean water, List<Tile> tiles) {
         Tile tile(int quartX, int quartZ) { return tiles.get((quartZ & 3) * 4 + (quartX & 3)); }
     }
-    record Building(int id, String kind, int x, int z) {}
+    record Building(int id, String kind, int x, int z, String sync,int level,int beds,int storage,double defense) {
+        Building(int id, String kind, int x, int z) { this(id, kind, x, z, "pending",1,0,0,0); }
+        Building(int id, String kind, int x, int z,String sync) { this(id, kind, x, z, sync,1,0,0,0); }
+    }
     record Site(int x, int z) {
         Cell tile() { return new Cell(x >> 2, z >> 2); }
     }
     record Port(Site land, Cell berth) {}
-    record Project(String kind, double paidHours, double requiredHours, boolean paused) {}
+    record Project(String kind, double paidHours, double requiredHours, boolean paused, int targetId, int targetLevel) {}
     record CityView(int id, int nationId, String nationName, boolean capital, int x, int z, Site hall, Site quarrySite,
                     int pop, int beds, int pendingBeds, int pendingBuildings,
                     long cycle, double food, double wood,
                     double stone, double quarry, boolean forest, int[] forestChunk, Project project, String status,
                     String importedSiteStatus, List<LongPair> chunks, List<Site> roads, List<Building> buildings,
-                    CityNeedsReport needs, OfflineMarket.AccountView trade) {}
+                    CityNeedsReport needs, OfflineMarket.AccountView trade,citysim.CityEconomy.View economy) {}
     record LongPair(int x, int z) {}
 
     private static final Set<String> TREES = Set.of("forest", "flower_forest", "birch_forest", "old_growth_birch_forest",
             "dark_forest", "taiga", "snowy_taiga", "old_growth_pine_taiga", "old_growth_spruce_taiga",
-            "jungle", "bamboo_jungle", "sparse_jungle");
+            "jungle", "bamboo_jungle", "sparse_jungle", "savanna", "savanna_plateau", "windswept_savanna", "mangrove_swamp", "cherry_grove");
     static final int MAX_SAMPLES = 25_000;
     static final int MAX_CITIES = 64;
     final long seed;
@@ -139,10 +142,10 @@ final class OfflineWorld implements WarSimulation.World {
         for (Town town : world.towns) {
             CityLedger city = town.sim.city;
             city.portWork = CityLedger.PORT_HOURS;
-            city.timber = 80;
-            city.foodPoints = 2000;
+            city.addTimber(80);
+            city.addFood(2000);
             if (town.id == 1) city.population = 12;
-            else city.stone = 64;
+            else city.addStone(64);
         }
         return world;
     }
@@ -163,7 +166,7 @@ final class OfflineWorld implements WarSimulation.World {
                 case 2 -> 48;
                 default -> 4;
             };
-            ledger.foodPoints = 6500;
+            ledger.addFood(6500);
             if (ledger.population > 8) ledger.placeExisting(BuildingKind.HOUSE, ledger.population - 8);
         }
         world.war = new WarSimulation();
@@ -282,6 +285,21 @@ final class OfflineWorld implements WarSimulation.World {
         Sample sample = samples.get(chunkOf(cell));
         return sample == null ? null : sample.tile(cell.x(), cell.z());
     }
+    private final Map<String,List<Cell>> landRoutes=new LinkedHashMap<>();
+    List<Cell> landRoute(Cell from,Cell to) {
+        String key=from+"/"+to+"/"+samples.size();
+        if(landRoutes.containsKey(key))return landRoutes.get(key);
+        var route=SeaLanes.findRoute(from,to,citysim.PortTrade.MAX_ROUTE_TILES,cell->{var ground=tile(cell);return ground!=null&&!ground.water()&&ground.y()<223;});
+        if(landRoutes.size()>512)landRoutes.clear();landRoutes.put(key,route);return route;
+    }
+    boolean buildingAction(int cityId,String action,BuildingKind kind,int buildingId) {
+        Town town=towns.stream().filter(t->t.id==cityId).findFirst().orElseThrow(()->new IllegalArgumentException("城市不存在"));
+        if(!action.equals("demolish"))return town.sim.city.requestBuilding(kind,action.equals("upgrade")?buildingId:-1);
+        var building=town.sim.city.buildings.stream().filter(b->b.id==buildingId&&b.state!=BuildingEntry.State.RUIN).findFirst().orElse(null);
+        if(building==null)return false;building.state=BuildingEntry.State.RUIN;town.sim.city.economy.resize(town.sim.city,buildingId);town.buildings.remove(buildingId);
+        if(town.sim.city.activeProject!=null&&town.sim.city.activeProject.targetId==buildingId)town.sim.city.activeProject=null;
+        return true;
+    }
 
     private static long chunkOf(Cell tile) {
         return CityFrontier.key(tile.x() >> 2, tile.z() >> 2);
@@ -354,6 +372,8 @@ final class OfflineWorld implements WarSimulation.World {
                     .anyMatch(tile -> !tile.water() && TREES.contains(tile.biome()))) {
                 best = distance;
                 town.forest = new int[]{sample.x(), sample.z()};
+                town.sim.city.economy.woods=sample.tiles().stream().filter(tile->!tile.water()&&TREES.contains(tile.biome()))
+                        .flatMap(tile->citysim.ProductionRecipe.woods(tile.biome()).stream()).distinct().toList();
             }
         }
         town.sim.city.forestAvailable = town.forest != null;
@@ -460,7 +480,7 @@ final class OfflineWorld implements WarSimulation.World {
         CityLedger ledger = town.sim.city;
         BuildingEntry waiting = null;
         for (BuildingEntry entry : ledger.buildings) {
-            if (entry.state != BuildingEntry.State.UNDER_CONSTRUCTION || town.buildings.containsKey(entry.id)) continue;
+            if (entry.state == BuildingEntry.State.RUIN || entry.kind == BuildingKind.PORT || town.buildings.containsKey(entry.id)) continue;
             if (waiting == null || entry.kind == BuildingKind.HOUSE) waiting = entry;
             if (entry.kind == BuildingKind.HOUSE) break;
         }
@@ -472,7 +492,7 @@ final class OfflineWorld implements WarSimulation.World {
         Site marker = drySite(plot);
         town.buildings.put(waiting.id, new Building(waiting.id, waiting.kind.name(), marker.x(), marker.z()));
         connectBuilding(town, plot);
-        ledger.finishConstruction(waiting);
+        // Core delivery already activated capacity; this is only a map position.
     }
 
     private void expand(Town town) {
@@ -553,18 +573,27 @@ final class OfflineWorld implements WarSimulation.World {
         for (Town town : towns) {
             var ledger = town.sim.city;
             var p = ledger.activeProject;
-            Project project = p == null ? null : new Project(p.kind.name(), p.paidHours, p.requiredHours, p.paused);
+            Project project = p == null ? null : new Project(p.kind.name(), p.paidHours, p.requiredHours, p.paused,p.targetId,p.targetLevel);
             String status = town.mapFull ? "采样范围内无可扩张陆地"
                     : !unlimited && town.chunks.size() >= limit ? "已达领地上限"
                     : timedExpansion ? "定时扩张 · 距下次 "
                     + (CityRules.EXPANSION_INTERVAL - ledger.cycleCount % CityRules.EXPANSION_INTERVAL) + " 周期" : "离线模拟";
+            var mapped = ledger.buildings.stream().filter(b -> b.state != BuildingEntry.State.RUIN).map(b -> {
+                var point=town.buildings.getOrDefault(b.id,new Building(b.id,b.kind.name(),town.hall.x(),town.hall.z(),"unlocated"));
+                var definition=citysim.BuildingDefinitions.get(b.kind);
+                return new Building(b.id,b.kind.name(),point.x,point.z,definition!=null&&citysim.BuildingDefinitions.blueprint(b)==null?"asset_pending":point.sync,
+                        b.level,b.bedCount,b.kind==BuildingKind.WAREHOUSE?54*b.level:0,definition==null?0:definition.defense()*b.level);
+            }).toList();
+            int pendingCount = (int) mapped.stream().filter(b -> !b.sync().equals("synced")).count();
+            int pendingBeds = ledger.buildings.stream().filter(b -> b.kind == BuildingKind.HOUSE && b.state == BuildingEntry.State.ACTIVE
+                    && (!town.buildings.containsKey(b.id) || !town.buildings.get(b.id).sync().equals("synced"))).mapToInt(b -> b.bedCount).sum();
             result.add(new CityView(town.id, town.nation, nationNames.getOrDefault(town.nation, ""),
                     capital(town.nation) == town.id, CityFrontier.x(town.center), CityFrontier.z(town.center),
-                    town.hall, town.quarry, ledger.population, ledger.totalBeds(), ledger.pendingBeds(), ledger.pendingBuildings(),
+                    town.hall, town.quarry, ledger.population, ledger.totalBeds(), pendingBeds, pendingCount,
                     ledger.cycleCount, ledger.foodPoints, ledger.timber,
                     ledger.stone, ledger.quarryWork, ledger.forestAvailable, town.forest, project, status, town.importedSiteStatus,
                     town.chunks.stream().map(k -> new LongPair(CityFrontier.x(k), CityFrontier.z(k))).toList(),
-                    List.copyOf(town.roads), List.copyOf(town.buildings.values()), CityNeedsReport.read(ledger), market.view(town, cycle)));
+                    List.copyOf(town.roads), mapped, CityNeedsReport.read(ledger), market.view(town, cycle),ledger.economy.view(ledger)));
         }
         return result;
     }
@@ -599,7 +628,7 @@ final class OfflineWorld implements WarSimulation.World {
             this.hall = hall;
             CityConfig config = new CityConfig();
             config.requireBuildingMaterials = true;
-            config.deferBuildingActivation = true;
+            config.deferBuildingActivation = false;
             sim = new SimHarness(seed ^ center, config);
             sim.city.population = 8;
             sim.city.foodPoints = 480;
@@ -608,6 +637,7 @@ final class OfflineWorld implements WarSimulation.World {
                     hall.x() - 1, hall.z() + 1));
             chunks.add(center);
             streetAccess.put(center, hall);
+            sim.city.enableEconomy();
         }
 
         Town(int id, NbtCompound city, long seed) {
@@ -641,9 +671,24 @@ final class OfflineWorld implements WarSimulation.World {
                 if (!anchors.contains(key, NbtElement.LONG_TYPE)) continue;
                 Site site = position(anchors.getLong(key));
                 used.add(CityFrontier.key(site.x() >> 4, site.z() >> 4));
-                buildings.put(entry.id, new Building(entry.id, entry.kind.name(), site.x(), site.z()));
+                String sync = city.getCompound("projectionStates").getString(key);
+                buildings.put(entry.id, new Building(entry.id, entry.kind.name(), site.x(), site.z(), sync.isEmpty() ? "synced" : sync));
             }
-            sim.city.requireBuildingPlacement(buildings::containsKey);
+            sim.city.allowVirtualBuildings();
+            sim.city.enableEconomy();
+            var virtualSites = city.getCompound("virtualSites").copy();
+            var partialSites = city.getCompound("buildingPlots");
+            for (String key : partialSites.getKeys()) virtualSites.put(key, partialSites.get(key));
+            for (BuildingEntry entry : sim.city.buildings) {
+                String key = Integer.toString(entry.id);
+                if (buildings.containsKey(entry.id) || !virtualSites.contains(key, NbtElement.COMPOUND_TYPE)) continue;
+                var plot = virtualSites.getCompound(key);
+                int x = plot.getInt("x") + plot.getInt("width") / 2;
+                int z = plot.getInt("z") + plot.getInt("depth") / 2;
+                used.add(CityFrontier.key(x >> 4, z >> 4));
+                String sync = city.contains("buildId") && city.getInt("buildId") == entry.id ? "syncing" : "pending";
+                buildings.put(entry.id, new Building(entry.id, entry.kind.name(), x, z, sync));
+            }
             var footprints = city.getCompound("buildingPlots");
             for (String key : footprints.getKeys()) {
                 var lot = footprints.getCompound(key);

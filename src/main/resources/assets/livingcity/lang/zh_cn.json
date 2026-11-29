@@ -93,7 +93,7 @@
 	"message.livingcity.inspector_no_city": "这里没有可查看的城市领地。",
 	"screen.livingcity.inspector.title": "城市 #%s",
 	"screen.livingcity.inspector.metrics": "人口 %s · 可用床位 %s · 领地 %s 区块 · 周期 %s",
-	"screen.livingcity.inspector.site": "待落地 %s 栋 · %s 床 · %s",
+	"screen.livingcity.inspector.site": "待同步 %s 栋 · 含 %s 床（已生效）· %s",
 	"screen.livingcity.inspector.stock": "存粮 %s 饱食点 · 木材 %s · 石材 %s",
 	"screen.livingcity.inspector.none": "无可竞标的需求",
 	"screen.livingcity.inspector.priority": "当前优先需求 · %s",
@@ -121,5 +121,6 @@
 	"screen.livingcity.inspector.unit.6": "人",
 	"screen.livingcity.inspector.building.HOUSE": "住宅",
 	"screen.livingcity.inspector.building.WELL": "水井",
-	"screen.livingcity.inspector.building.PLAZA": "广场"
+	"screen.livingcity.inspector.building.PLAZA": "广场",
+	"block.livingcity.warehouse": "城市仓库"
 }
