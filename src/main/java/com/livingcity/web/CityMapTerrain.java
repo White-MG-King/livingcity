@@ -176,38 +176,48 @@ public final class CityMapTerrain {
     /** Capture the service on the server thread. The returned work reads immutable map
      * records and the same background-safe vanilla generator used by the map renderer. */
     public static java.util.concurrent.Callable<List<Long>> constructionPreflight(ServerWorld world, List<Long> candidates, boolean shore) {
-        var service = get(world.getServer());
         var snapshot = List.copyOf(candidates);
-        return () -> {
-            var scores = new LinkedHashMap<Long, Integer>();
-            for (long key : snapshot) {
-                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-                int x = CityData.xOf(key), z = CityData.zOf(key);
-                int score = 0;
-                try {
-                    var observed = service.atlas.observation(x, z);
-                    if (observed != null) {
-                        boolean dry = observed.tiles().stream().anyMatch(t -> !t.water() && !t.lava());
-                        boolean water = observed.tiles().stream().anyMatch(CityMapSnapshot.Tile::water);
-                        score = !dry ? 100 : shore && water ? -20 : -5;
-                    } else {
-                        var tile = service.seed(x * 4 + 2, z * 4 + 2, service.parallelSeed);
-                        if (tile != null) score = tile.lava() ? 100 : tile.water() ? 20 : 0;
+        if (world != world.getServer().getOverworld()) return () -> snapshot;
+        var service = get(world.getServer());
+        return () -> rankConstruction(service.atlas, snapshot, shore,
+                (x, z) -> service.seed(x, z, service.parallelSeed));
+    }
+
+    private record ConstructionScore(int surface, double slope) {}
+
+    static List<Long> rankConstruction(TerrainAtlas atlas, List<Long> candidates, boolean shore,
+                                       java.util.function.BiFunction<Integer, Integer, CityMapSnapshot.Tile> seed)
+            throws InterruptedException {
+        var scores = new LinkedHashMap<Long, ConstructionScore>();
+        for (long key : candidates) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            int x = CityData.xOf(key), z = CityData.zOf(key);
+            int surface = 0;
+            double slope = 0.5;
+            try {
+                var observed = atlas.constructionTerrain(x, z);
+                if (observed != null) {
+                    surface = !observed.dry() ? 100 : shore && observed.water() ? -20 : -5;
+                    slope = observed.slopeCost();
+                } else {
+                    var tile = seed.apply(x * 4 + 2, z * 4 + 2);
+                    if (tile != null) surface = tile.lava() ? 100 : tile.water() ? 20 : 0;
+                }
+                if (shore && surface < 100) {
+                    for (int[] off : new int[][]{{-6,0},{6,0},{0,-6},{0,6}}) {
+                        var tile = seed.apply(x * 4 + 2 + off[0], z * 4 + 2 + off[1]);
+                        if (tile != null && tile.water()) { surface -= 10; break; }
                     }
-                    if (shore && score < 100) {
-                        for (int[] off : new int[][]{{-6,0},{6,0},{0,-6},{0,6}}) {
-                            var tile = service.seed(x * 4 + 2 + off[0], z * 4 + 2 + off[1], service.parallelSeed);
-                            if (tile != null && tile.water()) { score -= 10; break; }
-                        }
-                    }
-                } catch (IOException unreadable) { /* Unknown terrain remains a field-survey candidate. */ }
-                scores.put(key, score);
-            }
-            return snapshot.stream().sorted(java.util.Comparator.comparingInt(scores::get)).toList();
-        };
+                }
+            } catch (IOException unreadable) { /* Unknown terrain remains a field-survey candidate. */ }
+            scores.put(key, new ConstructionScore(surface, slope));
+        }
+        var order = Comparator.comparingInt(ConstructionScore::surface).thenComparingDouble(ConstructionScore::slope);
+        return candidates.stream().sorted(Comparator.comparing(scores::get, order)).toList();
     }
 
     public static void observeConstruction(ServerWorld world, List<Long> chunks) {
+        if (world != world.getServer().getOverworld()) return;
         var service = get(world.getServer());
         for (long key : chunks) if (service.constructionSamples.size() < SAMPLE_QUEUE_LIMIT) {
             long packed = ChunkPos.toLong(CityData.xOf(key), CityData.zOf(key));
@@ -221,6 +231,7 @@ public final class CityMapTerrain {
     }
 
     public static boolean constructionCaptured(ServerWorld world, Set<Long> chunks) {
+        if (world != world.getServer().getOverworld()) return true;
         var service = get(world.getServer());
         return chunks.stream().noneMatch(key -> service.constructionSamples.contains(ChunkPos.toLong(CityData.xOf(key), CityData.zOf(key))));
     }
@@ -597,6 +608,17 @@ public final class CityMapTerrain {
         }
     }
 
+    static boolean paintImportBatch(TerrainAtlas atlas, Set<Key> pendingPaint, Set<Key> rendering,
+                                    java.util.function.Consumer<Key> painted, java.util.function.Predicate<Key> render) {
+        var pending = pendingPaint.iterator();
+        for (int i = 0; i < 24 && pending.hasNext(); i++) {
+            Key key = pending.next();
+            if (!atlas.needsRender(key)) painted.accept(key);
+            else if (!rendering.contains(key)) return render.test(key);
+        }
+        return false;
+    }
+
     private final class ImportJob {
         private final ChunkPos center;
         private final AtomicInteger scanned = new AtomicInteger(), saved = new AtomicInteger(), skipped = new AtomicInteger();
@@ -661,13 +683,7 @@ public final class CityMapTerrain {
         }
 
         private boolean paint(long deadline) {
-            var pending = pendingPaint.iterator();
-            for (int i = 0; i < 24 && pending.hasNext(); i++) {
-                Key key = pending.next();
-                if (atlas.ready(key) != null) painted(key);
-                else if (!rendering.contains(key)) return render(key, deadline);
-            }
-            return false;
+            return paintImportBatch(atlas, pendingPaint, rendering, this::painted, key -> render(key, deadline));
         }
 
         private void painted(Key key) {

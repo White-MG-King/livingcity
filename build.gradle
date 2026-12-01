@@ -140,6 +140,16 @@ tasks.named('ledgerSaveTest', JavaExec) {
     jvmArgumentProviders.add(namedMinecraftAccess)
 }
 
+tasks.register('terrainBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Compare runtime and allocations of the old and current terrain constraint solvers'
+    dependsOn testClasses, offlineAgent
+    classpath = sourceSets.test.runtimeClasspath + sourceSets.main.runtimeClasspath
+    mainClass = 'com.livingcity.data.CityTerrainBenchmark'
+    jvmArgumentProviders.add(namedMinecraftAccess)
+    maxHeapSize = '256m'
+}
+
 tasks.register('offlineEconomyTest', JavaExec) {
     group = 'verification'
     description = 'Verify land freight, carrier payments, escrow and warehouse delivery checkpoints'

@@ -2,6 +2,7 @@ package com.livingcity.data;
 
 import com.livingcity.data.CityBlockChanges.Change;
 import com.livingcity.stage.CityBlueprint;
+import it.unimi.dsi.fastutil.ints.IntArrayFIFOQueue;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.FallingBlock;
@@ -10,7 +11,6 @@ import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
 
-import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -169,14 +169,17 @@ final class CityTerrain {
      * height difference, whichever is greater. Relax the intervals before choosing a height.
      */
     static int[] constrain(int[] original, int[] low, int[] high, int[] desired, int width) {
-        ArrayDeque<Integer> queue = new ArrayDeque<>();
+        var queue = new IntArrayFIFOQueue(original.length);
         boolean[] queued = new boolean[original.length];
-        for (int i = 0; i < original.length; i++) queue.add(i);
+        int[] neighbors = new int[4];
+        for (int i = 0; i < original.length; i++) queue.enqueue(i);
         Arrays.fill(queued, true);
         while (!queue.isEmpty()) {
-            int i = queue.remove();
+            int i = queue.dequeueInt();
             queued[i] = false;
-            for (int n : neighbors(i, width, original.length)) {
+            int count = collectNeighbors(i, width, original.length, neighbors);
+            for (int j = 0; j < count; j++) {
+                int n = neighbors[j];
                 int step = Math.max(1, Math.abs(original[n] - original[i]));
                 int min = Math.max(low[n], low[i] - step);
                 int max = Math.min(high[n], high[i] + step);
@@ -184,35 +187,39 @@ final class CityTerrain {
                 if (min == low[n] && max == high[n]) continue;
                 low[n] = min;
                 high[n] = max;
-                if (!queued[n]) { queue.add(n); queued[n] = true; }
+                if (!queued[n]) { queue.enqueue(n); queued[n] = true; }
             }
         }
         int[] heights = low.clone();
-        for (int i = 0; i < original.length; i++) queue.add(i);
+        for (int i = 0; i < original.length; i++) queue.enqueue(i);
         Arrays.fill(queued, true);
         while (!queue.isEmpty()) {
-            int i = queue.remove();
+            int i = queue.dequeueInt();
             queued[i] = false;
             int candidate = Math.min(high[i], desired[i]);
-            int[] near = neighbors(i, width, original.length);
-            for (int n : near) candidate = Math.min(candidate, heights[n] + Math.max(1, Math.abs(original[i] - original[n])));
+            int count = collectNeighbors(i, width, original.length, neighbors);
+            for (int j = 0; j < count; j++) {
+                int n = neighbors[j];
+                candidate = Math.min(candidate, heights[n] + Math.max(1, Math.abs(original[i] - original[n])));
+            }
             if (candidate <= heights[i]) continue;
             heights[i] = candidate;
-            for (int n : near) {
-                if (!queued[n]) { queue.add(n); queued[n] = true; }
+            for (int j = 0; j < count; j++) {
+                int n = neighbors[j];
+                if (!queued[n]) { queue.enqueue(n); queued[n] = true; }
             }
         }
         return heights;
     }
 
-    private static int[] neighbors(int i, int width, int size) {
-        int[] neighbors = new int[4];
+    private static int collectNeighbors(int i, int width, int size, int[] neighbors) {
         int n = 0;
-        if (i % width != 0) neighbors[n++] = i - 1;
-        if (i % width != width - 1) neighbors[n++] = i + 1;
+        int x = i % width;
+        if (x != 0) neighbors[n++] = i - 1;
+        if (x != width - 1) neighbors[n++] = i + 1;
         if (i >= width) neighbors[n++] = i - width;
         if (i + width < size) neighbors[n++] = i + width;
-        return Arrays.copyOf(neighbors, n);
+        return n;
     }
 
     private static boolean grade(ServerWorld world, Map<BlockPos, Change> changes, BlockPos source, int floor, BlockState surface) {

@@ -1,5 +1,6 @@
 package com.livingcity.web;
 
+import com.livingcity.data.CityData;
 import com.livingcity.data.CityMapSnapshot;
 import com.livingcity.data.CityMapSnapshot.Tile;
 import net.minecraft.block.Blocks;
@@ -25,11 +26,80 @@ public final class TerrainAtlasTest {
         testWaterDepth();
         testVisibleCache();
         testInterruptedRefresh();
+        testConstructionRanking();
+        testConstructionCacheBound();
         var origin = new citysim.SeaLanes.Cell(0, 0);
         var goal = new citysim.SeaLanes.Cell(3, 0);
         var route = citysim.SeaLanes.findRoute(origin, goal, 8, cell -> cell.z() == 1 || cell.z() == 0 && cell.x() != 1);
         require(route.size() == 6 && route.get(0).equals(origin) && route.get(5).equals(goal), "Lazy sea route crossed land");
         System.out.println("ATLAS PASS: per-block saved surface, plants, 4x4 seed grid, gold, shading, tile boundaries, visible cache retention and atomic refresh");
+    }
+
+    private static void testConstructionRanking() throws IOException {
+        var directory = Files.createTempDirectory("livingcity-construction-test-");
+        var atlas = new TerrainAtlas(directory);
+        atlas.put(constructionSurface(0, 1, 1, false));
+        atlas.put(constructionSurface(1, 1, 0, false));
+        atlas.put(constructionSurface(2, 1, 2, true));
+        long steep = CityData.xzKey(0, 0);
+        long flat = CityData.xzKey(1, 0);
+        long coast = CityData.xzKey(2, 0);
+        long unknown = CityData.xzKey(3, 0);
+        var candidates = List.of(steep, coast, unknown, flat);
+        var original = atlas.constructionTerrain(0, 0);
+        try {
+            require(CityMapTerrain.rankConstruction(atlas, candidates, false, (x, z) -> null)
+                    .equals(List.of(flat, steep, coast, unknown)), "Construction ordering ignored the observed slope");
+            require(CityMapTerrain.rankConstruction(atlas, candidates, true, (x, z) -> null).get(0) == coast,
+                    "Construction ordering lost its port preference");
+            require(atlas.constructionTerrain(0, 0) == original, "Warm preflight recomputed the terrain profile");
+            require(atlas.constructionTerrain(3, 0) == null, "Missing map data received a terrain profile");
+            long seedDry = CityData.xzKey(4, 0);
+            require(CityMapTerrain.rankConstruction(atlas, List.of(unknown, seedDry), false,
+                    (x, z) -> new Tile(63, "ocean", x == 14, null, false)).equals(List.of(seedDry, unknown)),
+                    "Missing observations lost their seed fallback");
+            require(atlas.put(constructionSurface(0, 2, 0, false)), "New observation was rejected");
+            require(atlas.constructionTerrain(0, 0) != original, "Replacement reused the previous profile");
+            require(!atlas.put(constructionSurface(0, 1, 1, false)), "Older observation replaced current terrain");
+            var reopened = new TerrainAtlas(directory);
+            require(CityMapTerrain.rankConstruction(reopened, candidates, false, (x, z) -> null)
+                    .equals(List.of(steep, flat, coast, unknown)), "Disk lookup reused a superseded observation");
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Construction ranking interrupted", interrupted);
+        }
+    }
+
+    private static void testConstructionCacheBound() {
+        var cache = new ConstructionTerrainCache(2);
+        var first = constructionSurface(0, 1, 0, false);
+        var second = constructionSurface(1, 1, 0, false);
+        var third = constructionSurface(2, 1, 0, false);
+        var original = cache.summary(first);
+        var evicted = cache.summary(second);
+        require(cache.summary(first) == original, "Terrain cache did not reuse the same observation");
+        cache.summary(third);
+        require(cache.summary(first) == original && cache.summary(second) != evicted,
+                "Terrain cache did not evict its least recently used observation");
+        var retained = cache.summary(first);
+        for (int version = 2; version <= 10; version++) {
+            cache.summary(constructionSurface(1, version, 0, false));
+        }
+        require(cache.summary(first) == retained, "Revisions of one chunk evicted another chunk");
+        var canopy = new TerrainAtlas.Observation(0, 0, 2, true,
+                java.util.Collections.nCopies(256, new Tile(90, "forest", false, "oak_leaves", false)));
+        require(!cache.summary(canopy).profile().hasGrade(), "Canopy elevations supplied a terrain grade");
+    }
+
+    private static TerrainAtlas.Observation constructionSurface(int chunkX, long tick, int grade, boolean water) {
+        var tiles = new ArrayList<Tile>(256);
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) {
+                boolean wet = water && x < 4;
+                tiles.add(new Tile(wet ? 63 : 64 + grade * x, "plains", wet, wet ? "water" : "grass_block", false));
+            }
+        }
+        return new TerrainAtlas.Observation(chunkX, 0, tick, true, tiles);
     }
 
     private static void testWaterDepth() throws IOException {
@@ -154,9 +224,23 @@ public final class TerrainAtlasTest {
     private static void testInterruptedRefresh() throws IOException {
         var atlas = new TerrainAtlas(Files.createTempDirectory("livingcity-refresh-test-"));
         var key = new TerrainAtlas.Key(0, 0, 1);
+        require(atlas.ready(key) == null && atlas.needsRender(key), "An unrendered import tile was considered complete");
         var old = atlas.render(key, (x, z) -> new Tile(64, "plains", false, null, false));
+        require(old != null && !atlas.needsRender(key), "A clean rendered import tile still needed rendering");
         var ground = java.util.Collections.nCopies(256, new Tile(64, "plains", false, "grass_block", false));
         atlas.put(new TerrainAtlas.Observation(0, 0, 1, true, ground));
+        require(atlas.ready(key) == old && atlas.needsRender(key),
+                "A dirty import tile was considered complete while its previous raster remained available");
+        var pending = java.util.concurrent.ConcurrentHashMap.<TerrainAtlas.Key>newKeySet();
+        pending.add(key);
+        var completed = new ArrayList<TerrainAtlas.Key>();
+        java.util.function.Consumer<TerrainAtlas.Key> painted = tile -> {
+            if (pending.remove(tile)) completed.add(tile);
+        };
+        var requested = new ArrayList<TerrainAtlas.Key>();
+        require(CityMapTerrain.paintImportBatch(atlas, pending, java.util.Set.of(), painted, requested::add)
+                        && requested.equals(List.of(key)) && pending.contains(key) && completed.isEmpty(),
+                "Import failed to schedule the dirty tile or counted its previous raster as complete");
         require(atlas.render(key, (x, z) -> null) == null && atlas.ready(key) == old && atlas.needsRender(key),
                 "Incomplete refresh removed the display fallback");
         var changed = new java.util.concurrent.atomic.AtomicBoolean();
@@ -172,6 +256,9 @@ public final class TerrainAtlasTest {
         var latest = atlas.render(key, (x, z) -> new Tile(64, "plains", false, null, false));
         require(latest != null && latest != old && atlas.ready(key) == latest && !atlas.needsRender(key),
                 "Completed refresh was not swapped in");
+        require(!CityMapTerrain.paintImportBatch(atlas, pending, java.util.Set.of(), painted, requested::add)
+                        && requested.equals(List.of(key)) && pending.isEmpty() && completed.equals(List.of(key)),
+                "Import failed to count the refreshed tile or scheduled a redundant render");
     }
 
     private static void require(boolean value, String message) {

@@ -88,6 +88,7 @@ final class TerrainAtlas {
     }
 
     private final Object io = new Object();
+    private final ConstructionTerrainCache construction = new ConstructionTerrainCache(512);
     private final Path directory;
     private final int imageCache;
     private final Map<Key, Raster> images = new LinkedHashMap<>(256, .75f, true);
@@ -117,6 +118,11 @@ final class TerrainAtlas {
             visible = next;
             trimImages();
         }
+    }
+
+    ConstructionTerrainCache.Summary constructionTerrain(int x, int z) throws IOException {
+        var surface = observation(x, z);
+        return surface == null ? null : construction.summary(surface);
     }
 
     Observation known(int x, int z) {
