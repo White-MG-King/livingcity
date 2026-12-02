@@ -14,6 +14,7 @@ import net.minecraft.nbt.NbtCompound;
 import net.minecraft.util.math.BlockPos;
 
 import java.util.List;
+import java.util.Set;
 
 public final class CitySpacesTest {
     private CitySpacesTest() {}
@@ -22,7 +23,9 @@ public final class CitySpacesTest {
         manuallyBoundWarehouseAndMovedHall();
         persistedLeasesAndNewClaims();
         rebuildPhysicalRecords();
-        System.out.println("CITY SPACES PASS: runtime anchor updates, stable claims, persisted leases and legacy projections");
+        constructionProjectionIsNotDuplicated();
+        roadNetworkSurvivesReload();
+        System.out.println("CITY SPACES PASS: runtime anchor updates, stable claims, persisted leases, road graph and legacy projections");
     }
 
     private static void manuallyBoundWarehouseAndMovedHall() {
@@ -111,6 +114,40 @@ public final class CitySpacesTest {
                 "Unordered physical roads were incorrectly joined into a line");
         require(loaded.writeNbt(new NbtCompound()).getCompound("spaces").getList("claims", 10).isEmpty(),
                 "Derived plots and roads were duplicated into the spatial save");
+    }
+
+    private static void constructionProjectionIsNotDuplicated() {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 64, 8));
+        require(city != null, "Construction fixture city was not founded");
+        var plot = new CityPlot(20, 8, 4, 4);
+        var held = registry.spaces().reserveConstruction(city, 777, plot, List.of());
+        require(held != null && registry.spaces().commitConstruction(held, city, 777),
+                "Construction reservation could not be committed");
+        require(registry.writeNbt(new NbtCompound()).getCompound("spaces").getList("claims", 10).isEmpty(),
+                "A derived construction claim was duplicated into the extra spatial save");
+    }
+
+    private static void roadNetworkSurvivesReload() {
+        var registry = new CityRegistry();
+        var spec = new citysim.RoadNetwork.Spec("test", 2, 3, 5, 0.25, 4, 60, false, 2, 0.2, "test-era");
+        registry.roadNetwork().configure(spec);
+        require(registry.roadNetwork().graph().replaceLegacy(1, 3, List.of(
+                List.of(new citysim.RoadNetwork.Point(0, 64, 0), new citysim.RoadNetwork.Point(8, 64, 0)))),
+                "Road fixture was rejected");
+        var saved = registry.writeNbt(new NbtCompound());
+        var loaded = CityRegistry.read(saved);
+        require(loaded.roadNetwork().spec().equals(spec), "Road specification was lost on reload");
+        require(loaded.roadNetwork().graph().segments().size() == 1, "Road segment was lost on reload");
+        var segment = loaded.roadNetwork().graph().segments().iterator().next();
+        require(segment.legacy() && segment.state() == citysim.RoadNetwork.State.DELIVERED
+                && loaded.roadNetwork().graph().connected(segment.from(), segment.to(), false),
+                "Reloaded legacy road lost its topology or state");
+        var measured = Set.of(new citysim.RoadNetwork.Point(0, 64, 0),
+                new citysim.RoadNetwork.Point(1, 64, 0), new citysim.RoadNetwork.Point(1, 64, 1));
+        var lines = CityRoadNetwork.legacyLines(List.copyOf(measured), measured, Set.of());
+        require(lines.size() == 1 && lines.get(0).size() == 3,
+                "Surveyed L-shaped road was not compressed into one legacy line");
     }
 
     private static void require(boolean ok, String message) {

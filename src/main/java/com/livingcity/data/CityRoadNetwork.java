@@ -211,17 +211,18 @@ public final class CityRoadNetwork {
     private static SpatialIndex.Claim claim(RoadNetwork.Plan plan, long demand) {
         var points = plan.points().stream().map(p -> new SpatialIndex.Waypoint(p.x(), p.y(), p.z())).toList();
         var junctions = new ArrayList<SpatialIndex.Junction>();
-        junctions.add(junction(plan.owner(), plan.points().get(0)));
+        junctions.add(junction(plan.owner(), plan.points().get(0), plan.spec().reserveWidth()));
         var end = plan.points().get(plan.points().size() - 1);
-        if (plan.target() != null) junctions.add(junction(plan.owner(), end));
+        if (plan.target() != null) junctions.add(junction(plan.owner(), end, plan.spec().reserveWidth()));
         var key = new SpatialIndex.Key(plan.owner(), Long.toString(demand), "network-road");
         return new SpatialIndex.Claim(key, SpatialIndex.Role.ROAD,
                 new SpatialIndex.Corridor(points, (plan.spec().reserveWidth() - 1) / 2), SpatialIndex.Vertical.ALL, junctions);
     }
 
-    private static SpatialIndex.Junction junction(int city, Point p) {
+    private static SpatialIndex.Junction junction(int city, Point p, int reserveWidth) {
+        int half = (reserveWidth - 1) / 2;
         return new SpatialIndex.Junction("local-road/" + city + "/" + new BlockPos(p.x(), p.y(), p.z()).asLong(),
-                new SpatialIndex.Rect(p.x(), p.z(), 1, 1), p.y());
+                new SpatialIndex.Rect(p.x() - half, p.z() - half, reserveWidth, reserveWidth), p.y());
     }
 
     public View view(int x, int z, int width, int depth) {
@@ -304,7 +305,6 @@ public final class CityRoadNetwork {
         }
         var stops = new HashSet<>(forced);
         var result = new ArrayList<List<Point>>();
-        for (var [unused] : List.of()) {} 
         for (var entry : neighbours.entrySet()) {
             Point p = entry.getKey();
             if (entry.getValue().size() != 2 || entry.getValue().stream()

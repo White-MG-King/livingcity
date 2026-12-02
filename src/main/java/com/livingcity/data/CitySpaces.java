@@ -55,9 +55,12 @@ public final class CitySpaces {
         expire();
         var reservation = index.reservations().stream().filter(held -> held.id() == id).findFirst().orElse(null);
         if (reservation == null) return false;
-        validateExtra(reservation.claims());
         if (!index.commit(id, registry.worldCycle())) return false;
-        for (var claim : reservation.claims()) extra.put(claim.key(), claim);
+        // Parcels, anchors, surveyed roads and approaches are authoritative in CityLand and are
+        // projected again after reload. Persisting them as extras would resurrect demolished work.
+        for (var claim : reservation.claims()) {
+            if (!PROJECTION_PURPOSES.contains(claim.key().purpose())) extra.put(claim.key(), claim);
+        }
         registry.markDirty();
         return true;
     }
@@ -107,7 +110,8 @@ public final class CitySpaces {
             for (var city : cities) city.land.restoreSpaces(city, this);
             var saved = CitySpaceSave.read(tag);
             for (var claim : saved.claims()) {
-                validateExtra(List.of(claim));
+                // Older development snapshots may contain derived claims; CityLand rebuilds those.
+                if (PROJECTION_PURPOSES.contains(claim.key().purpose())) continue;
                 if (extra.putIfAbsent(claim.key(), claim) != null) throw new IllegalArgumentException("Duplicate saved spatial key");
                 project(claim);
             }
@@ -139,6 +143,7 @@ public final class CitySpaces {
     }
 
     private void releaseProjection(Key key) {
+        extra.remove(key);
         if (!deferred) index.release(key);
     }
 

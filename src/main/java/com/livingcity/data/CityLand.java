@@ -195,6 +195,14 @@ public final class CityLand {
     }
 
     public int chunkCount() { return chunks.size(); }
+    List<BlockPos> roadPoints(long chunk) { return roads.getOrDefault(chunk, List.of()); }
+    Set<Long> roadChunks() { return Collections.unmodifiableSet(roads.keySet()); }
+    /** A stable token for the latest logical building demand; roads extend once per new building. */
+    long roadDemand(CityData city) {
+        if (!city.isFounded()) return -1;
+        var ledger = city.harness().city;
+        return ledger.buildings.isEmpty() ? -1 : ledger.nextBuildingId - 1L;
+    }
     List<BlockPos> mapRoads() { return roads.values().stream().flatMap(List::stream).toList(); }
     List<BlockPos> mapRoads(int chunkX, int chunkZ, int width, int depth) {
         long maxX = (long) chunkX + width;
@@ -650,6 +658,7 @@ public final class CityLand {
         if (!Objects.equals(previous, paths.isEmpty() ? null : paths)) {
             connectedRoads = null;
             city.registry.spaces().roadChunk(city, key, paths);
+            city.registry.roadNetwork().roadChanged(city, key);
         }
         if(housing!=null) for(var b:city.harness().city.buildings) if(b.id==housing) { if(b.level==1)b.bedCount=beds; break; }
         var homes = parcelIndex.get(key);
@@ -701,6 +710,7 @@ public final class CityLand {
         updated.add(block);
         roads.put(key, updated);
         city.registry.spaces().roadChunk(city, key, updated);
+        city.registry.roadNetwork().roadChanged(city, key);
         connectedRoads = null;
     }
 

@@ -31,6 +31,7 @@ public final class CityRegistry extends PersistentState {
     private final GroundPreparation groundPreparation = new GroundPreparation();
     private final CityConstructionQueue construction = new CityConstructionQueue();
     private final CitySpaces spaces = new CitySpaces(this);
+    private final CityRoadNetwork roadNetwork = new CityRoadNetwork(this);
     private long landRevision;
     private final CityAdmissions admissions = new CityAdmissions();
     private final CityNations nations = new CityNations();
@@ -43,6 +44,7 @@ public final class CityRegistry extends PersistentState {
     public GroundPreparation groundPreparation() { return groundPreparation; }
     public CityConstructionQueue construction() { return construction; }
     public CitySpaces spaces() { return spaces; }
+    public CityRoadNetwork roadNetwork() { return roadNetwork; }
     public long landRevision() { return landRevision; }
     public List<ChunkPos> claimedChunks(int limit) {
         if (limit < 1 || limit > citysim.MapBatch.CHUNK_LIMIT || owners.size() > limit) {
@@ -327,6 +329,7 @@ public final class CityRegistry extends PersistentState {
         nbt.putLong("worldCycle", worldCycle);
         nbt.put("cityRules", rules.write());
         nbt.put("spaces", spaces.write());
+        nbt.put("roadNetwork", roadNetwork.write());
         nbt.put("nations", nations.write());
         WarSave.write(nbt, war);
         trade.write(nbt);
@@ -364,6 +367,7 @@ public final class CityRegistry extends PersistentState {
         registry.war = WarSave.read(nbt, registry.battlefield, registry.worldCycle);
         registry.trade.read(registry, nbt);
         registry.spaces.restore(registry.cities(), nbt.getCompound("spaces"));
+        registry.roadNetwork.read(nbt.getCompound("roadNetwork"));
         return registry;
     }
 }

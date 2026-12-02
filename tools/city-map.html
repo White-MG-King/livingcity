@@ -2011,11 +2011,14 @@ function renderBatchStatus(batch,profile,enabled){
   button.hidden=button.dataset.batch==='pause'?!running:button.dataset.batch==='resume'?phase!=='paused':!active;
   button.disabled=!enabled;
  }
+ const workStages={tile:'瓦片补绘',land:'土地适宜性',region:'连续开发区域',discovering:'查找待处理区域',
+  source_limit:'已达任务上限',source_error:'范围读取失败'};
  let line=stages[phase]||batch.state;
  if(progress){
   line+='\n完成 '+progress.completed+' · 跳过 '+progress.skipped+' · 失败 '+progress.failed
    +'\n处理中 '+progress.inflight+' · 队列 '+progress.queued;
   line+=progress.total==null?' · 总量待确定':' · 总量 '+progress.total;
+  if(progress.stage)line+=' · 阶段 '+(workStages[progress.stage]||progress.stage);
   line+='\n耗时 '+(progress.elapsed/1000).toFixed(1)+' 秒 · '+progress.throughput.toFixed(1)+' 项/秒';
   if(progress.total>0)line+=' · '+Math.round(100*(progress.completed+progress.skipped+progress.failed)/progress.total)+'%';
  }else if(active)line+=' · 总量待确定';
