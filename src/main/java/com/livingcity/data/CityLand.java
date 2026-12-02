@@ -99,8 +99,9 @@ public final class CityLand {
             for (int n = 0; n < 32 && !territory.isEmpty(); n++) {
                 int index = Math.floorMod(virtualPortCursor++, territory.size() * 64);
                 var site = CityPort.forecast(city, territory.get(index / 64), index % 64, map);
-                if (site == null) continue;
+                if (site == null || !city.registry.spaces().buildingAvailable(city, ledger.nextBuildingId, site.plot())) continue;
                 portSite = site;
+                city.registry.spaces().port(city, portSite, false);
                 ledger.portLocated = true;
                 break;
             }
@@ -195,6 +196,14 @@ public final class CityLand {
 
     public int chunkCount() { return chunks.size(); }
     List<BlockPos> mapRoads() { return roads.values().stream().flatMap(List::stream).toList(); }
+    List<BlockPos> mapRoads(int chunkX, int chunkZ, int width, int depth) {
+        long maxX = (long) chunkX + width;
+        long maxZ = (long) chunkZ + depth;
+        return roads.entrySet().stream().filter(entry -> {
+            int x = CityData.xOf(entry.getKey()), z = CityData.zOf(entry.getKey());
+            return x >= chunkX && x < maxX && z >= chunkZ && z < maxZ;
+        }).flatMap(entry -> entry.getValue().stream()).toList();
+    }
     Map<Integer, CityPlot> mapPlots() { return Collections.unmodifiableMap(parcels); }
     BlockPos mapQuarry() { return quarry; }
     long mapForest() { return forestChunk; }
@@ -245,7 +254,11 @@ public final class CityLand {
                 BlockPos p=new BlockPos(x+i%16,hall.getY(),z+i/16);
                 if(hallReserved(p,city) || occupied(p,city) || portSite != null && portSite.plot().contains(p)) continue;
                 if (!CityBlueprint.cells("quarry").isEmpty()) throw new IllegalStateException("Expected an empty quarry blueprint");
-                quarry=p; ledger.quarryLocated=true; break;
+                if (!city.registry.spaces().quarryAvailable(city, p)) continue;
+                quarry = p;
+                city.registry.spaces().quarry(city, quarry);
+                ledger.quarryLocated = true;
+                break;
             }
         }
         city.markDirty();
@@ -309,7 +322,7 @@ public final class CityLand {
                     if (!world.setBlockState(floor, Blocks.DIRT_PATH.getDefaultState(), net.minecraft.block.Block.NOTIFY_ALL)) return;
                     budget--;
                 }
-                rememberRoad(floor);
+                rememberRoad(city, floor);
                 roadCursor++;
             }
             if (roadCursor < accessRoad.size() || budget == 0) return;
@@ -360,12 +373,13 @@ public final class CityLand {
             for (var entry : ledger.buildings) {
                 if (entry.id != buildId) continue;
                 // Capacity was delivered by the core. This handoff only completes the projection.
-                virtualSites.remove(entry.id);
+                virtualSites.remove(city, entry.id);
                 break;
             }
             CityPlot parcel = parcels.get(buildId);
             if (foot.isPresent() && parcel != null) pendingSurveys.addAll(parcel.chunkKeys());
             reason = "建筑已落成";
+            city.registry.spaces().approach(city, buildId, List.of());
             origin = null;
             buildId = -1;
             cursor = roadCursor = 0;
@@ -436,7 +450,7 @@ public final class CityLand {
                 else city.warehouse.breakCore(city,pos);
             } else {entry.state=BuildingEntry.State.RUIN;city.harness().city.economy.resize(city.harness().city,buildingId);}
             if(city.harness().city.activeProject!=null&&city.harness().city.activeProject.targetId==buildingId)city.harness().city.activeProject=null;
-            virtualSites.remove(buildingId);city.markDirty();return true;
+            virtualSites.remove(city, buildingId);city.markDirty();return true;
         }
         if (demolitions.containsKey(buildingId)) return true;
         if (city.buildingAnchor(buildingId) == null || !parcels.containsKey(buildingId)) return false;
@@ -476,6 +490,7 @@ public final class CityLand {
         var ledger = city.harness().city;
         if (ledger.buildings.stream().anyMatch(b -> b.id == id && b.kind == BuildingKind.PORT)) {
             portSite = null;
+            city.registry.spaces().port(city, null, false);
             ledger.portLocated = false;
             ledger.portWork = 0;
         }
@@ -483,6 +498,7 @@ public final class CityLand {
         ledger.economy.resize(ledger,id);
         city.removeBuildingAnchor(id);
         parcels.remove(id);
+        city.registry.spaces().parcel(city, id, null);
         for (long key : plot.chunkKeys()) {
             parcelIndex.computeIfPresent(key, (ignored, ids) -> {
                 ids.remove(Integer.valueOf(id));
@@ -631,7 +647,10 @@ public final class CityLand {
             legacyBedCandidates.remove(id);
         }
         List<BlockPos> previous = paths.isEmpty() ? roads.remove(key) : roads.put(key, paths);
-        if (!Objects.equals(previous, paths.isEmpty() ? null : paths)) connectedRoads = null;
+        if (!Objects.equals(previous, paths.isEmpty() ? null : paths)) {
+            connectedRoads = null;
+            city.registry.spaces().roadChunk(city, key, paths);
+        }
         if(housing!=null) for(var b:city.harness().city.buildings) if(b.id==housing) { if(b.level==1)b.bedCount=beds; break; }
         var homes = parcelIndex.get(key);
         if (homes != null) {
@@ -674,13 +693,14 @@ public final class CityLand {
         return connectedRoads;
     }
 
-    private void rememberRoad(BlockPos block) {
+    private void rememberRoad(CityData city, BlockPos block) {
         long key = CityData.xzKey(block.getX() >> 4, block.getZ() >> 4);
         List<BlockPos> roadChunk = roads.getOrDefault(key, List.of());
         if (roadChunk.contains(block)) return;
         List<BlockPos> updated = new ArrayList<>(roadChunk);
         updated.add(block);
         roads.put(key, updated);
+        city.registry.spaces().roadChunk(city, key, updated);
         connectedRoads = null;
     }
 
@@ -808,7 +828,9 @@ public final class CityLand {
                     || (quarry != null && footprint.contains(quarry))) continue;
             var plotChunks = footprint.chunkKeys();
             if (plotChunks.stream().anyMatch(part -> (part != key && !chunks.contains(part)) || legacyOccupied.contains(part))
-                    || overlapsParcel(footprint, plotChunks)) continue;
+                    || overlapsParcel(footprint, plotChunks)
+                    || portSite != null && footprint.intersects(portSite.plot())
+                    || !city.registry.spaces().buildingAvailable(city, waiting.id, footprint)) continue;
             if (!com.livingcity.web.CityMapTerrain.ordinaryPlot(world, footprint.x(), footprint.z(), footprint.width(), footprint.depth())) {
                 reason = "等待可开发土地 · 地图初筛";
                 continue;
@@ -836,7 +858,17 @@ public final class CityLand {
                 reason = "地基、道路或过渡带不能同时落地";
                 continue;
             }
-            if (!city.registry.claimForBuilding(city, key, candidate.roadChunk())) continue;
+            var spaces = city.registry.spaces();
+            var held = spaces.reserveConstruction(city, waiting.id, footprint, access.path());
+            if (held == null) {
+                reason = "工地或入口道路已被占用";
+                continue;
+            }
+            if (!city.registry.claimForBuilding(city, key, candidate.roadChunk())) {
+                spaces.cancel(held.id());
+                continue;
+            }
+            if (!spaces.commitConstruction(held, city, waiting.id)) continue;
             buildId = waiting.id;
             buildBlueprint = name;
             origin = base;
@@ -878,10 +910,11 @@ public final class CityLand {
                 var candidate = CityPort.candidate(world, city, territory.get(attempt / CityPort.CANDIDATES_PER_CHUNK),
                         attempt % CityPort.CANDIDATES_PER_CHUNK);
                 if (candidate != null) plans++;
-                if (candidate == null) continue;
+                if (candidate == null || !city.registry.spaces().buildingAvailable(city, ledger.nextBuildingId, candidate.plot())) continue;
                 var attemptPlan = CityPort.inspect(world, city, candidate, reachableRoads(city));
                 if (attemptPlan.plan() == null) { portReason = "上次勘测 · " + attemptPlan.reason(); continue; }
                 portSite = candidate;
+                city.registry.spaces().port(city, portSite, false);
                 ledger.portLocated = ledger.totalBeds() + ledger.pendingBeds() >= ledger.population;
                 ledger.chronicle.log(ledger.dayCount, "找到临水港址 · 预留港口产业工时");
                 city.markDirty();
@@ -901,7 +934,15 @@ public final class CityLand {
         if (portSite == null || !ledger.portActive()) return false;
         if (ledger.hardEvent != null && ledger.hardEvent.layer == citysim.LayerId.FOOD) return false;
         var planned = CityPort.plan(world, city, portSite, reachableRoads(city));
-        if (planned == null || !city.registry.claimPlot(city, portSite.plot())) {
+        int targetId = entry == null ? ledger.nextBuildingId : entry.id;
+        var spaces = city.registry.spaces();
+        var held = planned == null ? null : spaces.reserveConstruction(city, targetId, portSite.plot(), planned.road().path());
+        boolean admitted = false;
+        if (held != null) {
+            if (city.registry.claimPlot(city, portSite.plot())) admitted = spaces.commitConstruction(held, city, targetId);
+            else spaces.cancel(held.id());
+        }
+        if (!admitted) {
             // Failed visual validation must not revoke a funded, operating ledger port.
             portReason = "等待实景同步 · 港址现场未通过，稍后重试";
             city.markDirty();
@@ -917,10 +958,26 @@ public final class CityLand {
         snapshotReady = false;
         cursor = roadCursor = foundationColumn = 0;
         addParcel(buildId, portSite.plot());
+        spaces.port(city, portSite, true);
         entrances.put(buildId, planned.road().entrance());
         city.markDirty();
         build(world, city, budget);
         return true;
+    }
+
+    void restoreSpaces(CityData city, CitySpaces spaces) {
+        for (long chunk : chunks) spaces.territory(city, chunk);
+        spaces.hall(city);
+        parcels.forEach((id, plot) -> spaces.parcel(city, id, plot));
+        city.spaceAnchors().forEach((id, pos) -> spaces.buildingAnchor(city, id, pos));
+        roads.forEach((chunk, points) -> spaces.roadChunk(city, chunk, points));
+        spaces.quarry(city, quarry);
+        if (buildId >= 0) spaces.approach(city, buildId, accessRoad);
+        boolean materializedPort = portSite != null && city.harness().city.buildings.stream()
+                .anyMatch(entry -> entry.kind == BuildingKind.PORT
+                        && (parcels.containsKey(entry.id) || city.buildingAnchor(entry.id) != null));
+        spaces.port(city, portSite, materializedPort);
+        virtualSites.plots().forEach((id, plot) -> spaces.virtual(city, id, plot));
     }
 
     void write(NbtCompound n) {

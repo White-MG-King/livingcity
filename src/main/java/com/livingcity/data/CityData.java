@@ -36,6 +36,7 @@ public class CityData extends PersistentState {
 	public final java.util.Queue<com.livingcity.sensor.CitySensorBus.Input> pending = new java.util.ArrayDeque<>();
 
 	public Collection<BlockPos> anchors() { return Collections.unmodifiableCollection(buildingAnchors.values()); }
+	Map<Integer, BlockPos> spaceAnchors() { return Collections.unmodifiableMap(buildingAnchors); }
 
 	@Override public void markDirty() {
 		super.markDirty();
@@ -86,6 +87,7 @@ public class CityData extends PersistentState {
 
 	public void foundCity(BlockPos pos) {
 		this.townHallPos = pos.toImmutable();
+		if (registry != null) registry.spaces().hall(this);
 		harness().city.config.requireBuildingMaterials = true;
 		harness().city.allowVirtualBuildings();
 		harness().city.enableEconomy();
@@ -207,6 +209,7 @@ public class CityData extends PersistentState {
 
 	public void setBuildingAnchor(int buildingId, BlockPos pos) {
 		this.buildingAnchors.put(buildingId, pos.toImmutable());
+		if (registry != null) registry.spaces().buildingAnchor(this, buildingId, buildingAnchors.get(buildingId));
 		this.markDirty();
 	}
 
@@ -217,6 +220,7 @@ public class CityData extends PersistentState {
 
 	public void removeBuildingAnchor(int buildingId) {
 		this.buildingAnchors.remove(buildingId);
+		if (registry != null) registry.spaces().buildingAnchor(this, buildingId, null);
 		this.citizenHomes.values().removeIf(home -> home == buildingId);
 		this.markDirty();
 	}

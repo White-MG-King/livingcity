@@ -14,6 +14,18 @@ import java.io.IOException;
 
 public final class CityLedgerSaveTest {
     public static void main(String[] args) throws IOException {
+        var held = new CityData();
+        held.clock().setSpeed(10);
+        held.clock().pauses().acquire("test", "object", System.nanoTime(), 15_000_000_000L);
+        require(!held.clock().tick() && held.clock().speed() == 10 && !held.clock().running(), "temporary hold changed requested speed");
+        var reloadedHold = CityData.fromNbt(held.writeNbt(new NbtCompound()));
+        require(reloadedHold.clock().speed() == 10 && reloadedHold.clock().running(), "temporary UI hold leaked into the save");
+        held.clock().pauses().release("test", "object");
+        require(held.clock().running(), "closing a temporary hold did not restore execution");
+        held.clock().setSpeed(0);
+        held.clock().pauses().acquire("test", "object", System.nanoTime(), 15_000_000_000L);
+        held.clock().pauses().release("test", "object");
+        require(!held.clock().running() && held.clock().speed() == 0, "closing UI resumed a manually paused clock");
         com.livingcity.web.LandAnalysisCacheTest.run();
         SimHarness live = new SimHarness(42, new CityConfig());
         live.city.population = 8;
@@ -41,11 +53,13 @@ public final class CityLedgerSaveTest {
         System.out.println("NBT PASS: schema 1 migration and both interrupted project states");
         testClock();
         CityRegistryTest.run();
+        CitySpacesTest.run();
         com.livingcity.sensor.CityWorkRotationTest.run();
         testBlueprintFloor();
         CityTerrainTest.run();
         CityEconomySaveTest.run();
         CityVirtualBuildingsTest.run();
+        CityMapTransportTest.run();
         com.livingcity.web.TerrainAtlasTest.run();
         var tradeLedger = new citysim.CityLedger(9, new citysim.CityConfig());
         tradeLedger.portLocated = true;

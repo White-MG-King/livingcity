@@ -211,6 +211,10 @@ public final class CityEconomy {
         return Math.min(.6,city.buildings.stream().filter(b->b.state==BuildingEntry.State.ACTIVE&&BuildingDefinitions.exists(b.kind))
                 .mapToDouble(b->BuildingDefinitions.get(b.kind).defense()*b.level).sum());
     }
+    public String production() { return production; }
+    public View status(CityLedger city) { return new View(stock.used(), stock.capacity(), legacyFood, production,
+            List.of(), List.copyOf(court), overflow.size(), defense(city)); }
+
     public View view(CityLedger city) { return new View(stock.used(),stock.capacity(),legacyFood,production,stock.entries().stream().limit(54)
             .map(e->new ItemView(e.index(),e.goods().item(),e.goods().count(),e.goods().max(),!e.goods().data().isEmpty())).toList(),court,overflow.size(),defense(city)); }
     public State save() { return new State(enabled,stock.save(),legacyFood,foodWork,woods,woodCursor,work,next,List.copyOf(overflow),Map.copyOf(energy),Map.copyOf(nutrition),Map.copyOf(plankRecipes)); }

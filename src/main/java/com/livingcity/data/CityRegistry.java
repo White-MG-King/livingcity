@@ -30,6 +30,7 @@ public final class CityRegistry extends PersistentState {
     private final CityRules rules = new CityRules();
     private final GroundPreparation groundPreparation = new GroundPreparation();
     private final CityConstructionQueue construction = new CityConstructionQueue();
+    private final CitySpaces spaces = new CitySpaces(this);
     private long landRevision;
     private final CityAdmissions admissions = new CityAdmissions();
     private final CityNations nations = new CityNations();
@@ -41,7 +42,14 @@ public final class CityRegistry extends PersistentState {
     public CityRules rules() { return rules; }
     public GroundPreparation groundPreparation() { return groundPreparation; }
     public CityConstructionQueue construction() { return construction; }
+    public CitySpaces spaces() { return spaces; }
     public long landRevision() { return landRevision; }
+    public List<ChunkPos> claimedChunks(int limit) {
+        if (limit < 1 || limit > citysim.MapBatch.CHUNK_LIMIT || owners.size() > limit) {
+            throw new IllegalArgumentException("City territory exceeds the batch chunk limit");
+        }
+        return owners.keySet().stream().map(key -> new ChunkPos(CityData.xOf(key), CityData.zOf(key))).toList();
+    }
     public List<ChunkPos> boundaries() {
         return cities.values().stream().filter(CityData::isFounded)
                 .flatMap(city -> city.land.perimeter.stream()).distinct()
@@ -56,6 +64,7 @@ public final class CityRegistry extends PersistentState {
 
     public void advanceWorldCycle() {
         worldCycle++;
+        spaces.expire();
         markDirty();
     }
 
@@ -240,6 +249,7 @@ public final class CityRegistry extends PersistentState {
         owners.put(k,city);
         if(city.land.chunks.add(k)) {
             landRevision++;
+            spaces.territory(city, k);
             indexPerimeter(city.land, k);
             if (survey) city.land.requestSurvey(CityData.xOf(k), CityData.zOf(k));
             markDirty();
@@ -275,10 +285,11 @@ public final class CityRegistry extends PersistentState {
             if (owner != null && owner != city) return false;
             if (city != null && city.land.occupied(cell, city)) return false;
         }
-        return true;
+        return spaces.hallAvailable(city, pos);
     }
 
     public boolean moveHall(CityData city, BlockPos pos) {
+        if (!spaces.hallAvailable(city, pos)) return false;
         if (!claim(city,pos.getX()>>4,pos.getZ()>>4)) return false;
         for (int x=-1;x<=1;x++) for (int z=-1;z<=1;z++)
             claim(city,(pos.getX()+x)>>4,(pos.getZ()+z)>>4);
@@ -315,6 +326,7 @@ public final class CityRegistry extends PersistentState {
         nbt.putInt("registryVersion", SAVE_VERSION);
         nbt.putLong("worldCycle", worldCycle);
         nbt.put("cityRules", rules.write());
+        nbt.put("spaces", spaces.write());
         nbt.put("nations", nations.write());
         WarSave.write(nbt, war);
         trade.write(nbt);
@@ -326,6 +338,7 @@ public final class CityRegistry extends PersistentState {
 
     public static CityRegistry read(NbtCompound nbt) {
         CityRegistry registry = new CityRegistry();
+        registry.spaces.deferProjection();
         registry.rules.read(nbt.getCompound("cityRules"));
         if (!nbt.contains("registryVersion")) {
             CityData old = registry.attach(1,CityData.fromNbt(nbt));
@@ -350,6 +363,7 @@ public final class CityRegistry extends PersistentState {
         registry.nations.read(registry, nbt.getCompound("nations"));
         registry.war = WarSave.read(nbt, registry.battlefield, registry.worldCycle);
         registry.trade.read(registry, nbt);
+        registry.spaces.restore(registry.cities(), nbt.getCompound("spaces"));
         return registry;
     }
 }

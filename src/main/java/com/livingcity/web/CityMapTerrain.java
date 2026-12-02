@@ -9,6 +9,7 @@ import citysim.LandSuitability;
 import citysim.DevelopmentRegion;
 import citysim.TerrainWorkQueue;
 import citysim.TerrainWorkQueue.Priority;
+import citysim.MapBatch;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
@@ -60,7 +61,8 @@ public final class CityMapTerrain {
                     LandSuitability.Settings thresholds) {}
     record ImportState(boolean active, int scanned, int imported, int skipped, int painted, int paintPending, String stage) {}
     record Status(MapSettings settings, int maxWorkers, float mspt, int busy, boolean deferred,
-                  boolean parallelSeed, int visibleReady, int visibleTotal, int borderLeft, ImportState history) {}
+                  boolean parallelSeed, int visibleReady, int visibleTotal, int borderLeft, ImportState history,
+                  BatchStatus batch, Map<MapDiagnostics.Stage, MapDiagnostics.Measurement> profile) {}
 
     private record Interest(List<Key> keys, long expires) {}
     private record BorderBatch(int radius, List<Key> keys) {}
@@ -68,7 +70,7 @@ public final class CityMapTerrain {
         CityMapSnapshot.Tile sample(int quartX, int quartZ) {
             int x = quartX * 4 + 2, z = quartZ * 4 + 2;
             int y = Math.max(height.getBottomY(), generator.getHeight(x, z, Heightmap.Type.WORLD_SURFACE_WG, height, noise) - 1);
-            int floor = generator.getHeight(x, z, Heightmap.Type.OCEAN_FLOOR_WG, height, noise) - 1;
+            int floor = y > seaLevel ? y : generator.getHeight(x, z, Heightmap.Type.OCEAN_FLOOR_WG, height, noise) - 1;
             boolean water = y <= seaLevel && floor < y;
             String biome = generator.getBiomeSource().getBiome(x >> 2, y >> 2, z >> 2, noise.getMultiNoiseSampler())
                     .getKey().map(key -> key.getValue().getPath()).orElse("unknown");
@@ -78,10 +80,12 @@ public final class CityMapTerrain {
     }
 
     private final ServerWorld world;
+    final MapDiagnostics diagnostics = new MapDiagnostics(true);
     private final CityRegistry registry;
     private final TerrainAtlas atlas;
     private final Path regions;
     private final Generator generator;
+    private final String generatorIdentity;
     private final boolean parallelSeed;
     private final ExecutorService workers = Executors.newFixedThreadPool(MapSettings.MAX_WORKERS, task -> {
         Thread thread = new Thread(task, "LivingCity terrain worker");
@@ -135,6 +139,31 @@ public final class CityMapTerrain {
     private volatile boolean closed;
     private volatile int borderLeft;
     private volatile ImportJob importing;
+    private static final int BATCH_CHUNKS = MapBatch.CHUNK_LIMIT;
+    private static final long HOLD_FOR = TimeUnit.SECONDS.toNanos(15);
+    private static final class BatchJob {
+        final String id = java.util.UUID.randomUUID().toString();
+        final MapBatch.Preset preset;
+        final boolean pauseClock;
+        volatile Set<ChunkPos> selected = Set.of();
+        volatile MapBatch batch;
+        volatile String error;
+        volatile boolean cancelled;
+        volatile boolean paused;
+        boolean planning;
+        BatchPlan plan;
+        MapBatch.Token pending;
+        BatchJob(MapBatch.Preset preset, boolean pauseClock) { this.preset = preset; this.pauseClock = pauseClock; }
+    }
+    private record BatchPlan(String scope, int x, int z, int width, int depth, int radius,
+                             List<ChunkPos> centers, Set<MapBatch.Kind> kinds) {}
+    record BatchStatus(String id, String state, MapBatch.Snapshot progress, String error, String preset, boolean pauseClock) {}
+    private record BatchCompletion(BatchJob job, MapBatch.Token token, MapBatch.Outcome result) {}
+    private final java.util.Queue<BatchCompletion> batchCompleted = new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private volatile BatchJob batchJob;
+    private volatile BatchStatus batchStatus = new BatchStatus("", "idle", null, null, "NORMAL", false);
+    private boolean preferBatch = true;
+    private boolean preferVisible = true;
 
     private CityMapTerrain(MinecraftServer server) {
         world = server.getOverworld();
@@ -144,8 +173,11 @@ public final class CityMapTerrain {
         parallelSeed = chunkGenerator.getClass() == NoiseChunkGenerator.class || chunkGenerator.getClass() == FlatChunkGenerator.class;
         generator = new Generator(chunkGenerator, manager.getNoiseConfig(),
                 HeightLimitView.create(world.getBottomY(), world.getHeight()), world.getSeaLevel());
+        generatorIdentity = world.getSeed() + ":" + net.minecraft.world.gen.chunk.ChunkGenerator.CODEC
+                .encodeStart(net.minecraft.registry.RegistryOps.of(com.mojang.serialization.JsonOps.INSTANCE, world.getRegistryManager()), chunkGenerator)
+                .result().map(Object::toString).orElseGet(() -> chunkGenerator.getClass().getName() + ":" + java.util.UUID.randomUUID());
         Path root = server.getSavePath(WorldSavePath.ROOT);
-        atlas = new TerrainAtlas(root.resolve("data/livingcity-map/overworld-v2"));
+        atlas = new TerrainAtlas(root.resolve("data/livingcity-map/overworld-v2"), diagnostics);
         regions = root.resolve("region");
         settings = registry.rules().map();
         landSettings = registry.rules().land();
@@ -270,10 +302,19 @@ public final class CityMapTerrain {
         if (service.workTick != server.getTicks()) {
             service.workTick = server.getTicks();
             float mspt = server.getTickTime();
-            double available = Float.isFinite(mspt) ? Math.max(0, service.settings.guardMs() - mspt) : 0;
-            service.sharedDeadline = now + (long) (Math.min(4 + Math.max(1, service.settings.budgetMs()), available) * 1_000_000);
+            var preset = service.activeBatchPreset();
+            int guard = preset == null ? service.settings.guardMs()
+                    : preset == MapBatch.Preset.NORMAL ? Math.min(49, service.settings.guardMs()) : 49;
+            double available = Float.isFinite(mspt) ? Math.max(0, guard - mspt) : 0;
+            int budget = preset == null ? 4 + Math.max(1, service.settings.budgetMs()) : preset.mainBudgetMs(mspt);
+            service.sharedDeadline = now + (long) (Math.min(budget, available) * 1_000_000);
         }
         return Math.min(service.sharedDeadline, now + sliceMs * 1_000_000L);
+    }
+
+    public static void recordLoadWait(ServerWorld world, long start, int units) {
+        var service = SERVICES.get(world.getServer());
+        if (service != null && service.world == world) service.diagnostics.finish(MapDiagnostics.Stage.LOAD_WAIT, start, units);
     }
 
     private void requestLand(int x, int z, Priority priority) {
@@ -322,8 +363,12 @@ public final class CityMapTerrain {
 
     private boolean dispatchLand(long deadline) {
         if (System.nanoTime() >= deadline) return false;
-        var task = landWork.poll(mspt, settings.guardMs(), busy.get(), settings.workers());
+        var preset = activeBatchPreset();
+        int guard = preset == null || preset == MapBatch.Preset.NORMAL ? settings.guardMs() : 49;
+        var task = landWork.poll(mspt, guard, busy.get(), settings.workers(),
+                preset == null ? 1 : preset.backgroundLimit(settings.workers()));
         if (task == null) return false;
+        diagnostics.finish(MapDiagnostics.Stage.QUEUE, landWork.queuedAt(task));
         var request = task.value();
         var thresholds = landSettings;
         var loaded = request.width() == 0 ? world.getChunkManager().getWorldChunk(request.x(), request.z()) : null;
@@ -371,6 +416,17 @@ public final class CityMapTerrain {
         var cells = new ArrayList<LandCell>();
         for (int dz = 0; dz < depth; dz++) for (int dx = 0; dx < width; dx++) cells.add(landCell(x + dx, z + dz));
         return new LandView(cells, atlas.construction.metrics(), landQueueStats, landSettings);
+    }
+
+    List<DevelopmentRegion.Region> cachedRegions(int x, int z, int width, int depth) {
+        var result = new ArrayList<DevelopmentRegion.Region>();
+        for (int cz = Math.floorDiv(z, 8) * 8; cz < z + depth; cz += 8) {
+            for (int cx = Math.floorDiv(x, 8) * 8; cx < x + width; cx += 8) {
+                var area = atlas.construction.readyRegion(cx, cz, 8, 8, landSettings.maxEdgeDifference());
+                if (area != null) result.addAll(area.regions());
+            }
+        }
+        return List.copyOf(result);
     }
 
     /** Capture the service on the server thread. The returned work reads immutable map
@@ -557,12 +613,285 @@ public final class CityMapTerrain {
     Status status(int fine, int total) {
         var job = importing;
         return new Status(settings, MapSettings.MAX_WORKERS, mspt, busy.get(), deferred, parallelSeed,
-                fine, total, borderLeft, job == null ? new ImportState(false, 0, 0, 0, 0, 0, "idle") : job.status());
+                fine, total, borderLeft, job == null ? new ImportState(false, 0, 0, 0, 0, 0, "idle") : job.status(),
+                batchStatus, diagnostics.snapshot());
+    }
+
+    BatchStatus batchStatus() { return batchStatus; }
+
+    boolean startBatch(String scope, int x, int z, int width, int depth, int radius,
+                       Set<MapBatch.Kind> kinds, MapBatch.Preset preset, boolean pauseClock) {
+        if (scope.equals("view") && width > 0 && depth > 0) scope = "rectangle";
+        if (closed || batchActive(batchJob) || importing != null && importing.status().active()) return false;
+        if (kinds.isEmpty() || radius < 0 || radius > 32) throw new IllegalArgumentException("Invalid batch scope");
+        List<ChunkPos> centers = switch (scope) {
+            case "known" -> List.of();
+            case "view" -> interest.keys().stream().map(key -> new ChunkPos(key.minX(), key.minZ())).toList();
+            case "cities" -> registry.claimedChunks(BATCH_CHUNKS);
+            case "rectangle" -> {
+                if (width < 1 || depth < 1 || (long) width * depth > BATCH_CHUNKS
+                        || !inside(x, z) || !inside((long) x + width - 1, (long) z + depth - 1)) {
+                    throw new IllegalArgumentException("Invalid batch rectangle");
+                }
+                yield List.of();
+            }
+            default -> throw new IllegalArgumentException("Unknown batch scope");
+        };
+        var job = new BatchJob(preset, pauseClock);
+        job.plan = new BatchPlan(scope, x, z, width, depth, radius, centers, Set.copyOf(kinds));
+        batchJob = job;
+        refreshBatch(System.nanoTime());
+        return true;
+    }
+
+    boolean controlBatch(String operation) {
+        var job = batchJob;
+        if (!batchActive(job)) {
+            var history = importing;
+            if (history == null || !history.status().active()) return false;
+            switch (operation) {
+                case "pause" -> { if (history.paused) return false; history.paused = true; }
+                case "resume" -> { if (!history.paused) return false; history.paused = false; }
+                case "cancel" -> history.cancelled = true;
+                default -> { return false; }
+            }
+            return true;
+        }
+        long now = System.nanoTime();
+        switch (operation) {
+            case "pause" -> {
+                if (job.paused) return false;
+                job.paused = true;
+                if (job.batch != null) job.batch.pause();
+            }
+            case "resume" -> {
+                if (!job.paused) return false;
+                job.paused = false;
+                if (job.batch != null) job.batch.resume();
+            }
+            case "cancel" -> cancelBatch(job, now);
+            default -> { return false; }
+        }
+        refreshBatch(now);
+        return true;
+    }
+
+    private void cancelBatch(BatchJob job, long now) {
+        job.cancelled = true;
+        var batch = job.batch;
+        if (batch != null) {
+            batch.cancel(now);
+            if (job.pending != null) batch.complete(job.pending, MapBatch.Outcome.SKIPPED, now);
+        }
+        job.pending = null;
+    }
+
+    private static boolean batchActive(BatchJob job) {
+        return job != null && !job.cancelled && job.error == null
+                && (job.batch == null || !job.batch.snapshot(System.nanoTime()).status().equals("done"));
+    }
+
+    private MapBatch.Preset activeBatchPreset() {
+        var job = batchJob;
+        return batchActive(job) && !job.paused ? job.preset : null;
+    }
+
+    private void refreshBatch(long now) {
+        for (var completion = batchCompleted.poll(); completion != null; completion = batchCompleted.poll()) {
+            var batch = completion.job().batch;
+            if (batch != null) batch.complete(completion.token(), completion.result(), now);
+        }
+        var job = batchJob;
+        if (job == null) return;
+        var batch = job.batch;
+        var progress = batch == null ? null : batch.snapshot(now);
+        String state = job.cancelled ? "cancelled" : job.error != null ? "failed" : job.paused ? "paused"
+                : progress == null ? "discovering" : progress.status();
+        batchStatus = new BatchStatus(job.id, state, progress, job.error, job.preset.name(), job.pauseClock);
+        var root = registry.byId(1);
+        if (root != null) {
+            var pauses = root.clock().pauses();
+            if (job.pauseClock && batchActive(job) && !job.paused) pauses.acquire("map-batch", job.id, now, HOLD_FOR);
+            else pauses.release("map-batch", job.id);
+        }
+    }
+
+    private boolean dispatchBatch(long deadline) {
+        var job = batchJob;
+        if (!batchActive(job) || job.paused || System.nanoTime() >= deadline || !batchLoadAllows(job.preset)) return false;
+        if (job.batch == null) {
+            if (job.planning) return false;
+            job.planning = true;
+            var selection = job.plan;
+            job.plan = null;
+            submit(() -> {
+                try {
+                    var selected = selectBatch(selection);
+                    if (job.cancelled || closed) return;
+                    job.selected = Set.copyOf(selected);
+                    job.batch = new MapBatch(job.id, batchWork(selected, selection.kinds()), job.preset, System.nanoTime());
+                } catch (IOException | RuntimeException failure) {
+                    job.error = failure instanceof IllegalArgumentException
+                            ? "选择的批量范围超出上限。" : "无法读取地图索引。";
+                    throw failure;
+                }
+            });
+            return true;
+        }
+        var token = job.pending;
+        if (token == null) token = job.batch.poll(System.nanoTime(), mspt, settings.guardMs(), settings.workers(), busy.get());
+        if (token == null) return false;
+        job.pending = token;
+        var work = token.work();
+        var tile = work.kind() == MapBatch.Kind.TILE ? new Key(work.x(), work.z(), 1) : null;
+        if (tile != null && renderBusy.get() >= settings.seedWorkers()) return false;
+        if (tile != null && !atlas.needsRender(tile)) {
+            job.batch.complete(token, MapBatch.Outcome.SKIPPED);
+            job.pending = null;
+            return true;
+        }
+        if (!parallelSeed && !prepareBatchSeed(job, work, tile, deadline)) return false;
+        if (tile != null && !rendering.add(tile)) return false;
+        if (tile != null) renderBusy.incrementAndGet();
+        job.pending = null;
+        var dispatched = token;
+        var thresholds = landSettings;
+        submit(() -> {
+            MapBatch.Outcome outcome = MapBatch.Outcome.FAILED;
+            try {
+                outcome = job.cancelled ? MapBatch.Outcome.SKIPPED : performBatch(job, work, tile, thresholds);
+            } finally {
+                if (tile != null) {
+                    renderBusy.decrementAndGet();
+                    rendering.remove(tile);
+                }
+                batchCompleted.add(new BatchCompletion(job, dispatched, outcome));
+            }
+        });
+        return true;
+    }
+
+    private boolean batchLoadAllows(MapBatch.Preset preset) {
+        return mspt < 49 && (preset != MapBatch.Preset.NORMAL || mspt < settings.guardMs());
+    }
+
+    private static boolean inside(long x, long z) {
+        return x >= -TerrainAtlas.WORLD_LIMIT && x < TerrainAtlas.WORLD_LIMIT
+                && z >= -TerrainAtlas.WORLD_LIMIT && z < TerrainAtlas.WORLD_LIMIT;
+    }
+
+    private static void addSelected(Set<ChunkPos> result, int x, int z) {
+        if (inside(x, z) && result.add(new ChunkPos(x, z)) && result.size() > BATCH_CHUNKS) {
+            throw new IllegalArgumentException("Batch chunk limit exceeded");
+        }
+    }
+
+    private List<ChunkPos> selectBatch(BatchPlan plan) throws IOException {
+        if (plan.scope().equals("known")) return atlas.knownChunks(BATCH_CHUNKS);
+        Set<ChunkPos> result = new LinkedHashSet<>();
+        switch (plan.scope()) {
+            case "view" -> {
+                for (var center : plan.centers()) {
+                    for (int z = 0; z < TerrainAtlas.CHUNKS; z++) {
+                        for (int x = 0; x < TerrainAtlas.CHUNKS; x++) addSelected(result, center.x + x, center.z + z);
+                    }
+                }
+            }
+            case "cities" -> {
+                Set<ChunkPos> rows = new LinkedHashSet<>();
+                for (var center : plan.centers()) {
+                    for (int x = -plan.radius(); x <= plan.radius(); x++) addSelected(rows, center.x + x, center.z);
+                }
+                for (var center : rows) {
+                    for (int z = -plan.radius(); z <= plan.radius(); z++) addSelected(result, center.x, center.z + z);
+                }
+            }
+            case "rectangle" -> {
+                for (int z = 0; z < plan.depth(); z++) {
+                    for (int x = 0; x < plan.width(); x++) addSelected(result, plan.x() + x, plan.z() + z);
+                }
+            }
+            default -> throw new IllegalArgumentException("Unknown batch scope");
+        }
+        return result.stream().sorted(Comparator.comparingInt((ChunkPos pos) -> pos.z).thenComparingInt(pos -> pos.x)).toList();
+    }
+
+    private static java.util.Iterator<MapBatch.Work> batchWork(List<ChunkPos> selected, Set<MapBatch.Kind> kinds) {
+        var land = kinds.contains(MapBatch.Kind.LAND)
+                ? selected.stream().map(pos -> new MapBatch.Work(MapBatch.Kind.LAND, pos.x, pos.z))
+                : java.util.stream.Stream.<MapBatch.Work>empty();
+        var tileKeys = selected.stream().map(pos -> Key.at(pos.x, pos.z, 1));
+        var tiles = kinds.contains(MapBatch.Kind.TILE)
+                ? tileKeys.distinct().map(key -> new MapBatch.Work(MapBatch.Kind.TILE, key.x(), key.z()))
+                : java.util.stream.Stream.<MapBatch.Work>empty();
+        var regionKeys = selected.stream().map(pos -> Key.at(pos.x, pos.z, 1));
+        var areas = kinds.contains(MapBatch.Kind.REGION)
+                ? regionKeys.distinct().map(key -> new MapBatch.Work(MapBatch.Kind.REGION,
+                        key.minX(), key.minZ(), TerrainAtlas.CHUNKS, TerrainAtlas.CHUNKS))
+                : java.util.stream.Stream.<MapBatch.Work>empty();
+        return java.util.stream.Stream.concat(land, java.util.stream.Stream.concat(tiles, areas)).iterator();
+    }
+
+    private boolean prepareBatchSeed(BatchJob job, MapBatch.Work work, Key tile, long deadline) {
+        if (tile != null) return dirtyTile(tile) || prepareSeed(tile, deadline);
+        for (int z = 0; z < work.depth(); z++) {
+            for (int x = 0; x < work.width(); x++) {
+                int cx = work.x() + x, cz = work.z() + z;
+                if (!job.selected.contains(new ChunkPos(cx, cz)) || dirtyLand.containsKey(ChunkPos.toLong(cx, cz))
+                        || atlas.known(cx, cz) != null) continue;
+                for (int dz = 0; dz < 4; dz++) {
+                    for (int dx = 0; dx < 4; dx++) {
+                        int sx = cx * 4 + dx, sz = cz * 4 + dz;
+                        if (seed(sx, sz, false) != null) continue;
+                        if (System.nanoTime() >= deadline) return false;
+                        seed(sx, sz, true);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean dirtyTile(Key tile) {
+        for (int z = -1; z < TerrainAtlas.CHUNKS; z++) {
+            for (int x = -1; x < TerrainAtlas.CHUNKS; x++) {
+                if (dirtyLand.containsKey(ChunkPos.toLong(tile.minX() + x, tile.minZ() + z))) return true;
+            }
+        }
+        return false;
+    }
+
+    private MapBatch.Outcome performBatch(BatchJob job, MapBatch.Work work, Key tile,
+                                          LandSuitability.Settings thresholds) throws IOException {
+        if (tile != null) {
+            if (dirtyTile(tile)) return MapBatch.Outcome.SKIPPED;
+            return atlas.render(tile, (x, z) -> seed(x, z, parallelSeed)) == null
+                    ? MapBatch.Outcome.FAILED : MapBatch.Outcome.COMPLETED;
+        }
+        boolean sampled = false, deferredAnalysis = false;
+        for (int z = 0; z < work.depth() && !job.cancelled; z++) {
+            for (int x = 0; x < work.width() && !job.cancelled; x++) {
+                int cx = work.x() + x, cz = work.z() + z;
+                long key = ChunkPos.toLong(cx, cz);
+                if (!job.selected.contains(new ChunkPos(cx, cz)) || dirtyLand.containsKey(key)) continue;
+                var result = atlas.analyzeLand(cx, cz, (sx, sz) -> seed(sx, sz, parallelSeed),
+                        generator.seaLevel(), thresholds, generatorIdentity);
+                if (dirtyLand.containsKey(key)) atlas.construction.invalidate(cx, cz);
+                else if (result != null) sampled = true;
+                else deferredAnalysis = true;
+            }
+        }
+        if (job.cancelled) return MapBatch.Outcome.SKIPPED;
+        if (deferredAnalysis) return MapBatch.Outcome.FAILED;
+        if (!sampled) return MapBatch.Outcome.SKIPPED;
+        if (work.kind() == MapBatch.Kind.REGION && atlas.construction.regions(work.x(), work.z(), work.width(),
+                work.depth(), thresholds.maxEdgeDifference()) == null) return MapBatch.Outcome.FAILED;
+        return MapBatch.Outcome.COMPLETED;
     }
 
     boolean startImport(ChunkPos center) {
         var previous = importing;
-        if (previous != null && previous.status().active()) return false;
+        if (batchActive(batchJob) || previous != null && previous.status().active()) return false;
         importing = new ImportJob(center);
         return true;
     }
@@ -577,12 +906,17 @@ public final class CityMapTerrain {
         syncLandSettings();
         for (var completed = landCompleted.poll(); completed != null; completed = landCompleted.poll()) landWork.complete(completed);
         landQueueStats = landWork.metrics();
+        refreshBatch(System.nanoTime());
         mspt = server.getTickTime();
-        deferred = mspt >= settings.guardMs() || !Float.isFinite(mspt);
-        if (!Float.isFinite(mspt)) mspt = settings.guardMs();
+        boolean validLoad = Float.isFinite(mspt);
+        deferred = mspt >= settings.guardMs() || !validLoad;
+        if (!validLoad) mspt = settings.guardMs();
         if (interest.expires <= System.nanoTime()) atlas.keepVisible(List.of());
-        if (closed || deferred || settings.budgetMs() == 0 && !landWork.hasUrgent() && constructionSamples.isEmpty()) return;
-        long deadline = workDeadline(server, Math.max(1, settings.budgetMs()));
+        var preset = activeBatchPreset();
+        boolean batchAllowed = preset != null && batchLoadAllows(preset);
+        if (closed || !validLoad || deferred && !batchAllowed
+                || !batchAllowed && settings.budgetMs() == 0 && !landWork.hasUrgent() && constructionSamples.isEmpty()) return;
+        long deadline = workDeadline(server, preset == null ? Math.max(1, settings.budgetMs()) : preset.mainBudgetMs(mspt));
         refillDirty();
         if (server.getTicks() % 10 == 0) {
             playerChunks = world.getPlayers().stream().map(player -> player.getChunkPos()).distinct().toList();
@@ -607,6 +941,7 @@ public final class CityMapTerrain {
         }
         dispatch(deadline);
         borderLeft = borderCheck.size();
+        refreshBatch(System.nanoTime());
     }
 
     private void requestNearby() {
@@ -647,7 +982,8 @@ public final class CityMapTerrain {
             var pos = new ChunkPos(key);
             var chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
             if (chunk == null) { constructionSamples.remove(key); continue; }
-            var measured = CityMapSnapshot.terrain(chunk);
+            List<CityMapSnapshot.Tile> measured;
+            try (var timing = diagnostics.measure(MapDiagnostics.Stage.SURFACE, 256)) { measured = CityMapSnapshot.terrain(chunk); }
             var ground = registry.groundPreparation().snapshot(chunk);
             constructionSamples.remove(key);
             var known = atlas.known(pos.x, pos.z);
@@ -706,8 +1042,11 @@ public final class CityMapTerrain {
     }
 
     private void dispatch(long deadline) {
-        for (int attempts = 0; attempts < settings.workers() && busy.get() < settings.workers(); attempts++) {
-            if (preferLand && dispatchLand(deadline)) {
+        boolean batchTurn = activeBatchPreset() != null;
+        boolean visibleTurn = batchTurn && preferVisible;
+        for (int attempts = 0; attempts < settings.workers() && busy.get() < settings.workers()
+                && System.nanoTime() < deadline; attempts++) {
+            if (preferLand && (!batchTurn || landWork.hasUrgent()) && dispatchLand(deadline)) {
                 preferLand = false;
                 continue;
             }
@@ -725,7 +1064,27 @@ public final class CityMapTerrain {
                 });
                 continue;
             }
-            if (dispatchLand(deadline)) continue;
+            if ((!batchTurn || landWork.hasUrgent()) && dispatchLand(deadline)) continue;
+            if (visibleTurn && renderBusy.get() < settings.seedWorkers()) {
+                visibleTurn = false;
+                var visible = interest;
+                if (visible.expires > System.nanoTime() && queueVisible(visible.keys, deadline)) {
+                    preferVisible = false;
+                    continue;
+                }
+            }
+            if (batchTurn && preferBatch && dispatchBatch(deadline)) {
+                preferBatch = false;
+                preferVisible = true;
+                continue;
+            }
+            preferBatch = true;
+            if (batchTurn && !deferred && dispatchLand(deadline)) continue;
+            if (batchTurn && dispatchBatch(deadline)) {
+                preferBatch = false;
+                preferVisible = true;
+                continue;
+            }
             if (mspt >= settings.guardMs() * .9 || settings.budgetMs() == 0) break;
             var navigation = toNavigate.poll();
             if (navigation != null) {
@@ -828,7 +1187,8 @@ public final class CityMapTerrain {
             var known = seedCache.get(key);
             if (known != null || !allowed) return known;
         }
-        var sample = generator.sample(x, z);
+        CityMapSnapshot.Tile sample;
+        try (var timing = diagnostics.measure(MapDiagnostics.Stage.SEED)) { sample = generator.sample(x, z); }
         synchronized (seedCache) {
             seedCache.put(key, sample);
             if (seedCache.size() > 16384) seedCache.remove(seedCache.keySet().iterator().next());
@@ -841,7 +1201,9 @@ public final class CityMapTerrain {
 
     private void submit(Work work) {
         busy.incrementAndGet();
+        long queuedAt = diagnostics.start();
         workers.execute(() -> {
+            diagnostics.finish(MapDiagnostics.Stage.POOL_WAIT, queuedAt);
             try {
                 work.run();
             } catch (Exception error) {
@@ -861,6 +1223,9 @@ public final class CityMapTerrain {
 
     private void close() {
         closed = true;
+        var batch = batchJob;
+        if (batchActive(batch)) cancelBatch(batch, System.nanoTime());
+        refreshBatch(System.nanoTime());
         cancelImport();
         var remaining = List.copyOf(toSave.values());
         toSave.clear();
@@ -895,7 +1260,7 @@ public final class CityMapTerrain {
         private final Set<Key> pendingPaint = ConcurrentHashMap.newKeySet();
         private final AtomicInteger jobs = new AtomicInteger();
         private volatile SavedMapTerrain reader;
-        private volatile boolean cancelled, exhausted, failed;
+        private volatile boolean cancelled, exhausted, failed, paused;
 
         ImportJob(ChunkPos center) { this.center = center; }
 
@@ -903,13 +1268,13 @@ public final class CityMapTerrain {
             boolean reading = !exhausted || jobs.get() > 0;
             int pending = pendingPaint.size();
             boolean active = !cancelled && !failed && (reading || pending > 0);
-            String state = failed ? "failed" : cancelled ? "cancelled" : !active ? "done"
+            String state = failed ? "failed" : cancelled ? "cancelled" : !active ? "done" : paused ? "paused"
                     : reader == null ? "index" : reading ? "reading" : "painting";
             return new ImportState(active, scanned.get(), saved.get(), skipped.get(), painted.get(), pending, state);
         }
 
         boolean dispatch(long deadline) {
-            if (cancelled || failed) return false;
+            if (cancelled || failed || paused) return false;
             if (exhausted) {
                 return jobs.get() == 0 && renderBusy.get() < settings.seedWorkers() && paint(deadline);
             }

@@ -13,6 +13,11 @@ public final class CityClock {
     private int sampleUnits;
     private double effectiveSpeed = 1;
     private boolean sampled;
+    private final citysim.PauseLeases pauses = new citysim.PauseLeases();
+
+    public citysim.PauseLeases pauses() { return pauses; }
+    public boolean suspended() { return pauses.active(System.nanoTime()) > 0; }
+    public boolean running() { return speed != 0 && !suspended(); }
 
     public int speed() { return speed; }
     public int remainder() { return remainder; }
@@ -53,12 +58,13 @@ public final class CityClock {
     }
 
     public boolean requestStep() {
-        if (speed != 0 || stepRequested) return false;
+        if (speed != 0 || stepRequested || suspended()) return false;
         stepRequested = true;
         return true;
     }
 
     public boolean tick() {
+        if (suspended()) return false;
         if (speed == 0) {
             boolean due = stepRequested;
             stepRequested = false;

@@ -35,9 +35,10 @@ public final class CitySimTicker {
         CityData data = CityData.get(server);
         CityClock clock = data.clock();
         boolean due = clock.tick();
+        boolean running = clock.running();
         data.markDirty();
         var registry=com.livingcity.data.CityRegistry.get(server);
-        registry.admissions().tick(server.getOverworld(), registry, clock.speed() != 0);
+        registry.admissions().tick(server.getOverworld(), registry, running);
         if (server.getTicks()%20==0) {
             var world=server.getOverworld();
             for(var city:registry.cities()) {
@@ -56,9 +57,9 @@ public final class CitySimTicker {
             var city=cities.get(Math.floorMod(server.getTicks()/2,cities.size()));
             city.warehouse.tick(server.getOverworld(),city);
         }
-        registry.construction().tick(server.getOverworld(), registry, clock.speed() != 0,
+        registry.construction().tick(server.getOverworld(), registry, running,
                 server.getTickTime() < registry.rules().map().guardMs());
-        if (clock.speed() != 0) {
+        if (running) {
             // Discovery has no world writes or chunk tickets. It must keep working even
             // when every funded order is waiting for its first timber and stone.
             var city = cities.get(work.nextResource(cities.size()));
@@ -67,9 +68,10 @@ public final class CitySimTicker {
         }
         if (server.getTickTime() < registry.rules().map().guardMs()) {
             var world = server.getOverworld();
+            if (running && server.getTicks() % 20 == 0) registry.roadNetwork().tick(world);
             long deadline = com.livingcity.web.CityMapTerrain.workDeadline(server, 4);
             int remaining = registry.rules().construction() * 4;
-            if (clock.speed() != 0) {
+            if (running) {
                 var city = server.getTicks() % 2 == 0 ? registry.construction().planningCity() : null;
                 if (city == null) city = cities.get(work.nextPlanner(cities.size()));
                 city.land.tickPlanning(world, city, Math.min(deadline, System.nanoTime() + 2_000_000));
@@ -78,14 +80,14 @@ public final class CitySimTicker {
             for (int checked = 0; checked < Math.max(4, cities.size()) && remaining > 0 && System.nanoTime() < deadline; checked++) {
                 var city = cities.get(work.nextWriter(cities.size()));
                 int slice = Math.min(192, remaining);
-                if (!city.land.tickDemolition(world, city, slice) && clock.speed() != 0 && city.land.hasActiveConstruction()) {
+                if (!city.land.tickDemolition(world, city, slice) && running && city.land.hasActiveConstruction()) {
                     city.land.tickSites(world, city, slice, deadline);
                 }
                 remaining -= slice;
             }
         }
         registry.nations().tickLanding(server.getOverworld(), registry,
-                clock.speed() != 0 && server.getTickTime() < registry.rules().map().guardMs());
+                running && server.getTickTime() < registry.rules().map().guardMs());
         if (server.getTicks() % 10 == 0 && server.getTickTime() < registry.rules().map().guardMs()) {
             registry.trade().syncShips(server.getOverworld(), registry.worldCycle());
         }
@@ -108,7 +110,7 @@ public final class CitySimTicker {
         boolean regular = clock.speed() == 1000 ? second : due;
         boolean trim = second && registry.cities().stream().mapToInt(CityData::citizenEntityCount).sum() > cap;
         if (regular || trim) {
-            for (var city : registry.cities()) MaterializationManager.sync(server, city, cap, regular && clock.speed() != 0);
+            for (var city : registry.cities()) MaterializationManager.sync(server, city, cap, regular && running);
         }
     }
 

@@ -36,6 +36,7 @@ public final class CityConstructionQueue {
         Set<Long> chunks = Set.of();
         int next, loadedAt = -1, waitingSince, finishingSince = -1;
         boolean building;
+        long loadStarted;
         String phase = "地图初筛";
         Job(CityData city, CityLand.RemoteWork request, int tick) {
             this.city = city; this.request = request; this.started = tick;
@@ -89,6 +90,7 @@ public final class CityConstructionQueue {
                 if (tick % 40 == 0) for (long key : job.chunks) addTicket(world, key);
                 boolean loaded = !job.chunks.isEmpty() && job.chunks.stream().allMatch(key -> loaded(world, key));
                 if (loaded && job.loadedAt < 0) {
+                    if (job.loadStarted != 0) CityMapTerrain.recordLoadWait(world, job.loadStarted, job.chunks.size());
                     job.loadedAt = tick; job.phase = "现场检测";
                     // Keep the candidate area and its loaded road approaches available to the planner.
                     job.city.land.remoteFocus(job.chunks);
@@ -169,6 +171,7 @@ public final class CityConstructionQueue {
         for (long key : job.chunks) if (!chunks.contains(key)) removeTicket(world, key);
         job.chunks = Set.copyOf(chunks); job.phase = "等待区块加载";
         job.waitingSince = world.getServer().getTicks();
+        job.loadStarted = System.nanoTime();
         return true;
     }
 

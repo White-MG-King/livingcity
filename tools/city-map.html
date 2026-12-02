@@ -71,6 +71,15 @@ aside .file input{position:absolute;width:1px;min-width:0}
 #clockState{border-bottom:1px solid #bda884;padding-bottom:9px;margin-bottom:12px}
 #offlineStatus{margin-top:0}
 .mapCanvas{background:#e8ebdf}
+.objectWindows{position:absolute;inset:52px 12px 38px;display:flex;flex-wrap:wrap;align-content:flex-start;justify-content:flex-end;gap:8px;overflow:auto;pointer-events:none}
+.objectWindow{pointer-events:auto;width:min(290px,100%);max-height:100%;overflow:auto;padding:10px;margin:0;background:var(--paper);border:1px solid #927044;border-radius:6px;box-shadow:0 5px 18px #241d1848;font-size:13px}
+.objectWindow h3{margin:0;font:700 15px var(--serif)}
+.objectWindow button{background:#fcf5e5;border-color:#bda884;color:var(--ink);padding:4px 7px;font-size:12px}
+.objectWindow button[aria-pressed=true],#objectTools button[aria-pressed=true]{background:#395a48;color:#fff6db}
+.objectWindow output{white-space:pre-line}
+.objectWindow .row,#objectTools .row{gap:4px}
+.objectWindow .inventoryRows{max-height:240px;overflow:auto}
+#batchProgress,#batchProfile{white-space:pre-line}
 @media(max-width:800px){
  header{padding:9px 13px;min-height:46px}
  header h1{font-size:18px}
@@ -149,7 +158,27 @@ aside .file input{position:absolute;width:1px;min-width:0}
   <div class="row"><button id="importGround" type="button" disabled>补绘已保存区域</button>
    <button id="cancelGroundImport" type="button" hidden>停止补绘</button></div>
   <output id="atlasProgress" aria-live="polite"></output>
+  <output id="webPerformance"></output>
   <output id="groundImportProgress" aria-live="polite"></output>
+  <details id="batchTools" hidden><summary>地图批处理</summary>
+   <form id="batchSettings">
+    <label><span>范围</span><select name="scope"><option value="known">所有已知区域</option><option value="view">当前视野</option><option value="cities">所有城市周边</option><option value="rectangle">指定矩形</option></select></label>
+    <output id="batchViewLimit" hidden>最大覆盖视野中心 64 × 64 区块。</output>
+    <div id="batchRectangle" hidden>
+     <label><span>起点 X · 区块</span><input name="x" type="number" value="0" required></label>
+     <label><span>起点 Z · 区块</span><input name="z" type="number" value="0" required></label>
+     <label><span>宽 · 区块</span><input name="width" type="number" min="1" max="64" value="16" required></label>
+     <label><span>深 · 区块</span><input name="depth" type="number" min="1" max="64" value="16" required></label>
+    </div>
+    <label id="batchRadius" hidden><span>城市周边半径 · 区块</span><input name="radius" type="number" min="0" max="32" value="8" required></label>
+    <div class="row"><label><input name="tile" type="checkbox" checked>瓦片</label><label><input name="land" type="checkbox" checked>土地</label><label><input name="region" type="checkbox" checked>开发区域</label></div>
+    <label><span>性能预设</span><select name="preset"><option value="normal">常规</option><option value="enhanced">增强</option><option value="maximum">最大</option></select></label>
+    <label><span>暂停城市时钟</span><input name="pauseClock" type="checkbox"></label>
+    <button type="submit" disabled>开始批处理</button>
+   </form>
+   <div class="row"><button type="button" data-batch="pause" hidden>暂停批处理</button><button type="button" data-batch="resume" hidden>恢复批处理</button><button type="button" data-batch="cancel" hidden>取消批处理</button></div>
+   <output id="batchProgress" aria-live="polite"></output><output id="batchProfile"></output>
+  </details>
   <details><summary>普通土地筛选</summary>
    <form id="landSettings">
     <label><span>水域覆盖上限 · 0～1</span><input name="maxWaterFraction" type="number" min="0" max="1" step=".05" value=".35" required></label>
@@ -212,9 +241,22 @@ aside .file input{position:absolute;width:1px;min-width:0}
  <p id="shapeEmpty">当前地图模式暂无世界塑造工具。</p>
 </div>
 <div id="civilizationTools" hidden>
+<section id="objectTools" class="panel">
+ <h3>查看对象</h3>
+ <div class="row"><button type="button" data-object="city" aria-pressed="true">城市</button><button type="button" data-object="nation" aria-pressed="false">国家</button><button type="button" data-object="building" aria-pressed="false">建筑</button><button type="button" data-object="chunk" aria-pressed="false">区块</button></div>
+ <output id="objectHint">在地图上右键点选城市。</output>
+ <div class="row" id="worldObjectTools" hidden><button id="warObject" type="button">外交与战事</button><button id="tradeObject" type="button">港口贸易</button></div>
+</section>
 <section class="panel">
  <h3>地图图层</h3>
  <div id="layers"></div>
+ <details id="debugLayers" hidden><summary>规划调试</summary>
+  <label><input type="checkbox" data-debug="roads"> 道路网络</label>
+  <label><input type="checkbox" data-debug="ends"> 道路端点</label>
+  <label><input type="checkbox" data-debug="spaces"> 空间占用</label>
+  <label><input type="checkbox" data-debug="regions"> 开发区域</label>
+  <output id="debugStatus"></output>
+ </details>
  <details id="biomeLayer" hidden><summary>群系采样高度</summary>
   <div class="row"><label>群系层 Y <input id="worldY" class="compact" type="number" min="-64" max="319" placeholder="地表"></label>
    <button id="applyLayer" disabled>应用</button><button id="surfaceLayer" disabled>地表</button></div>
@@ -245,7 +287,7 @@ aside .file input{position:absolute;width:1px;min-width:0}
  <div id="voyages"></div>
 </section>
 <section id="expeditionPanel" class="panel" hidden><h3>在途拓殖队</h3><div id="expeditions"></div></section>
-<section><h3>城市与仓库</h3><output id="citiesEmpty">暂无城市资料。</output><div id="cities"></div></section>
+<section id="cityListPanel"><h3>城市与仓库</h3><output id="citiesEmpty">暂无城市资料。</output><div id="cities"></div></section>
 </div>
 <div id="creaturesTools" hidden><p>此分类暂无地图工具。</p></div>
 <div id="natureTools" hidden><p>此分类暂无地图工具。</p></div>
@@ -267,7 +309,7 @@ aside .file input{position:absolute;width:1px;min-width:0}
  <section id="offlineLink" hidden><a href="http://127.0.0.1:8769/">打开本机离线模拟</a><output>先用 8769 端口启动 start-offline.cmd。</output></section>
  <p id="otherEmpty" hidden>当前地图模式暂无其他工具。</p>
 </div>
-</aside><article class="mapCanvas"><canvas aria-label="城市区块地图"></canvas><div class="bar"><button id="minus" aria-label="缩小">−</button><button id="plus" aria-label="放大">＋</button><button id="fit">全图</button><button id="locatePlayer" hidden>玩家位置</button></div><div class="notice" id="coords">北 ↑　拖动平移 · 滚轮缩放</div></article></main>
+</aside><article class="mapCanvas"><canvas aria-label="城市区块地图"></canvas><div class="bar"><button id="minus" aria-label="缩小">−</button><button id="plus" aria-label="放大">＋</button><button id="fit">全图</button><button id="locatePlayer" hidden>玩家位置</button></div><div class="notice" id="coords">北 ↑　拖动平移 · 滚轮缩放</div><div class="objectWindows" id="objectWindows"></div></article></main>
 <script>
 'use strict';
 // Minecraft Java saves use big-endian NBT. Keep 64-bit positions exact.
@@ -331,6 +373,7 @@ function mapData(root){
    hall:c.townHall!==undefined?pos(c.townHall):null,
    nationName:nation?.name,capital:Number(id)===(nation?.capital??nationId),foundedFrom:c.foundedFrom,
    satisfaction:ledger.satisfaction,pop:ledger.population??0,cycle:String(ledger.cycleCount??0),
+   buildings:buildings.map(b=>({...b,beds:b.bedCount})),
    missing:!!c.hallMissing,claimed:c.chunks?.length,limit:d.cityRules?.unlimited?0:d.cityRules?.territory,food:ledger.foodPoints??0,wood:ledger.timber,stone:ledger.stone,
    forest:ledger.forestAvailable,forestChunk:ledger.forestAvailable?chunk(c.forestChunk):null,
    forestScanComplete:!!c.forestScanComplete,quarry:ledger.quarryWork??0,located:c.quarry!==undefined,status:c.siteStatus
@@ -342,19 +385,22 @@ function mapData(root){
   }
   const kinds=new Map(buildings.map(b=>[String(b.id),b.kind]));
   const name=(bid,fallback)=>buildingNames[kinds.get(bid)]||kinds.get(bid)||fallback;
-  for(const [bid,n] of Object.entries(c.anchors||{}))point(n,id,'anchor',name(bid,'建筑')+' #'+bid,kinds.get(bid));
+  for(const [bid,n] of Object.entries(c.anchors||{})){
+   const [x,z]=pos(n);
+   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind:kinds.get(bid),buildingId:Number(bid),label:name(bid,'建筑')+' #'+bid});
+  }
   for(const b of buildings){
    if(c.anchors?.[b.id]!==undefined||b.state==='RUIN')continue;
    const p=c.buildingPlots?.[b.id]||c.virtualSites?.[b.id];
    const [hx,hz]=c.townHall!==undefined?pos(c.townHall):[0,0];
    const x=p?p.x+Math.floor(p.width/2):hx,z=p?p.z+Math.floor(p.depth/2):hz;
    const sync=c.buildId===b.id?'syncing':p?'pending':'unlocated';
-   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind:b.kind,sync,label:buildingLabel(b.kind,b.id,sync)});
+   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind:b.kind,buildingId:b.id,sync,label:buildingLabel(b.kind,b.id,sync)});
   }
   for(const [bid,n] of Object.entries(c.entrances||{}))point(n,id,'entrance',name(bid,'工程')+'入口 #'+bid);
   function plot(bid,p){
    const label=(c.anchors?.[bid]!==undefined?'已建':'预留')+name(bid,'工程')+' #'+bid;
-   plots.push(p);
+   plots.push({...p,id:Number(bid),city:id});
    for(let x=p.x>>4;x<=(p.x+p.width-1)>>4;x++)for(let z=p.z>>4;z<=(p.z+p.depth-1)>>4;z++){
     const tile=cell(x,z);
     (tile.parcels??=[]).push(label);
@@ -411,6 +457,8 @@ let showOffline=true, offlineError='', liveConnected=false;
 const atlasTiles=new Map();
 let atlasView, livePoint, selectedBlock, atlasSettingsSignature='';
 let landOverlay=[],landSignature='',landPollAt=0;
+const webMetrics=window.webMetrics={requests:0,byteSamples:0,readBytes:0,
+ firstLoads:0,lastFirstLoadMs:null,draws:0,drawMs:0};
 const landLabels={SUITABLE:'适合开发',ENGINEERING:'需要地形工程',PROHIBITED:'禁止普通开发',WATER:'水域',UNKNOWN:'待分析'};
 const landColors={SUITABLE:'#58a365',ENGINEERING:'#d3a642',PROHIBITED:'#b95851',WATER:'#487faa',UNKNOWN:'#a1a1a1'};
 const landReasons={FLAT_OR_GENTLE:'平坦或缓坡',EARTHWORK:'需一定挖填工程',LAVA:'存在岩浆',WATER_COVERAGE:'水域覆盖过大',INSUFFICIENT_COVERAGE:'地面数据不足',SNOW_MOUNTAIN:'种子雪山提示',HIGH_ELEVATION:'海拔过高',STEEP_GRADE:'宏观坡度过大',ROUGH_GROUND:'地面粗糙',LOCAL_RELIEF:'局部高差过大'};
@@ -571,6 +619,8 @@ function drawVoyages(x0,y0){
  }
 }
 function draw(){
+ const started=performance.now();
+ scheduleGeometry();
  g.clearRect(0,0,w,h);g.fillStyle='#eceee4';g.fillRect(0,0,w,h);
  const x0=w/2-cx*scale,y0=h/2-cz*scale,unit=scale/16,markers=[];
  if(layers[6].checked&&liveAccess){
@@ -644,6 +694,7 @@ function draw(){
   g.lineWidth=2;g.strokeStyle='#122e31';g.strokeRect(x0+x*scale,y0+z*scale,scale,scale);
  }
  if(layers[0].checked&&current)drawCityBorders(x0,y0);
+ drawPlanningDebug(x0,y0,unit);
  if(layers[3].checked&&current?.plots?.length){
   g.strokeStyle='#755232';g.lineWidth=1.5;g.setLineDash([4,3]);
   for(const lot of current.plots){
@@ -662,6 +713,8 @@ function draw(){
   g.fillStyle='#1a6184';g.strokeStyle='#fff';g.lineWidth=2;
   g.beginPath();g.arc(x0+(x+.5)*unit,y0+(z+.5)*unit,5,0,2*Math.PI);g.fill();g.stroke();
  }
+ webMetrics.draws++;
+ webMetrics.drawMs+=performance.now()-started;
 }
 function drawCityBorders(x0,y0){
  g.save();
@@ -793,10 +846,11 @@ function details(){
   const owner=current?.list.find(c=>c.id===a?.owner);
   const coastal=tile&&!tile.water&&[[-1,0],[0,1],[1,0],[0,-1]].some(([dx,dz])=>
    terrainTile(selectedTile[0]+dx,selectedTile[1]+dz)?.water);
-  $('buildPort').disabled=actionPending||!showOffline||!owner?.trade||!!owner.trade.port||!coastal||!current?.surface;
+  $('buildPort').disabled=actionPending||!showOffline||!owner||(!offlineWindows&&!owner.trade)||!!owner.trade?.port||!coastal||!current?.surface;
  }
 }
 function inspectCity(id){
+ if(liveAccess)return openObject('city',id);
  openTools('civilization');
  inspectedCity=String(id);
  renderNeeds();
@@ -1041,13 +1095,17 @@ function refresh(refit=true){
   combined.set(key,{...combined.get(key),...terrain});
  }
  const cities=current?.list||[];
- $('cities').replaceChildren(...cities.map(cityCard));
- $('citiesEmpty').hidden=cities.length>0;
+ const lightweight=usesLightMap();
+ $('cityListPanel').hidden=lightweight;
+ if(!lightweight){
+  $('cities').replaceChildren(...cities.map(cityCard));
+  $('citiesEmpty').hidden=cities.length>0;
+ }
  renderWorldTotals(cities);
- renderTrade();
+ if(!lightweight)renderTrade();
  renderExpeditions();
- renderWar();
- renderNeeds();
+ if(!lightweight){renderWar();renderNeeds();}
+ else for(const id of ['tradePanel','warPanel','inspector'])$(id).hidden=true;
  $('status').textContent=(current?.name||'等待当前存档')+(old?' / 对比 '+old.name:'')
   +((current?.legacy||old?.legacy)?' · 旧档无疆界记录':'');
  details();
@@ -1065,8 +1123,30 @@ function renderWorldTotals(cities){
  };
  for(const [id,value] of Object.entries(totals))$(id).textContent=value.toLocaleString('zh-CN');
 }
-for(const id of ['now','before']){let revision=0;$(id).onchange=async e=>{const file=e.target.files[0];if(!file)return;const ticket=++revision;try{const stream=file.stream().pipeThrough(new DecompressionStream('gzip'));const m=mapData(parseNBT(await new Response(stream).arrayBuffer()));if(ticket!==revision)return;m.name=file.name;if(id==='now'){showOffline=false;current=m;selected=selectedTile=null;if(offline)updateControls();}else old=m;refresh()}catch(err){$('status').textContent='读取失败 · '+err.message}e.target.value=''}}
-$('clear').onclick=()=>{old=null;refresh()};$('fit').onclick=fit;
+for(const id of ['now','before']){
+ let revision=0;
+ $(id).onchange=async e=>{
+  const file=e.target.files[0];
+  if(!file)return;
+  const ticket=++revision;
+  try{
+   const stream=file.stream().pipeThrough(new DecompressionStream('gzip'));
+   const map=mapData(parseNBT(await new Response(stream).arrayBuffer()));
+   if(ticket!==revision)return;
+   map.name=file.name;
+   if(id==='now'){
+    for(const key of objectWindows.keys())closeObject(key);
+    geometryRequest?.controller.abort();
+    showOffline=false;current=map;selected=selectedTile=null;
+    $('worldObjectTools').hidden=true;
+    if(offline)updateControls();
+   }else old=map;
+   refresh();
+  }catch(error){$('status').textContent='读取失败 · '+error.message;}
+  e.target.value='';
+ };
+}
+$('clear').onclick=()=>{old=null;refresh()};$('fit').onclick=()=>usesLightMap()?fitLightWorld():fit();
 function zoom(f,x=w/2,y=h/2){const next=Math.min(320,Math.max(.00001,scale*f));cx+=(x-w/2)*(1/scale-1/next);cz+=(y-h/2)*(1/scale-1/next);scale=next;draw()}
 $('plus').onclick=()=>zoom(1.5);$('minus').onclick=()=>zoom(1/1.5);
 $('locatePlayer').onclick=()=>{
@@ -1088,9 +1168,25 @@ function selectAt(x,z){
 canvas.oncontextmenu=e=>{
  e.preventDefault();
  const [x,z]=mapCoordinates(e), key=terrainKey(Math.floor(x),Math.floor(z));
- const city=current?.cells.get(key)?.owner;
+ const cell=current?.cells.get(key);
  selectAt(x,z);
- if(city)inspectCity(city);
+ const [bx,bz]=selectedBlock;
+ const markers=(cell?.points||[]).filter(point=>point.id!=null);
+ const nearest=points=>[...points].sort((a,b)=>Math.hypot(a.x-bx,a.z-bz)-Math.hypot(b.x-bx,b.z-bz))[0];
+ const marker=nearest(markers), city=cell?.owner||marker?.id;
+ if(objectTool==='chunk')return openObject('chunk',0,null,{x:bx,z:bz});
+ if(objectTool==='building'){
+  const lot=(current?.plots||[]).find(p=>bx>=p.x&&bz>=p.z&&bx<p.x+p.width&&bz<p.z+p.depth);
+  const anchor=nearest(markers.filter(point=>point.buildingId!=null&&(Math.hypot(point.x-bx,point.z-bz)<=Math.min(12,Math.max(2,128/scale)))));
+  const building=lot?.id!=null&&lot?.city!=null?{id:lot.id,city:lot.city}:anchor&&{id:anchor.buildingId,city:anchor.id};
+  if(building)return openObject('building',building.id,building.city);
+ }else if(city){
+  const meta=current?.list.find(entry=>String(entry.id)===String(city));
+  const nation=cell?.nation||meta?.nationId||meta?.nation;
+  if(objectTool==='nation'&&nation)return openObject('nation',nation);
+  if(objectTool==='city')return openObject('city',city);
+ }
+ tellObject('此处没有可查看的'+objectNames[objectTool]+'。');
 };
 let drag;canvas.onpointerdown=e=>{if(e.button!==0)return;drag={x:e.clientX,y:e.clientY,cx,cz};canvas.setPointerCapture(e.pointerId)};
 canvas.onpointermove=e=>{
@@ -1104,6 +1200,418 @@ canvas.onpointerup=e=>{if(drag&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<4)
 new ResizeObserver(()=>{w=canvas.clientWidth;h=canvas.clientHeight;const d=devicePixelRatio||1;canvas.width=w*d;canvas.height=h*d;g.setTransform(d,0,0,d,0,0);draw()}).observe(canvas);
 
 let requestNumber=0;
+const clientSession=crypto.randomUUID();
+const objectNames={city:'城市',nation:'国家',building:'建筑',chunk:'区块',world:'世界'};
+const objectTabs={overview:'概览',needs:'需求',inventory:'库存',industry:'产业',population:'人口',buildings:'建筑',war:'外交与战事',trade:'港口贸易'};
+const objectWindows=new Map();
+let offlineProtocolChecked=false,offlineWindows=false;
+let objectTool='city';
+let geometryTimer,scheduledGeometryKey='',geometryRequest,geometryKey='',geometryRevision='',geometryState;
+let debugRequest,debugKey='',planningDebug;
+const debugLayers=[...document.querySelectorAll('[data-debug]')];
+
+function tellObject(text){
+ $('objectHint').textContent=text;
+}
+function usesLightMap(){
+ return Boolean(liveAccess||offlineWindows&&showOffline);
+}
+function renderChunkLimit(){
+ return liveAccess?1024:64;
+}
+for(const button of document.querySelectorAll('[data-object]'))button.onclick=()=>{
+ objectTool=button.dataset.object;
+ for(const choice of document.querySelectorAll('[data-object]'))choice.setAttribute('aria-pressed',String(choice===button));
+ tellObject('在地图上右键点选'+objectNames[objectTool]+'。');
+};
+for(const layer of debugLayers)layer.onchange=()=>{debugKey='';pollPlanningDebug();draw()};
+
+function viewportChunks(limit){
+ const axis=(center,pixels)=>{
+  const span=Math.min(limit,Math.max(1,Math.ceil(pixels/scale)+2));
+  const start=Math.max(-1875000+span,Math.min(1875000-span,Math.floor(center-span/2)));
+  return [start,span];
+ };
+ const [x,width]=axis(cx,w),[z,depth]=axis(cz,h);
+ return {x,z,width,depth,query:new URLSearchParams({x,z,w:width,h:depth,step:1}).toString()};
+}
+
+function scheduleGeometry(){
+ if(!usesLightMap()||(liveAccess&&!liveConnected)||!offlineState?.present||!w||!h)return;
+ const view=viewportChunks(renderChunkLimit());
+ if(geometryRequest&&view.query!==geometryRequest.key)geometryRequest.controller.abort();
+ if(debugRequest&&viewportChunks(48).query!==debugRequest.key)debugRequest.controller.abort();
+ if(view.query===geometryRequest?.key||view.query===geometryKey){
+  clearTimeout(geometryTimer);scheduledGeometryKey='';
+  return;
+ }
+ if(scheduledGeometryKey===view.query)return;
+ clearTimeout(geometryTimer);
+ scheduledGeometryKey=view.query;
+ geometryTimer=setTimeout(()=>{
+  scheduledGeometryKey='';
+  pollGeometry();pollPlanningDebug();
+ },200);
+}
+
+async function pollGeometry(){
+ if(!usesLightMap()||(liveAccess&&!liveConnected)||!offlineState?.present||!w||!h)return;
+ const limit=renderChunkLimit();
+ const {query}=viewportChunks(limit);
+ if(geometryRequest?.key===query&&!geometryRequest.controller.signal.aborted)return;
+ geometryRequest?.controller.abort();
+ const pending={key:query,controller:new AbortController()};
+ geometryRequest=pending;
+ const revision=geometryKey===query&&geometryRevision?'&rev='+encodeURIComponent(geometryRevision):'';
+ try{
+  const result=await request('/api/render?'+query+revision,{signal:pending.controller.signal});
+  if(geometryRequest!==pending||!usesLightMap()||query!==viewportChunks(limit).query)return;
+  if(result.unchanged||!result.state)return;
+  geometryState=result.state;
+  geometryKey=query;
+  geometryRevision=result.revision;
+  rebuildLightMap();
+  if(Math.ceil(w/scale)+2>limit||Math.ceil(h/scale)+2>limit){
+   $('status').textContent+=' · 城市疆域详图限视野中心 '+limit+' × '+limit+' 区块';
+  }
+ }catch(error){
+  if(!pending.controller.signal.aborted&&geometryRequest===pending)$('status').textContent='读取视野失败 · '+error.message;
+ }finally{if(geometryRequest===pending)geometryRequest=null;}
+}
+
+function rebuildLightMap(){
+ const summary=offlineState;
+ if(!summary?.present)return;
+ const heads=new Map(summary.cities.map(city=>[Number(city.id),city]));
+ const byId=new Map((geometryState?.cities||[]).map(city=>[Number(city.id),city]));
+ const cities=[...heads].map(([id,head])=>({...byId.get(id),...head,
+  chunks:byId.get(id)?.chunks||[],roads:byId.get(id)?.roads||[],buildings:byId.get(id)?.buildings||[],plots:byId.get(id)?.plots||[]}));
+ current=offlineMap({...summary,...geometryState,war:geometryState?.war?{officers:[],relations:[],guards:[],reports:[],sight:8,...geometryState.war}:null,
+  world:summary.world,mode:liveAccess?'live':'offline',player:summary.player,cities});
+ refresh(false);
+}
+
+function fitLightWorld(){
+ const points=(offlineState?.cities||[]).map(city=>city.hall).filter(Boolean);
+ if(!points.length&&offlineState?.player)points.push(offlineState.player);
+ if(!points.length){fit();return;}
+ let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+ for(const {x,z} of points){left=Math.min(left,x/16);top=Math.min(top,z/16);right=Math.max(right,x/16);bottom=Math.max(bottom,z/16);}
+ cx=(left+right)/2;cz=(top+bottom)/2;
+ scale=Math.max(.00001,Math.min(72,w/(right-left+12),h/(bottom-top+12)));
+ draw();
+}
+
+async function pollPlanningDebug(){
+ const active=debugLayers.some(layer=>layer.checked);
+ if(!liveConnected||!active){
+  debugRequest?.controller.abort();
+  planningDebug=null;debugKey='';$('debugStatus').textContent='';
+  return;
+ }
+ const {query}=viewportChunks(48);
+ if(debugRequest?.key===query&&!debugRequest.controller.signal.aborted)return;
+ debugRequest?.controller.abort();
+ const pending={key:query,controller:new AbortController()};
+ debugRequest=pending;
+ if(debugKey!==query){planningDebug=null;draw();}
+ try{
+  const data=await request('/api/map/debug?'+query,{signal:pending.controller.signal});
+  if(debugRequest!==pending||query!==viewportChunks(48).query||!debugLayers.some(layer=>layer.checked))return;
+  planningDebug=data;debugKey=query;$('debugStatus').textContent='视野中心最多 48 × 48 区块';
+  draw();
+ }catch(error){
+  if(!pending.controller.signal.aborted)$('debugStatus').textContent='调试数据暂不可用';
+ }finally{if(debugRequest===pending)debugRequest=null;}
+}
+
+function drawPlanningDebug(x0,y0,unit){
+ if(!planningDebug||debugKey!==viewportChunks(48).query)return;
+ for(const layer of debugLayers){
+  if(!layer.checked)continue;
+  const kind=layer.dataset.debug;
+  for(const item of planningDebug[kind]||[]){
+   if(kind==='roads'&&item.points?.length){
+    g.strokeStyle=item.state==='PLANNED'?'#8d4e92':'#c98b2d';
+    g.lineWidth=Math.max(2,(item.width||1)*unit);
+    g.beginPath();
+    for(const [index,{x,z}] of item.points.entries())g[index?'lineTo':'moveTo'](x0+(x+.5)*unit,y0+(z+.5)*unit);
+    g.stroke();
+   }else if(kind==='ends'){
+    g.fillStyle='#c55237';g.beginPath();g.arc(x0+(item.x+.5)*unit,y0+(item.z+.5)*unit,4,0,Math.PI*2);g.fill();
+   }else if(kind==='spaces'){
+    g.strokeStyle='#775295';g.lineWidth=1.5;
+    g.strokeRect(x0+item.x*unit,y0+item.z*unit,item.width*unit,item.depth*unit);
+   }else if(kind==='regions'){
+    g.fillStyle='#437b6855';g.strokeStyle='#285646';g.lineWidth=1;
+    for(const {x,z} of item.cells||[])g.fillRect(x0+x*scale,y0+z*scale,scale,scale);
+    for(const {x,z} of item.boundary||[])g.strokeRect(x0+x*scale,y0+z*scale,scale,scale);
+   }
+  }
+ }
+}
+
+function makeButton(text,handler){
+ const button=document.createElement('button');
+ button.type='button';button.textContent=text;button.onclick=handler;
+ return button;
+}
+
+function openObject(type,id,city=null,point=null,tab='overview'){
+ if(objectWindows.size>=4){tellObject('最多同时打开四个窗口。关闭一个窗口后可继续查看。');return;}
+ tellObject('在地图上右键点选'+objectNames[objectTool]+'。');
+ const key=crypto.randomUUID();
+ const panel=document.createElement('section');
+ panel.className='objectWindow panel';panel.setAttribute('role','dialog');panel.setAttribute('aria-modal','false');
+ panel.setAttribute('aria-labelledby','object-'+key);panel.dataset.type=type;panel.dataset.id=id;
+ const heading=document.createElement('h3');
+ heading.id='object-'+key;heading.textContent=type==='chunk'&&point?'区块 '+(point.x>>4)+', '+(point.z>>4):
+  type==='world'?objectTabs[tab]:objectNames[type]+' #'+id;
+ const head=document.createElement('div');head.className='inspectHead';
+ const close=makeButton('关闭',()=>closeObject(key));close.setAttribute('aria-label','关闭'+heading.textContent);
+ head.append(heading,close);
+ const tabs=document.createElement('div');tabs.className='row';tabs.setAttribute('aria-label','详情分页');
+ const body=document.createElement('div');
+ const remote=Boolean(liveAccess||offlineWindows&&showOffline&&offlineState?.present);
+ const win={key,type,id,city,point,tab,page:0,revision:'',panel,body,tabs,remote,openedAt:performance.now()};
+ if(type==='city'){
+  for(const page of ['overview','needs','inventory','industry','population','buildings']){
+   const button=makeButton(objectTabs[page],()=>showObjectPage(win,page,0));
+   button.dataset.tab=page;tabs.append(button);
+  }
+ }
+ panel.append(head,tabs,body);$('objectWindows').append(panel);
+ panel.onkeydown=e=>{if(e.key==='Escape'){e.stopPropagation();closeObject(key);}};
+ objectWindows.set(key,win);close.focus();
+ showObjectPage(win,tab,0);
+}
+
+function closeObject(key){
+ const win=objectWindows.get(key);
+ if(!win)return;
+ objectWindows.delete(key);win.controller?.abort();win.panel.remove();
+ if(win.remote&&(!liveAccess||liveConnected)){
+  request('/api/action',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({protocol:4,action:'window',op:'close',id:key,session:clientSession})}).catch(()=>{});
+ }
+}
+
+function showObjectPage(win,tab,page){
+ win.controller?.abort();win.controller=null;
+ win.tab=tab;win.page=page;win.revision='';
+ for(const button of win.tabs.children)button.setAttribute('aria-pressed',String(button.dataset.tab===tab));
+ win.body.textContent='正在读取…';
+ loadObject(win);
+}
+
+function offlineObject(win){
+ const city=current?.list.find(c=>String(c.id)===String(win.type==='building'?win.city:win.id));
+ const {tab,page}=win;
+ const slice=values=>values.slice(page*32,(page+1)*32);
+ let data,total=1;
+ if(win.type==='chunk'){
+  const {x,z}=win.point;
+  data={x:x>>4,z:z>>4,owner:current?.cells.get(terrainKey(x>>4,z>>4))?.owner,land:terrainTile(x>>2,z>>2)};
+ }else if(win.type==='nation'){
+  const cities=(current?.list||[]).filter(c=>Number(c.nationId||c.id)===Number(win.id));
+  total=cities.length;data={id:win.id,name:cities[0]?.nationName,cities:slice(cities)};
+ }else if(win.type==='building'){
+  data=city?.buildings?.find(b=>Number(b.id)===Number(win.id))||null;
+ }else if(city){
+  if(tab==='needs')data=city.needs||{layers:city.satisfaction?.map((satisfaction,id)=>({id,satisfaction,tracked:id!==2&&id!==6}))};
+  else if(tab==='inventory'){data=city.economy?{...city.economy,items:slice(city.economy.items||[])}:null;total=city.economy?.items?.length||0;}
+  else if(tab==='industry')data={production:city.economy?.production,forest:city.forest,quarryWork:city.quarry,wood:city.wood,stone:city.stone};
+  else if(tab==='buildings'){total=city.buildings?.length||0;data=slice(city.buildings||[]);}
+  else data={...city,city,population:city.pop,territory:city.claimed};
+ }
+ return {data,total,pageSize:32};
+}
+
+async function loadObject(win){
+ if(!objectWindows.has(win.key)||win.controller)return;
+ if(!win.remote){renderObject(win,offlineObject(win));return;}
+ if(liveAccess&&!liveConnected)return;
+ const controller=new AbortController();
+ win.controller=controller;
+ const params=new URLSearchParams({type:win.type,id:win.id,city:win.city??0,tab:win.tab,page:win.page,window:win.key,session:clientSession});
+ if(win.point){params.set('x',win.point.x);params.set('z',win.point.z);}
+ if(win.revision)params.set('rev',win.revision);
+ try{
+  const result=await request('/api/object?'+params,{signal:controller.signal});
+  if(!objectWindows.has(win.key)||win.controller!==controller)return;
+  win.revision=result.revision;
+  if(!result.unchanged)renderObject(win,result);
+ }catch(error){
+  if(!controller.signal.aborted&&win.controller===controller)win.body.textContent=error.message;
+ }finally{if(win.controller===controller)win.controller=null;}
+}
+
+function renderObject(win,{data,total,pageSize=32}){
+ const body=win.body;
+ body.replaceChildren();
+ const line=value=>{const row=document.createElement('output');row.textContent=value;body.append(row);};
+ const pair=(label,value)=>{if(value!==undefined&&value!==null&&value!=='')line(label+' · '+(typeof value==='boolean'?(value?'是':'否'):value));};
+ const city=current?.list.find(c=>Number(c.id)===Number(win.type==='building'?win.city:win.id));
+ const allowed=()=>!actionPending&&(liveAccess?liveConnected&&offlineState?.editable&&!offlineState.gamePaused:offline&&offlineState?.present&&showOffline);
+ const operation=(kind,buildingKind,buildingId)=>{
+  if(allowed())act({action:'building',city:Number(win.type==='building'?win.city:win.id),kind,buildingKind,id:buildingId});
+ };
+ const renderEconomyStatus=economy=>{
+  if(!economy)return;
+  if(economy.legacyFood!=null)pair('旧粮食储备',Math.floor(economy.legacyFood)+' 饱食点');
+  if(economy.defense!=null)pair('建筑防御加成',Math.round(economy.defense*100)+'%');
+  if(economy.overflowBatches>0)pair('待掉落批次',economy.overflowBatches+' · 现场加载后投放');
+  for(const order of economy.court||[]){
+   const role=officerLabels[order.role]||order.role;
+   pair(role+' #'+order.id,itemName(order.desired)+' · 身份权重 '+order.weight+' · '+(order.held===order.desired?'已持有':'待满足'));
+  }
+ };
+ if(data==null)line('此存档或会话没有这项资料。');
+ else if(win.type==='city'&&win.tab==='overview'){
+  win.projectBusy=!!data.project;
+  pair('人口 / 床位',data.population+' / '+data.beds);
+  pair('领地区块',data.territory);pair('周期',data.cycle);
+  pair('存粮',data.food);pair('木材',data.wood);pair('石材',data.stone);
+  pair('施工',data.siteStatus);pair('港口',data.portStatus);
+  const project=data.project;
+  if(project){
+   const target=project.targetId>=0?' · 升级 #'+project.targetId+' → Lv.'+project.targetLevel:'';
+   pair('账本工程',(buildingNames[project.kind]||project.kind)+target+' · '+Math.floor(project.paidHours)+' / '+Math.ceil(project.requiredHours)+' 工时'
+    +(project.paused?' · 暂停':project.paidHours>=project.requiredHours?' · 待料':''));
+  }
+  const trade=data.trade;
+  if(trade){
+   pair('金币',gold(trade.coins)+(trade.escrow?' · 冻结 '+gold(trade.escrow):''));
+   if(trade.port)pair('港口贸易',trade.operating?'已运营':'工程 '+Number(trade.portWork).toFixed(1)+' / 12 工时 · 需 8 木材、4 石材');
+   if(trade.port?.berth)pair('泊位子格',trade.port.berth.x+', '+trade.port.berth.z);
+   if(trade.incoming)pair('预计收货',trade.incoming+' 石材');
+   if(trade.reserved||trade.aboard)pair('出口',(trade.reserved||trade.aboard)+' 石材'+(trade.reserved?' · 已预留':' · 已装船'));
+   const purchase=trade.procurement;
+   if(purchase){
+    pair('石材采购','缺 '+purchase.units+' · 期限 '+purchase.deadline+' 周期');
+    pair('本地方案',purchase.localCost==null?'当前不可行':gold(purchase.localCost)+' 金 · '+purchase.localCycles+' 周期');
+    pair('采购决定',purchase.decision);
+   }
+  }
+ }else if(win.type==='city'&&win.tab==='population'){
+  pair('人口',data.population);pair('床位',data.beds);pair('待同步床位',data.pendingBeds);pair('待同步建筑',data.pendingBuildings);
+ }else if(win.type==='city'&&win.tab==='needs'){
+  if(data.priority>=0)pair('当前优先',needNames[data.priority]);
+  if(data.candidateKind)pair('候选工程',(buildingNames[data.candidateKind]||data.candidateKind)+' ×'+data.candidateCount);
+  for(const layer of data.layers||[]){
+   const detail=layer.tracked?Math.round(layer.satisfaction*100)+'%'+(layer.gap===undefined?'':' · 缺口 '+Number(layer.gap.toFixed(2))+' '+needUnits[layer.id]):'预留';
+   pair(needNames[layer.id],detail);
+  }
+  if(!data.layers?.length)line('当前没有需求报告。');
+ }else if(win.type==='city'&&win.tab==='inventory'){
+  pair('仓储',data.used+' / '+data.capacity+' 格');pair('加工',data.production);
+  renderEconomyStatus(data);
+  const rows=document.createElement('div');rows.className='inventoryRows';
+  for(const item of data.items||[]){
+   const row=document.createElement('output');row.textContent='格 '+(item.slot+1)+' · '+itemName(item.item)+' ×'+item.count+(item.custom?' · 含物品数据':'');
+   rows.append(row);
+  }
+  if(!rows.children.length)line('这一页没有物品。');
+  body.append(rows);
+ }else if(win.type==='city'&&win.tab==='industry'){
+  pair('加工',data.production);pair('已找到林地',data.forest);pair('采石工时',data.quarryWork);
+  pair('木材',data.wood);pair('石材',data.stone);
+  if(data.economy){
+   pair('仓储',data.economy.used+' / '+data.economy.capacity+' 格');
+   renderEconomyStatus(data.economy);
+  }
+ }else if(win.type==='city'&&win.tab==='buildings'){
+  const controls=document.createElement('div');controls.className='row';
+  const choose=document.createElement('select');choose.setAttribute('aria-label','建设类型');
+  for(const kind of ['WAREHOUSE','TRADE_POST','SAWMILL','MINE','SMELTER','SMITHY','CASTLE','WALL','HOUSE'])choose.add(new Option(buildingNames[kind],kind));
+  const build=makeButton('排入建设工程',()=>operation('build',choose.value));
+  const reportedBusy=data.find(building=>typeof building.busy==='boolean')?.busy;
+  const busy=reportedBusy??win.projectBusy??!!city?.project;
+  build.dataset.edit='';build.disabled=!allowed()||busy;
+  controls.append(choose,build);body.append(controls);
+  if(busy)line('账本工程进行中。');
+  for(const building of data){
+   const button=makeButton(buildingLabel(building.kind,building.id,building.sync)+' · Lv.'+(building.level||1),
+    ()=>openObject('building',building.id,win.id));
+   button.style.display='block';body.append(button);
+  }
+  if(!data.length)line('这一页没有建筑。');
+ }else if(win.type==='nation'){
+  if(data.name)line(data.name);
+  for(const member of data.cities||[]){
+   const tray=document.createElement('div');tray.className='row';
+   const button=makeButton((member.capital?'首都 ':'')+'城市 #'+member.id+' · '+member.pop+' 人',()=>openObject('city',member.id));
+   tray.append(button);body.append(tray);
+  }
+ }else if(win.type==='building'){
+  const geometry=city?.buildings?.find(entry=>Number(entry.id)===Number(data.id));
+  data={...geometry,...data};
+  line(buildingLabel(data.kind,data.id,data.sync)+' · Lv.'+(data.level||1));
+  pair('床位',data.beds??data.bedCount);pair('状态',data.state);
+  if(data.x!=null)pair('位置',data.x+', '+data.z);
+  if(data.width)pair('占地',data.width+' × '+data.depth+' 方块');
+  if(['HOUSE','WAREHOUSE','TRADE_POST','CASTLE','SAWMILL','MINE','SMELTER','SMITHY','WALL'].includes(data.kind)&&(data.level||1)<(['HOUSE','WAREHOUSE'].includes(data.kind)?3:2)){
+   const busy=data.busy??!!city?.project;
+   const button=makeButton('升级',()=>operation('upgrade',data.kind,data.id));button.dataset.edit='';button.disabled=!allowed()||busy;body.append(button);
+   if(busy)line('账本工程进行中。');
+  }
+  if(['asset_pending','core_only'].includes(data.sync)){
+   const button=makeButton('拆除',()=>operation('demolish',data.kind,data.id));button.dataset.edit='';button.disabled=!allowed();body.append(button);
+  }
+ }else if(win.type==='chunk'){
+  const chunk=data.chunk||data,land=data.land;
+  pair('区块',chunk.x+', '+chunk.z);pair('归属',chunk.owner?'城市 #'+chunk.owner:'无归属');pair('已加载',chunk.loaded);
+  if(land){pair('土地',landLabels[land.classification]);pair('群系',land.biome);pair('坡度',land.grade);pair('来源',land.source);}
+ }else if(win.type==='world'&&win.tab==='war'){
+  const nations=new Map((offlineState?.cities||[]).map(city=>[city.nationId,city.nationName||'#'+city.nationId]));
+  if(nations.size>1){
+   const bar=document.createElement('div');bar.className='row';
+   const first=document.createElement('select'),second=document.createElement('select');
+   first.setAttribute('aria-label','发起国');second.setAttribute('aria-label','对方国家');
+   for(const [id,name] of nations){first.add(new Option(name,id));second.add(new Option(name,id));}
+   first.value=win.firstNation??first.options[0].value;second.value=win.secondNation??second.options[1].value;
+   const action=kind=>{if(allowed()&&first.value!==second.value)act({action:'war',kind,a:Number(first.value),b:Number(second.value)});};
+   const declare=makeButton('宣战',()=>action('declare')),truce=makeButton('停战撤军',()=>action('truce'));
+   const update=()=>{
+    win.firstNation=first.value;win.secondNation=second.value;
+    declare.disabled=truce.disabled=!allowed()||first.value===second.value;
+   };
+   first.onchange=second.onchange=update;update();
+   bar.append(first,second,declare,truce);body.append(bar);
+  }
+  for(const relation of data.relations||[])line('#'+relation.a+' 与 #'+relation.b+(relation.until?' 停战至 '+relation.until:' 交战'));
+  for(const army of data.armies||[]){
+   const label=armyLabel(army)+' · 组织度 '+army.organization+'% · 粮草 '+Math.floor(army.food);
+   const locate=makeButton(label,()=>{
+    cx=army.x+.5;cz=army.z+.5;scale=Math.max(scale,32);selectAt(cx,cz);
+   });
+   locate.setAttribute('aria-label','跳到城市 #'+army.city+' 的军队');
+   locate.style.display='block';
+   body.append(locate);
+  }
+  for(const guard of data.guards||[])pair('城市 #'+guard.city+' 驻防',guard.soldiers+' 人');
+  for(const report of (data.reports||[]).slice(-12).reverse())line('周期 '+report.cycle+' · '+reportLabel(report));
+  if(!data.reports?.length&&!data.armies?.length)line('暂无战报。');
+ }else if(win.type==='world'&&win.tab==='trade'){
+  const phases={preparing:'承运调度中',outbound:'取货途中',returning:'载货返程',waiting_storage:'已到达 · 等待仓位',delivered:'已交付'};
+  for(const sailing of data){
+   const trip=sailing.voyage||sailing;
+   line('#'+trip.seller+' → #'+trip.buyer+' · '+(phases[sailing.phase]||'航行中')+' · '+trip.units+' 石材');
+  }
+  if(!body.children.length)line('暂无航次。');
+ }
+ if(total>pageSize){
+  const row=document.createElement('div');row.className='row';
+  const previous=makeButton('上一页',()=>showObjectPage(win,win.tab,win.page-1));
+  const next=makeButton('下一页',()=>showObjectPage(win,win.tab,win.page+1));
+  previous.disabled=win.page===0;next.disabled=(win.page+1)*pageSize>=total;
+  row.append(previous,document.createTextNode((win.page+1)+' / '+Math.ceil(total/pageSize)),next);body.append(row);
+ }
+ if(win.openedAt!=null){
+  webMetrics.firstLoads++;webMetrics.lastFirstLoadMs=performance.now()-win.openedAt;
+  win.openedAt=null;
+ }
+}
 function offlineMap(state) {
  const cells=new Map(), plots=[];
  function cell(x,z) {
@@ -1113,7 +1621,7 @@ function offlineMap(state) {
  }
  for(const town of state.cities) {
   const id=String(town.id);
-  for(const {x,z} of town.chunks)Object.assign(cell(x,z),{owner:id,nation:town.nationId||town.id});
+  for(const {x,z} of town.chunks||[])Object.assign(cell(x,z),{owner:id,nation:town.nationId||town.nation||town.id});
   const {x,z}=town.hall||{x:town.x*16+8,z:town.z*16+8};
   const hallKind=town.missing?'HALL_MISSING':'HALL';
   cell(x>>4,z>>4).points.push({id,x,z,type:'hall',kind:hallKind,label:buildingNames[hallKind]});
@@ -1128,15 +1636,15 @@ function offlineMap(state) {
    cell(site.x>>4,site.z>>4).points.push({id,...site,type:'port',kind:'PORT',sync,
     label:'港口 · '+(town.trade.operating?'账本运营中':'在建')+(sync?' · '+syncNames[sync]:'')+' · 泊位子格 '+berth.x+', '+berth.z});
   }
-  for(const road of town.roads)cell(road.x>>4,road.z>>4).roads.push([road.x,road.z]);
-  for(const {x,z,kind,id:bid,sync,level} of town.buildings){
+  for(const road of town.roads||[])cell(road.x>>4,road.z>>4).roads.push([road.x,road.z]);
+  for(const {x,z,kind,id:bid,sync,level} of town.buildings||[]){
    if(kind==='PORT'&&town.trade?.port)continue;
-   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind,sync,level,label:buildingLabel(kind,bid,sync)+(level>1?' · Lv.'+level:'')});
+   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind,sync,level,buildingId:bid,label:buildingLabel(kind,bid,sync)+(level>1?' · Lv.'+level:'')});
   }
   if(town.plots?.length){
    const kinds=new Map(town.buildings.map(building=>[building.id,building.kind]));
    for(const plot of town.plots){
-    plots.push(plot);
+    plots.push({...plot,city:id});
     const kind=kinds.get(plot.id),label=(kind?buildingNames[kind]||'建筑':'预留工地')+' #'+plot.id;
     for(let x=plot.x>>4;x<=(plot.x+plot.width-1)>>4;x++)for(let z=plot.z>>4;z<=(plot.z+plot.depth-1)>>4;z++){
      (cell(x,z).parcels??=[]).push(label);
@@ -1150,11 +1658,11 @@ function offlineMap(state) {
  }
  const occupied=new Map((state.war?.occupations||[]).map(entry=>[entry.city,entry]));
  for(const town of state.cities)if(occupied.has(town.id)){
-  for(const {x,z} of town.chunks)cell(x,z).occupation=occupied.get(town.id);
+  for(const {x,z} of town.chunks||[])cell(x,z).occupation=occupied.get(town.id);
  }
  for(const {x,z} of state.war?.armies||[])cell(x,z);
  if(state.player)cell(state.player.x>>4,state.player.z>>4);
- const list=state.cities.map(c=>({...c,id:String(c.id),claimed:c.chunks.length,offline:state.mode!=='live',
+ const list=state.cities.map(c=>({...c,id:String(c.id),claimed:c.chunks?.length,offline:state.mode!=='live',
   limit:state.unlimited?0:state.limit,forest:!!c.forestChunk,forestScanComplete:c.forestScanComplete??true,located:!!c.quarrySite||c.quarry>0}));
  return {cells,list,plots,terrain:offlineTerrain, surface:state.layer==='surface', tradeSupported:state.tradeSupported,
   player:state.player,expeditions:state.expeditions,demo:state.demo,voyages:state.voyages,war:state.war,
@@ -1233,6 +1741,9 @@ function renderConstructionSurvey(status){
   +' · 等待城市 '+status.waiting+' · 后台初筛 '+status.computing
   +'\n区块就绪 '+status.ready+' / 直接请求 '+status.requested+' · 上限 '+status.chunkLimit
   +'\n已完成 '+status.completed+' · 超时或未通过 '+status.expired;
+ const jobsSignature=JSON.stringify(status.jobs);
+ if($('surveyJobs').dataset.jobs===jobsSignature)return;
+ $('surveyJobs').dataset.jobs=jobsSignature;
  $('surveyJobs').replaceChildren(...status.jobs.map(job=>{
   const row=document.createElement('output');
   row.textContent='城市 #'+job.city+' · '+job.purpose+' · '+job.phase+' · '+job.ready+'/'+job.requested+' 区块 · '+job.seconds+' 秒';
@@ -1260,13 +1771,26 @@ function updateWarControls(state,locked){
  $('declareWar').disabled=$('makeTruce').disabled=locked||same;
 }
 
+async function measuredFetch(path,init){
+ webMetrics.requests++;
+ const response=await fetch(path,init);
+ const length=response.headers.get('Content-Length');
+ if(length!==null&&/^\d+$/.test(length)){
+  webMetrics.byteSamples++;
+  webMetrics.readBytes+=Number(length);
+ }
+ return response;
+}
+
 async function request(path,init){
+ const timeout=AbortSignal.timeout(5000);
+ init={...init,signal:init?.signal?AbortSignal.any([init.signal,timeout]):timeout};
  if(liveAccess){
   const headers=new Headers(init?.headers);
   headers.set('Authorization','Bearer '+liveAccess);
-  init={...init,headers,signal:AbortSignal.timeout(5000)};
+  init={...init,headers};
  }
- const response=await fetch(path,init);
+ const response=await measuredFetch(path,init);
  const value=await response.json();
  if(!response.ok&&value.error==='城市存档版本不受支持')throw Error('当前离线后台版本较旧。请使用新版后台，或从「其他」的存档快照直接打开 livingcity_city.dat。');
  if(!response.ok)throw Error(value.error||'连接失败');
@@ -1274,7 +1798,7 @@ async function request(path,init){
 }
 
 async function atlasBitmap(tile){
- const response=await fetch('/api/map/tile?x='+tile.x+'&z='+tile.z+'&step='+tile.step+'&v='+tile.version,{
+ const response=await measuredFetch('/api/map/tile?x='+tile.x+'&z='+tile.z+'&step='+tile.step+'&v='+tile.version,{
   headers:{Authorization:'Bearer '+liveAccess},signal:AbortSignal.timeout(5000)
  });
  if(!response.ok)return false;
@@ -1299,6 +1823,7 @@ function trimAtlasTiles(view=terrainViewport()){
 
 async function receiveState(state,number,refit){
  if(liveAccess&&state.mode!=='live')throw Error('请在 Minecraft 内重新打开世界地图。');
+ if(state.protocol===4){await receiveSummary(state,number,refit);return;}
  let terrain;
  if(state.present&&state.terrainVersion!==undefined&&state.terrainVersion!==offlineVersion)terrain=await request('/api/terrain');
  if(number!==requestNumber)return;
@@ -1332,7 +1857,54 @@ async function receiveState(state,number,refit){
  if(showOffline) {
   current=offlineMap(state);
   refresh(refit||first);
+  for(const win of objectWindows.values())loadObject(win);
  }
+}
+
+async function receiveSummary(state,number,refit){
+ let terrain;
+ if(!liveAccess&&state.present&&state.terrainVersion!==undefined&&state.terrainVersion!==offlineVersion){
+  terrain=await request('/api/terrain');
+ }
+ if(number!==requestNumber)return;
+ const previous=offlineState,first=!previous?.present;
+ if(terrain){
+  offlineTerrain=new Map(terrain.samples.map(t=>[terrainKey(t.x,t.z),t]));
+  offlineVersion=terrain.version;
+ }
+ offlineState=state;
+ if(liveAccess){
+  liveConnected=true;
+  if(state.speed>0&&(first||state.speed!==previous?.speed))$('simSpeed').value=String(state.speed);
+  if(previous?.gamePaused!==state.gamePaused)$('mapError').hidden=true;
+  $('mapMode').textContent=state.world+' · 主世界';
+ }
+ updateControls();
+ $('worldObjectTools').hidden=!usesLightMap()||!state.present;
+ if(!state.present)return;
+ if(first){$('scanSettings').open=false;$('importSettings').open=false;}
+ if(!liveAccess&&state.demo&&(first||refit))$('simSpeed').value='60';
+ if(!liveAccess&&state.imported&&document.activeElement!==$('worldSeed'))$('worldSeed').value=state.seed;
+ const speed=state.speed===18000?'快速测试':state.speed===60?'1 周期/秒':state.speed+'×';
+ const clock=state.gamePaused?'游戏菜单暂停':state.suspended?'详情或批处理已暂缓时钟 · 设定 '+speed:
+  state.windowPaused?'详情已暂缓时钟 · 设定 '+speed:state.speed?
+   (liveAccess?'设定 '+speed+' · 实际 '+Number((state.effective||0).toFixed(1))+'×':speed):'城市时钟已暂停';
+ $('offlineStatus').textContent=offlineError||clock+' · 周期 '+state.cycles+' · '+state.cities.length+' 城';
+ if(!usesLightMap())return;
+ const cityIdsChanged=state.cities.length!==previous?.cities?.length
+  ||state.cities.some((city,index)=>city.id!==previous?.cities?.[index]?.id);
+ if(first||refit||terrain||cityIdsChanged||!current)rebuildLightMap();
+ else{
+  const heads=new Map(state.cities.map(city=>[Number(city.id),city]));
+  current.list=current.list.filter(city=>heads.has(Number(city.id))).map(city=>({...city,...heads.get(Number(city.id)),id:String(city.id)}));
+  const moved=current.player?.x!==state.player?.x||current.player?.z!==state.player?.z;
+  current.player=state.player;
+  if(moved)draw();
+ }
+ renderWorldTotals(state.cities);
+ if(first||refit)fitLightWorld();
+ if(!scheduledGeometryKey){pollGeometry();pollPlanningDebug();}
+ for(const win of objectWindows.values())loadObject(win);
 }
 
 function terrainViewport(){
@@ -1416,10 +1988,48 @@ function renderAtlasStatus(status){
  $('atlasProgress').textContent='可见瓦片 '+status.visibleReady+' / '+status.visibleTotal+' · 边界待补 '+status.borderLeft
   +' · '+status.mspt.toFixed(1)+' MSPT · '+(status.deferred?'已让出游戏性能':'后台 '+status.busy+' 任务')
   +(status.parallelSeed?'':' · 此生成器在主线程限时采样');
+ const {requests,byteSamples,readBytes,lastFirstLoadMs,draws,drawMs}=webMetrics;
+ const bytes=byteSamples?(readBytes/1024).toFixed(1)+' KiB（'+byteSamples+'/'+requests
+  +' 次有长度'+(byteSamples<requests?'，余下未采样':'')+'）':'未采样';
+ $('webPerformance').textContent='网页请求 '+requests+' · 累计读取 '+bytes
+  +' · 最近详情首载 '+(lastFirstLoadMs==null?'未采样':lastFirstLoadMs.toFixed(1)+' ms')
+  +' · 平均绘制 '+(draws?(drawMs/draws).toFixed(2)+' ms':'未采样');
  const stages={idle:'',index:'正在查找存档区块',reading:'正在读取存档区块',painting:'正在绘制瓦片',done:'补绘完成',cancelled:'已停止',failed:'补绘失败'};
  const job=status.history;
  $('groundImportProgress').textContent=job.stage==='idle'?'':stages[job.stage]+' · 已读 '+job.scanned
   +' · 实景 '+job.imported+' · 跳过 '+job.skipped+' · 瓦片 '+job.painted+' / '+(job.painted+job.paintPending);
+ renderBatchStatus(status.batch,status.profile,enabled);
+}
+
+function renderBatchStatus(batch,profile,enabled){
+ const stages={idle:'没有批处理作业',discovering:'正在查找待处理区域',running:'正在处理',paused:'已暂停',done:'批处理完成',complete:'批处理完成',completed:'批处理完成',cancelled:'已取消',failed:'批处理失败'};
+ const phase=(batch?.state||'idle').toLowerCase();
+ const running=phase==='running'||phase==='discovering',active=running||phase==='paused';
+ const progress=batch?.progress;
+ $('batchSettings').querySelector('button[type=submit]').disabled=!enabled||active;
+ for(const button of document.querySelectorAll('[data-batch]')){
+  button.hidden=button.dataset.batch==='pause'?!running:button.dataset.batch==='resume'?phase!=='paused':!active;
+  button.disabled=!enabled;
+ }
+ let line=stages[phase]||batch.state;
+ if(progress){
+  line+='\n完成 '+progress.completed+' · 跳过 '+progress.skipped+' · 失败 '+progress.failed
+   +'\n处理中 '+progress.inflight+' · 队列 '+progress.queued;
+  line+=progress.total==null?' · 总量待确定':' · 总量 '+progress.total;
+  line+='\n耗时 '+(progress.elapsed/1000).toFixed(1)+' 秒 · '+progress.throughput.toFixed(1)+' 项/秒';
+  if(progress.total>0)line+=' · '+Math.round(100*(progress.completed+progress.skipped+progress.failed)/progress.total)+'%';
+ }else if(active)line+=' · 总量待确定';
+ if(batch?.error)line+='\n'+batch.error;
+ $('batchProgress').textContent=line;
+ const labels={SEED:'种子采样',SURFACE:'地表采集',LOAD_WAIT:'等待区块',FEATURE:'地形特征',CLASSIFY:'土地分类',REGION:'开发区域',CACHE:'缓存',QUEUE:'队列',RASTER:'瓦片绘制',ENCODE:'图像编码',SERIALIZE:'数据序列化',IO:'文件读写',HTTP:'网络请求'};
+ $('batchProfile').textContent=Object.entries(labels).map(([stage,label])=>{
+  const sample=profile?.[stage];
+  if(!sample?.operations)return label+' · 未采样';
+  return label+' · '+sample.operations+' 次 / '+(sample.wallNanos/1e6).toFixed(1)+' ms'
+   +(sample.unitsPerSecond!=null?' · '+sample.unitsPerSecond.toFixed(1)+' 单位/秒':'')
+   +(sample.cpuNanos!=null?' · CPU '+(sample.cpuNanos/1e6).toFixed(1)+' ms':'')
+   +(sample.allocatedBytes!=null?' · 分配 '+(sample.allocatedBytes/1024).toFixed(1)+' KiB':'');
+ }).join('\n');
 }
 
 async function act(body,refit=false) {
@@ -1438,9 +2048,13 @@ async function act(body,refit=false) {
    if(body.file.size>2*1024*1024)throw Error('离线快照超过 2 MiB');
    payload={action:'restore',checkpoint:await base64(body.file)};
   }
+  if(liveAccess||offlineWindows)payload={...payload,protocol:4,session:clientSession};
   const state=await request('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
   if(['scan','import','found','layer','tradeDemo','warDemo','restore'].includes(body.action))showOffline=true;
   if(['scan','import','tradeDemo','warDemo','restore'].includes(body.action)){
+   geometryRequest?.controller.abort();
+   geometryRequest=null;geometryKey='';geometryRevision='';geometryState=null;
+   for(const key of objectWindows.keys())closeObject(key);
    selected=selectedTile=null;old=null;$('scanSettings').open=false;$('importSettings').open=false;
   }
   await receiveState(state,number,refit);
@@ -1461,7 +2075,20 @@ async function act(body,refit=false) {
 async function livePoll(){
  if(!actionPending) {
   const number=++requestNumber;
-  try {await receiveState(await request('/api/state'),number,false);}
+  const summary='/api/summary?'+new URLSearchParams({session:clientSession,
+   windows:[...objectWindows.values()].filter(win=>win.remote).map(win=>win.key).join(',')});
+  try {
+   let state;
+   if(!liveAccess&&!offlineProtocolChecked){
+    offlineProtocolChecked=true;
+    try{
+     const lightweight=await request(summary,{signal:AbortSignal.timeout(1500)});
+     offlineWindows=lightweight.protocol===4;
+     if(offlineWindows)state=lightweight;
+    }catch{}
+   }
+   await receiveState(state||await request(liveAccess||offlineWindows?summary:'/api/state'),number,false);
+  }
   catch(error){
    if(number===requestNumber&&liveAccess){
     liveConnected=false;
@@ -1491,6 +2118,27 @@ async function connectOffline(){
   $('layerHint').textContent='淡色是种子估算，实景覆盖已经勘测的区域。点选可查看来源、地表方块和 Y。';
   layers[6].parentElement.lastChild.textContent='地表';
   $('mapPerformance').hidden=false;
+  $('cityListPanel').hidden=true;
+  $('debugLayers').hidden=false;
+  $('batchTools').hidden=false;
+  $('worldObjectTools').hidden=false;
+  const batchFields=$('batchSettings').elements;
+  batchFields.scope.onchange=()=>{
+   $('batchRectangle').hidden=batchFields.scope.value!=='rectangle';
+   $('batchRadius').hidden=batchFields.scope.value!=='cities';
+   $('batchViewLimit').hidden=batchFields.scope.value!=='view';
+  };
+  $('batchSettings').onsubmit=e=>{
+   e.preventDefault();
+   const kinds=['tile','land','region'].filter(kind=>batchFields[kind].checked);
+   if(!kinds.length){$('batchProgress').textContent='请选择至少一种处理内容。';return;}
+   const scope=batchFields.scope.value;
+   const bounds=scope==='view'?viewportChunks(64):Object.fromEntries(['x','z','width','depth'].map(key=>[key,Number(batchFields[key].value)]));
+   const {x,z,width,depth}=bounds;
+   act({action:'mapBatch',op:'start',scope,kinds,x,z,width,depth,radius:Number(batchFields.radius.value),
+    preset:batchFields.preset.value,pauseClock:batchFields.pauseClock.checked});
+  };
+  for(const button of document.querySelectorAll('[data-batch]'))button.onclick=()=>act({action:'mapBatch',op:button.dataset.batch});
   for(const id of ['offlineRules','saveSnapshots','snapshotShortcut','fastSpeed'])$(id).hidden=true;
   $('liveRules').hidden=false;
   $('otherEmpty').hidden=false;
@@ -1513,6 +2161,8 @@ async function connectOffline(){
  }else{
   $('offlineSetup').hidden=false;
  }
+ $('warObject').onclick=()=>openObject('world',0,null,null,'war');
+ $('tradeObject').onclick=()=>openObject('world',0,null,null,'trade');
  updateControls();
  $('importForm').onsubmit=e=>{
   e.preventDefault();
@@ -1529,7 +2179,10 @@ async function connectOffline(){
  $('showOffline').onclick=()=>{
   showOffline=true;
   updateControls();
-  if(offlineState?.present){current=offlineMap(offlineState);refresh();}
+  if(offlineState?.present){
+   if(offlineWindows){rebuildLightMap();fitLightWorld();pollGeometry();$('worldObjectTools').hidden=false;}
+   else {current=offlineMap(offlineState);refresh();}
+  }
  };
  $('foundTown').onclick=()=>{
   if(!selected)return;

@@ -18,7 +18,14 @@ final class CityVirtualSites {
 
     Map<Integer, CityPlot> plots() { return Collections.unmodifiableMap(plots); }
     CityPlot plot(int id) { return plots.get(id); }
-    void remove(int id) { plots.remove(id); }
+    void remove(CityData city, int id) {
+        if (plots.remove(id) != null && city.registry != null) city.registry.spaces().virtual(city, id, null);
+    }
+
+    private void place(CityData city, int id, CityPlot plot) {
+        plots.put(id, plot);
+        if (city.registry != null) city.registry.spaces().virtual(city, id, plot);
+    }
 
     void update(CityData city, BiFunction<Integer, Integer, CityMapSnapshot.Tile> map) {
         update(city, map, ignored -> true, ignored -> false);
@@ -29,14 +36,17 @@ final class CityVirtualSites {
         var pending = ledger.buildings.stream().filter(b -> city.land.awaitingSync(city, b)).toList();
         var ids = new HashSet<Integer>();
         for (var building : pending) ids.add(building.id);
-        plots.entrySet().removeIf(e -> !ids.contains(e.getKey()) || city.land.mapPlots().containsKey(e.getKey())
-                || city.land.overlapsParcel(e.getValue(), e.getValue().chunkKeys()));
+        var retired = plots.entrySet().stream().filter(e -> !ids.contains(e.getKey())
+                || city.land.mapPlots().containsKey(e.getKey())
+                || city.land.overlapsParcel(e.getValue(), e.getValue().chunkKeys()))
+                .map(Map.Entry::getKey).toList();
+        for (int id : retired) remove(city, id);
         // Revisit one provisional building, retaining unknown forecasts until data is available.
         if (!pending.isEmpty()) {
             var building = pending.get(Math.floorMod(terrainCursor++, pending.size()));
             var plot = plots.get(building.id);
             if (plot != null && building.kind != BuildingKind.PORT && building.kind != BuildingKind.MINE
-                    && rejected.test(plot)) plots.remove(building.id);
+                    && rejected.test(plot)) remove(city, building.id);
         }
         var chunks = List.copyOf(city.land.chunks);
         if (chunks.isEmpty()) return;
@@ -45,7 +55,7 @@ final class CityVirtualSites {
         for (BuildingEntry building : pending) {
             if (plots.containsKey(building.id) || city.land.mapPlots().containsKey(building.id)) continue;
             if (building.kind == BuildingKind.PORT && city.land.portSite() != null) {
-                plots.put(building.id, city.land.portSite().plot());
+                place(city, building.id, city.land.portSite().plot());
                 continue;
             }
             var definition=citysim.BuildingDefinitions.get(building.kind);
@@ -60,6 +70,7 @@ final class CityVirtualSites {
                 if (plot.intersects(new CityPlot(hall.getX() - 1, hall.getZ() - 1, 3, 3))
                         || plot.chunkKeys().stream().anyMatch(k -> !city.land.chunks.contains(k))
                         || city.land.overlapsParcel(plot, plot.chunkKeys())
+                        || city.registry != null && !city.registry.spaces().buildingAvailable(city, building.id, plot)
                         || plots.values().stream().anyMatch(plot::intersects)
                         || city.land.portSite() != null && plot.intersects(city.land.portSite().plot())
                         || city.land.mapQuarry() != null && plot.contains(city.land.mapQuarry())
@@ -67,7 +78,7 @@ final class CityVirtualSites {
                 var tile = map.apply(x + definition.width() / 2, z + definition.depth() / 2);
                 if (tile != null && (tile.water() || tile.lava())) continue;
                 if (building.kind != BuildingKind.MINE && !ordinary.test(plot)) continue;
-                plots.put(building.id, plot);
+                place(city, building.id, plot);
                 break;
             }
             if (attempts >= 128) break;

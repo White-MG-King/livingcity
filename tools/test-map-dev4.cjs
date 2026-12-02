@@ -1,0 +1,301 @@
+/* Run with Node 22+ and CHROME_PATH set to a Chromium executable when Playwright's
+ * Windows headless shell is unavailable. This fixture never contacts Minecraft. */
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const {spawn} = require('node:child_process');
+
+const html = fs.readFileSync(path.join(__dirname, 'city-map.html'));
+const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'livingcity-map-test-'));
+const chrome = process.env.CHROME_PATH || findChrome();
+const browser = spawn(chrome, ['--remote-debugging-port=0', '--user-data-dir='+profile,
+    '--headless', '--disable-gpu', '--no-first-run', 'about:blank'], {windowsHide:true, stdio:'ignore'});
+let launchError;
+browser.on('error', error => { launchError = error; });
+
+function findChrome() {
+ const root = path.join(process.env.LOCALAPPDATA || os.homedir(), 'ms-playwright');
+ for (const entry of fs.readdirSync(root).reverse()) {
+  const candidate = path.join(root, entry, 'chrome-headless-shell-win64', 'chrome-headless-shell.exe');
+  if (fs.existsSync(candidate)) return candidate;
+ }
+ throw Error('Set CHROME_PATH to a Chromium executable');
+}
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(check, description) {
+ const started = Date.now();
+ while (Date.now() - started < 12000) {
+  if (launchError) throw launchError;
+  const result = await check();
+  if (result) return result;
+  await delay(50);
+ }
+ throw Error('Timed out waiting for '+description);
+}
+
+const hall = {x:8,z:8};
+const city = {id:1,nationId:7,nationName:'松原',capital:true,hall,pop:9,beds:12,cycle:30};
+const port = {land:{x:14,z:9},berth:{x:4,z:2}};
+const town = {...city, chunks:[{x:0,z:0},{x:1,z:0}],roads:[{x:13,z:8}],
+ buildings:[{id:21,kind:'HOUSE',x:10,z:10,level:1,sync:'synced',beds:3}],
+ plots:[{id:21,x:10,z:10,width:4,depth:4}],quarrySite:{x:4,z:3},quarry:8,trade:{port,operating:false}};
+const land = {x:0,z:0,classification:'SUITABLE',reason:'FLAT_OR_GENTLE',source:'OBSERVED',biome:'plains',
+ revision:1,grade:.12,roughness:.2,localRelief:2,meanY:64,minY:63,maxY:65,completeness:1,water:0,lava:0,cost:1};
+const thresholds = {maxWaterFraction:.35,maxHeightAboveSea:128,maxGrade:.8,maxRoughness:3,maxLocalRelief:6,maxEdgeDifference:6,minCompleteness:.875};
+const atlas = {settings:{border:8,radius:4,workers:2,seedWorkers:2,budgetMs:2,guardMs:45},
+ maxWorkers:8,mspt:25,busy:0,deferred:false,parallelSeed:true,visibleReady:0,visibleTotal:0,borderLeft:0,
+ history:{active:false,stage:'idle'},profile:{FEATURE:{operations:2,wallNanos:1200000,unitsPerSecond:8}}};
+const overview = {city,population:9,beds:12,pendingBeds:3,pendingBuildings:1,wood:2,stone:3,territory:2,
+ project:{kind:'HOUSE',targetId:21,targetLevel:2,paidHours:4,requiredHours:9,paused:true},
+ trade:{port,operating:false,portWork:5,coins:540,escrow:110,incoming:2,reserved:1,
+  procurement:{units:3,deadline:41,localCost:230,localCycles:6,decision:'优先本地'}}};
+const economy = {used:2,capacity:54,legacyFood:21,court:[{id:70,role:'KING',weight:2,desired:'minecraft:diamond',held:''}],
+ overflowBatches:2,defense:.15,production:'制面包'};
+const war = {relations:[],armies:[{city:1,nation:7,x:11,z:8,soldiers:20,organization:90,food:45,order:'HOME'}],
+ guards:[{city:1,soldiers:7}],reports:[]};
+const seen = {summaries:[], renders:[], objects:[], actions:[], debug:[], unexpected:[], offlineStates:0};
+const leases = new Set();
+let batch,blocksRender=false,abortedRenders=0,modernOffline=false;
+const summary = () => ({protocol:4,mode:'live',present:true,editable:true,world:'地图测试',cycles:30,
+ speed:5,effective:leases.size?0:5,gamePaused:false,suspended:!!leases.size,limit:128,layer:'surface',cities:[city],player:hall});
+
+const fixture = http.createServer(async (req,res) => {
+ const url = new URL(req.url, 'http://127.0.0.1');
+ const params = Object.fromEntries(url.searchParams);
+ if (url.pathname === '/') { res.setHeader('Content-Type','text/html; charset=utf-8');res.end(html);return; }
+ const json = (data,status=200) => {
+  const bytes=Buffer.from(JSON.stringify(data));
+  const headers={'Content-Type':'application/json'};
+  if(url.pathname!=='/api/map/debug')headers['Content-Length']=bytes.length;
+  res.writeHead(status,headers);res.end(bytes);
+ };
+ if (req.headers.authorization!=='Bearer fixture') {
+  if (url.pathname==='/api/state') {
+   seen.offlineStates++;
+   json({mode:'offline',present:true,editable:true,pop:9,cycles:30,speed:0,seed:'123',layer:'surface',
+    cities:[{...town,food:18,wood:2,stone:3,economy:{used:1,capacity:54,legacyFood:0,items:[{slot:0,item:'minecraft:bread',count:7}]}}]});
+   return;
+  }
+  if(!modernOffline){json({error:'Offline protocol unavailable'},404);return;}
+  if(url.pathname==='/api/summary'){
+   seen.summaries.push(params);
+   json({protocol:4,present:true,cycles:30,speed:0,windowPaused:leases.size>0,limit:128,layer:'surface',cities:[city]});
+   return;
+  }
+ }
+ switch(url.pathname) {
+  case '/api/summary':
+   seen.summaries.push(params);json(summary());return;
+  case '/api/render': {
+   seen.renders.push(params);
+   const revision='geometry-'+params.x+','+params.z+','+params.w+','+params.h;
+   if (blocksRender) {
+    res.on('close',()=>{if(!res.writableEnded)abortedRenders++;});
+    await delay(650);
+    if (res.destroyed) return;
+   }
+   json(params.rev===revision?{revision,unchanged:true}:{revision,unchanged:false,state:{mode:'live',cities:[town],expeditions:[],voyages:[]}});
+   return;
+  }
+  case '/api/object': {
+   seen.objects.push(params);leases.add(params.window);
+   const {type,tab,page}=params;
+   let data=overview,total=1;
+   if(type==='nation')data={id:7,name:'松原',cities:[city]};
+   if(type==='building')data={...town.buildings[0],state:'ACTIVE',width:4,depth:4,busy:true};
+   if(type==='chunk')data={chunk:{x:Number(params.x)>>4,z:Number(params.z)>>4,owner:1,loaded:true},land};
+   if(type==='city'&&tab==='inventory'){
+    total=54;data={...economy,
+     items:[{slot:page==='0'?0:36,item:page==='0'?'minecraft:bread':'minecraft:diamond',count:8}]};
+   }
+   if(type==='city'&&tab==='needs')data={priority:0,layers:[{id:0,tracked:true,satisfaction:.5,gap:5}]};
+   if(type==='city'&&tab==='industry')data={production:'制面包',forest:true,quarryWork:8,wood:2,stone:3,economy};
+   if(type==='city'&&tab==='buildings')data=[{id:21,kind:'HOUSE',state:'ACTIVE',bedCount:3,level:1,busy:true}];
+   if(type==='world'&&tab==='war')data=war;
+   const revision=type+'-'+tab+'-'+page;
+   json({type,tab,page:Number(page),pageSize:32,total,revision,unchanged:params.rev===revision,data:params.rev===revision?null:data});
+   return;
+  }
+  case '/api/map/view':json({tiles:[],status:{...atlas,batch}});return;
+  case '/api/map/status':json({...atlas,batch});return;
+  case '/api/map/land':json({cells:[land],thresholds,cache:{computations:1,hits:2,invalidations:0,regionRebuild:1},queue:{queued:0,inFlight:0}});return;
+  case '/api/map/point':json({source:'saved',connectedWaterCells:0,ground:{y:64,biome:'plains',material:'grass_block'},land});return;
+  case '/api/map/debug':
+   seen.debug.push(params);json({
+    roads:[{id:1,points:[{x:10,y:65,z:3},{x:15,y:65,z:3}],width:2,state:'PLANNED'}],
+    ends:[{x:15,y:65,z:3,city:1}],spaces:[{id:5,role:'ROAD',x:10,z:2,width:5,depth:3}],
+    regions:[{cells:[{x:0,z:0}],boundary:[{x:0,z:0}]}]});
+   return;
+  case '/api/action': {
+   let body='';for await(const chunk of req)body+=chunk;
+   const action=JSON.parse(body);seen.actions.push(action);
+   if(action.action==='window')leases.delete(action.id);
+   if(action.action==='mapBatch'){
+    const state={start:'running',pause:'paused',resume:'running',cancel:'cancelled'}[action.op];
+    batch={state,progress:{total:null,completed:8,skipped:1,failed:0,inflight:2,queued:5,elapsed:2300,throughput:3.9}};
+   }
+   json(req.headers.authorization?summary():{protocol:4,present:true,cycles:30,speed:0,windowPaused:leases.size>0,limit:128,layer:'surface',cities:[city]});return;
+  }
+  default:
+   seen.unexpected.push(url.pathname);json({error:'Unexpected '+url.pathname},404);
+ }
+});
+
+let socket;
+async function run() {
+ await new Promise(resolve=>fixture.listen(0,'127.0.0.1',resolve));
+ const marker=path.join(profile,'DevToolsActivePort');
+ const debuggingPort=await until(()=>fs.existsSync(marker)&&fs.readFileSync(marker,'utf8').split(/\r?\n/)[0],'DevTools');
+ const [tab]=await (await fetch('http://127.0.0.1:'+debuggingPort+'/json/list')).json();
+ socket=new WebSocket(tab.webSocketDebuggerUrl);
+ await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
+ const pending=new Map(),errors=[];
+ let serial=0;
+ socket.onmessage=event=>{
+  const message=JSON.parse(event.data);
+  if(message.method==='Runtime.exceptionThrown')errors.push(message.params.exceptionDetails);
+  const waiter=pending.get(message.id);
+  if(waiter){pending.delete(message.id);message.error?waiter.reject(Error(JSON.stringify(message.error))):waiter.resolve(message.result);}
+ };
+ const send=(method,params={})=>new Promise((resolve,reject)=>{
+  const id=++serial;pending.set(id,{resolve,reject});socket.send(JSON.stringify({id,method,params}));
+ });
+ const value=async expression=>{
+  const result=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
+  assert(!result.exceptionDetails,JSON.stringify(result.exceptionDetails));
+  return result.result.value;
+ };
+ const click=selector=>value('document.querySelector('+JSON.stringify(selector)+').click()');
+ const has=(selector,text)=>value('document.querySelector('+JSON.stringify(selector)+')?.textContent.includes('+JSON.stringify(text)+')');
+ const rightClick=(x,z)=>value(`(() => {
+  const rect=canvas.getBoundingClientRect();
+  canvas.dispatchEvent(new MouseEvent('contextmenu',{button:2,clientX:rect.left+w/2+(${x}/16-cx)*scale,
+   clientY:rect.top+h/2+(${z}/16-cz)*scale,bubbles:true,cancelable:true}));
+ })()`);
+ const base='http://127.0.0.1:'+fixture.address().port+'/';
+ await send('Runtime.enable');await send('Page.enable');
+ await send('Emulation.setDeviceMetricsOverride',{width:1280,height:820,deviceScaleFactor:1,mobile:false});
+ await send('Page.navigate',{url:base+'#live=fixture'});
+ await until(()=>value("typeof current!=='undefined' && current?.plots?.some(p=>p.id===21)"),'viewport geometry');
+ assert(await value("[...current.cells.values()].flatMap(cell=>cell.points).some(point=>point.type==='port' && point.label.includes('泊位子格 4, 2'))"));
+ assert(await value("[...current.cells.values()].flatMap(cell=>cell.points).some(point=>point.type==='quarry' && point.label.includes('已投产'))"));
+ assert(await value("document.querySelector('#cityListPanel').hidden && !document.querySelector('#cities').children.length"));
+ assert.equal(seen.objects.length,0,'Object details must be lazy');
+ await value('window.stableMap=current');
+ await until(()=>seen.renders.some(row=>row.rev),'conditional render refresh');
+ assert(await value('window.stableMap===current'),'Unchanged render rebuilt the current map');
+ assert(seen.summaries.every(row=>row.session.match(/^[0-9a-f-]{36}$/)));
+ await click('[data-tools="civilization"]');
+ await rightClick(7,7);
+ await until(()=>has('.objectWindow','9 / 12'),'city overview');
+ assert(await has('.objectWindow','升级 #21 → Lv.2 · 4 / 9 工时 · 暂停'));
+ assert(await has('.objectWindow','5.40 · 冻结 1.10'));
+ assert(await has('.objectWindow','优先本地'));
+ const cityLease=seen.objects[0].window;
+ await until(()=>seen.summaries.some(row=>row.windows===cityLease),'window heartbeat');
+ await until(()=>has('#offlineStatus','设定 5×'),'manual speed retained while suspended');
+ await click('.objectWindow [data-tab="inventory"]');
+ await until(()=>has('.objectWindow','面包 ×8'),'first inventory page');
+ assert(await has('.objectWindow','旧粮食储备 · 21 饱食点'));
+ assert(await has('.objectWindow','建筑防御加成 · 15%'));
+ assert(await has('.objectWindow','待掉落批次 · 2'));
+ assert(await has('.objectWindow','钻石 · 身份权重 2 · 待满足'));
+ assert(!seen.objects.some(row=>row.tab==='needs'),'Only active detail tab should load');
+ await value("[...document.querySelectorAll('.objectWindow button')].find(button=>button.textContent==='下一页').click()");
+ await until(()=>has('.objectWindow','钻石 ×8'),'next inventory page');
+ await click('.objectWindow [data-tab="industry"]');
+ await until(()=>has('.objectWindow','采石工时 · 8'),'industry details');
+ assert(await has('.objectWindow','建筑防御加成 · 15%'));
+ await click('.objectWindow [data-tab="buildings"]');
+ await until(()=>has('.objectWindow','账本工程进行中'),'busy city building page');
+ assert(await value("[...document.querySelectorAll('.objectWindow button')].find(button=>button.textContent==='排入建设工程').disabled"));
+ await click('[data-object="building"]');await rightClick(11,11);
+ await until(()=>has('.objectWindow[data-type="building"]','住宅 #21'),'building plot hit test');
+ assert(await value("[...document.querySelectorAll('.objectWindow[data-type=building] button')].find(button=>button.textContent==='升级').disabled"));
+ await click('[data-object="nation"]');await rightClick(9,9);
+ await until(()=>has('.objectWindow[data-type="nation"]','松原'),'nation detail');
+ await click('[data-object="chunk"]');await rightClick(10,10);
+ await until(()=>has('.objectWindow[data-type="chunk"]','适合开发'),'block-coordinate chunk detail');
+ await rightClick(8,8);
+ assert.equal(await value("document.querySelectorAll('.objectWindow').length"),4);
+ assert(seen.objects.some(row=>row.type==='chunk'&&row.id==='0'&&Number(row.x)>=8&&Number(row.x)<=10));
+ await click('.objectWindow[data-type="city"] .inspectHead button');
+ await until(()=>seen.actions.some(row=>row.action==='window'&&row.id===cityLease&&row.protocol===4),'city lease release');
+ assert.equal(leases.size,3);
+ await click('#warObject');
+ await until(()=>has('.objectWindow[data-type="world"]','城市 #1 驻防 · 7 人'),'military garrison details');
+ await click('[aria-label="跳到城市 #1 的军队"]');
+ assert(await value('cx===11.5&&cz===8.5'));
+ await click('.objectWindow[data-type="world"] .inspectHead button');
+ assert.equal(seen.debug.length,0,'Debug data is opt in');
+ for(const kind of ['roads','ends','spaces','regions'])await click('[data-debug="'+kind+'"]');
+ await until(()=>seen.debug.length&&has('#debugStatus','48'),'debug data');
+ assert(seen.debug.every(row=>Number(row.w)<=48&&Number(row.h)<=48));
+ blocksRender=true;
+ await value('cx+=60;draw()');
+ const before=seen.renders.length;
+ await until(()=>seen.renders.length>before,'first panned view');
+ await value('cx+=60;draw()');
+ await until(()=>abortedRenders>0,'offscreen render abort');
+ blocksRender=false;
+ await click('#worldToolsBack');
+ await value("document.querySelector('#mapPerformance details').open=true;document.querySelector('#batchTools').open=true");
+ await until(()=>value("!document.querySelector('#batchSettings button').disabled"),'batch form');
+ await value("document.querySelector('#batchSettings [name=scope]').value='view';document.querySelector('#batchSettings [name=scope]').onchange();document.querySelector('#batchSettings [name=pauseClock]').checked=true");
+ await click('#batchSettings button[type="submit"]');
+ await until(()=>seen.actions.some(row=>row.action==='mapBatch'&&row.op==='start'),'batch start');
+ const start=seen.actions.find(row=>row.action==='mapBatch');
+ assert.equal(start.scope,'view');assert(start.pauseClock);assert.deepEqual(start.kinds,['tile','land','region']);
+ await until(()=>has('#batchProgress','总量待确定'),'unbounded discovery progress');
+ assert(!(await has('#batchProgress','%')));
+ assert(await has('#batchProfile','文件读写 · 未采样'));
+ await click('[data-batch="pause"]');
+ await until(()=>has('#batchProgress','已暂停'),'batch pause');
+ await click('[data-batch="resume"]');
+ await until(()=>has('#batchProgress','正在处理'),'batch resume');
+ await click('[data-batch="cancel"]');
+ await until(()=>has('#batchProgress','已取消'),'batch cancel');
+ const performance=await value("({...window.webMetrics,cityCards:document.querySelector('#cities').children.length,windows:document.querySelectorAll('.objectWindow').length})");
+ assert(performance.requests>0&&performance.byteSamples>0&&performance.readBytes>0);
+ assert(performance.byteSamples<performance.requests,'Missing length must stay unsampled');
+ assert(performance.firstLoads>=5&&Number.isFinite(performance.lastFirstLoadMs));
+ assert(performance.draws>0&&Number.isFinite(performance.drawMs));
+ assert.equal(performance.cityCards,0);
+ assert(await has('#webPerformance','最近详情首载'));
+ console.log('Browser performance:',JSON.stringify({...performance,averageDrawMs:performance.drawMs/performance.draws}));
+ await send('Page.navigate',{url:base+'?offline=1'});
+ await until(()=>value("typeof current!=='undefined' && current?.list?.[0]?.id==='1'"),'offline state');
+ await click('[data-tools="civilization"]');
+ await rightClick(8,8);
+ await until(()=>has('.objectWindow','9 / 12'),'offline city overview');
+ await click('.objectWindow [data-tab="inventory"]');
+ await until(()=>has('.objectWindow','面包 ×7'),'offline inventory');
+ modernOffline=true;leases.clear();
+ const legacyPolls=seen.offlineStates;
+ await send('Page.navigate',{url:base+'?offline=4'});
+ await until(()=>value("typeof offlineWindows!=='undefined' && offlineWindows && current?.plots?.some(p=>p.id===21)"),'offline protocol geometry');
+ assert(await value("document.querySelector('#cityListPanel').hidden && !document.querySelector('#cities').children.length"));
+ await click('[data-tools="civilization"]');
+ await rightClick(8,8);
+ await until(()=>has('.objectWindow','9 / 12'),'offline service object');
+ await until(()=>has('#offlineStatus','详情已暂缓时钟'),'offline window suspension');
+ await click('.objectWindow .inspectHead button');
+ await until(()=>leases.size===0,'offline lease release');
+ let views=seen.renders.length;
+ await value('cx+=12;draw()');
+ await until(()=>seen.renders.length>views,'offline render after pan');
+ views=seen.renders.length;
+ await click('#plus');
+ await until(()=>seen.renders.length>views,'offline render after zoom');
+ assert.equal(seen.offlineStates,legacyPolls,'Modern offline view should not poll full state');
+ assert.deepEqual(errors,[]);
+ assert.deepEqual(seen.unexpected,[]);
+ console.log('Map v4 browser fixture passed (viewport, object leases, pagination, batch, debug, offline)');
+}
+
+run().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>{
+ socket?.close();fixture.close();browser.kill();
+});

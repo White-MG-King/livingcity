@@ -22,6 +22,7 @@ public final class TerrainWorkQueue<K, V> {
     private final EnumMap<Priority, LinkedHashMap<K, Token<K, V>>> buckets = new EnumMap<>(Priority.class);
     private final Map<K, Token<K, V>> queued = new HashMap<>();
     private final Map<K, Token<K, V>> inFlight = new HashMap<>();
+    private final Map<K, Long> queuedAt = new HashMap<>();
     private int background;
     private long offered, dispatched, completed, coalesced, promoted, dropped;
 
@@ -49,6 +50,7 @@ public final class TerrainWorkQueue<K, V> {
             dropped++;
             return false;
         }
+        if (previous == null) queuedAt.put(key, System.nanoTime());
         var token = new Token<>(key, value, priority);
         queued.put(key, token);
         buckets.get(priority).put(key, token);
@@ -59,7 +61,9 @@ public final class TerrainWorkQueue<K, V> {
         for (int i = PRIORITIES.length - 1; i > priority.ordinal(); i--) {
             var entries = buckets.get(PRIORITIES[i]).values().iterator();
             if (entries.hasNext()) {
-                queued.remove(entries.next().key());
+                K key = entries.next().key();
+                queued.remove(key);
+                queuedAt.remove(key);
                 entries.remove();
                 dropped++;
                 return true;
@@ -73,9 +77,13 @@ public final class TerrainWorkQueue<K, V> {
      * only P0 may start. P1 through P3 share one active slot even when more workers are idle.
      */
     public Token<K, V> poll(double mspt, double guard, int busy, int workers) {
+        return poll(mspt, guard, busy, workers, 1);
+    }
+
+    public Token<K, V> poll(double mspt, double guard, int busy, int workers, int backgroundLimit) {
         if (!Double.isFinite(mspt) || !Double.isFinite(guard) || guard <= 0
                 || mspt >= guard || Math.max(busy, inFlight.size()) >= workers) return null;
-        boolean urgentOnly = background > 0 || mspt >= guard * NEAR_GUARD;
+        boolean urgentOnly = background >= Math.max(1, backgroundLimit) || mspt >= guard * NEAR_GUARD;
         for (Priority priority : PRIORITIES) {
             if (urgentOnly && priority != Priority.P0) break;
             var entries = buckets.get(priority).values().iterator();
@@ -95,6 +103,7 @@ public final class TerrainWorkQueue<K, V> {
     public boolean complete(Token<K, V> token) {
         if (token == null || inFlight.get(token.key()) != token) return false;
         inFlight.remove(token.key());
+        queuedAt.remove(token.key());
         if (token.priority() != Priority.P0) background--;
         completed++;
         return true;
@@ -103,6 +112,8 @@ public final class TerrainWorkQueue<K, V> {
     public int size() {
         return queued.size();
     }
+
+    public long queuedAt(Token<K, V> token) { return queuedAt.getOrDefault(token.key(), System.nanoTime()); }
 
     public boolean hasUrgent() {
         return !buckets.get(Priority.P0).isEmpty();

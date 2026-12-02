@@ -591,6 +591,240 @@ final class OfflineWorld implements WarSimulation.World {
         }
     }
 
+    record ObjectPage(int total, Object data) {}
+
+    List<Map<String, Object>> heads() {
+        return towns.stream().map(this::head).toList();
+    }
+
+    private Map<String, Object> head(Town town) {
+        var ledger = town.sim.city;
+        return Map.ofEntries(Map.entry("id", town.id), Map.entry("nationId", town.nation),
+                Map.entry("nationName", nationNames.getOrDefault(town.nation, "")),
+                Map.entry("capital", capital(town.nation) == town.id), Map.entry("hall", town.hall),
+                Map.entry("x", CityFrontier.x(town.center)), Map.entry("z", CityFrontier.z(town.center)),
+                Map.entry("missing", false), Map.entry("pop", ledger.population),
+                Map.entry("beds", ledger.totalBeds()), Map.entry("cycle", ledger.cycleCount));
+    }
+
+    Map<String, Object> render(int x, int z, int width, int depth) {
+        var cells = new HashMap<Integer, List<LongPair>>();
+        if (width * depth <= owners.size()) {
+            for (int dz = 0; dz < depth; dz++) {
+                for (int dx = 0; dx < width; dx++) {
+                    var town = owners.get(CityFrontier.key(x + dx, z + dz));
+                    if (town != null) cells.computeIfAbsent(town.id, ignored -> new ArrayList<>())
+                            .add(new LongPair(x + dx, z + dz));
+                }
+            }
+        } else {
+            owners.forEach((key, town) -> {
+                int cx = CityFrontier.x(key), cz = CityFrontier.z(key);
+                if (inView(cx, cz, x, z, width, depth)) {
+                    cells.computeIfAbsent(town.id, ignored -> new ArrayList<>()).add(new LongPair(cx, cz));
+                }
+            });
+        }
+        var visible = new ArrayList<Map<String, Object>>();
+        for (Town town : towns) {
+            var chunks = cells.getOrDefault(town.id, List.of()).stream()
+                    .sorted(Comparator.comparingInt(LongPair::x).thenComparingInt(LongPair::z)).toList();
+            var roads = town.roads.stream().filter(road -> inView(road.x() >> 4, road.z() >> 4, x, z, width, depth)).toList();
+            var buildings = new ArrayList<Map<String, Object>>();
+            for (var entry : town.sim.city.buildings) {
+                var point = town.buildings.get(entry.id);
+                if (point == null || entry.state == BuildingEntry.State.RUIN) continue;
+                var definition = citysim.BuildingDefinitions.get(entry.kind);
+                int maxX = (point.x() + (definition == null ? 1 : definition.width()) - 1) >> 4;
+                int maxZ = (point.z() + (definition == null ? 1 : definition.depth()) - 1) >> 4;
+                if (maxX < x || maxZ < z || (point.x() >> 4) >= x + width || (point.z() >> 4) >= z + depth) continue;
+                buildings.add(building(town, entry));
+            }
+            boolean hallVisible = inView(town.hall.x() >> 4, town.hall.z() >> 4, x, z, width, depth);
+            boolean portVisible = town.port != null && (inView(town.port.land().x() >> 4, town.port.land().z() >> 4, x, z, width, depth)
+                    || inView(town.port.berth().x() >> 2, town.port.berth().z() >> 2, x, z, width, depth));
+            if (chunks.isEmpty() && roads.isEmpty() && buildings.isEmpty() && !hallVisible && !portVisible) continue;
+            var city = new LinkedHashMap<String, Object>(head(town));
+            city.keySet().removeAll(Set.of("pop", "beds", "cycle"));
+            city.put("chunks", chunks);
+            city.put("roads", roads);
+            city.put("buildings", buildings);
+            if (portVisible) city.put("trade", Map.of("port", town.port, "operating", town.sim.city.portActive()));
+            if (town.quarry != null && inView(town.quarry.x() >> 4, town.quarry.z() >> 4, x, z, width, depth)) {
+                city.put("quarrySite", town.quarry);
+            }
+            visible.add(city);
+        }
+        var battle = war.view();
+        var armies = battle.armies().stream().filter(a -> inView(a.x(), a.z(), x, z, width, depth))
+                .map(a -> {
+                    var marker = new LinkedHashMap<String, Object>();
+                    marker.put("city", a.city());
+                    marker.put("nation", a.nation());
+                    marker.put("x", a.x());
+                    marker.put("z", a.z());
+                    marker.put("order", a.order());
+                    marker.put("soldiers", a.soldiers());
+                    marker.put("chasing", a.chasing());
+                    if (a.nextX() != null && a.nextZ() != null
+                            && inView(a.nextX(), a.nextZ(), x, z, width, depth)) {
+                        marker.put("nextX", a.nextX());
+                        marker.put("nextZ", a.nextZ());
+                    }
+                    return marker;
+                }).toList();
+        var visibleIds = visible.stream().map(city -> (Integer) city.get("id")).collect(java.util.stream.Collectors.toSet());
+        var occupations = battle.occupations().stream().filter(o -> visibleIds.contains(o.city())).toList();
+        var officers = battle.officers().stream().filter(o -> inView(o.x(), o.z(), x, z, width, depth))
+                .map(o -> Map.of("id", o.id(), "role", o.role(), "nation", o.nation(), "city", o.city(), "x", o.x(), "z", o.z()))
+                .toList();
+        var voyages = market.voyages(cycle).stream()
+                .filter(sailing -> sailing.position() != null
+                        && inView(sailing.position().x() >> 2, sailing.position().z() >> 2, x, z, width, depth))
+                .map(sailing -> {
+                    var route = sailing.voyage().route().stream()
+                            .filter(cell -> inView(cell.x() >> 2, cell.z() >> 2, x, z, width, depth)).toList();
+                    return Map.of("voyage", Map.of("id", sailing.voyage().id(), "route", route),
+                            "position", sailing.position(), "phase", sailing.phase());
+                }).toList();
+        return Map.of("cities", visible, "voyages", voyages,
+                "war", Map.of("armies", armies, "occupations", occupations, "officers", officers, "sight", battle.sight()));
+    }
+
+    private static boolean inView(int x, int z, int minX, int minZ, int width, int depth) {
+        return x >= minX && z >= minZ && x < minX + width && z < minZ + depth;
+    }
+
+    ObjectPage objectPage(String type, int id, int city, String tab, int page, int pageSize, int x, int z) {
+        return switch (type) {
+            case "world" -> one(switch (tab) {
+                case "war" -> war.view();
+                case "trade" -> market.voyages(cycle);
+                default -> Map.of("cycles", cycle, "cities", towns.size(), "seed", Long.toString(seed));
+            });
+            case "chunk" -> {
+                int cx = x >> 4, cz = z >> 4;
+                var data = new LinkedHashMap<String, Object>();
+                data.put("chunk", Map.of("x", cx, "z", cz, "owner", cityAt(CityFrontier.key(cx, cz)), "loaded", false));
+                var evaluation = land.ready(cx, cz);
+                if (evaluation != null) {
+                    // Incomplete profiles may contain NaN and are represented by classification only.
+                    data.put("land", Map.of("source", evaluation.source(), "biome", evaluation.biome(),
+                            "classification", evaluation.classification(), "reason", evaluation.reason(),
+                            "revision", evaluation.revision()));
+                }
+                yield one(data);
+            }
+            case "nation" -> {
+                var members = towns.stream().filter(town -> town.nation == id).toList();
+                if (members.isEmpty()) yield null;
+                var selected = slice(members, page, pageSize).stream().map(this::head).toList();
+                yield new ObjectPage(members.size(), Map.of("id", id, "name", nationNames.getOrDefault(id, ""), "cities", selected));
+            }
+            case "building" -> {
+                var town = town(city);
+                var entry = town == null ? null : town.sim.city.buildings.stream().filter(b -> b.id == id).findFirst().orElse(null);
+                yield entry == null ? null : one(building(town, entry));
+            }
+            case "city" -> {
+                var town = town(id == 0 ? city : id);
+                yield town == null ? null : cityPage(town, tab, page, pageSize);
+            }
+            default -> throw new IllegalArgumentException("未知对象类型");
+        };
+    }
+
+    int objectTotal(String type, int id, int city, String tab) {
+        if (type.equals("nation")) return (int) towns.stream().filter(member -> member.nation == id).count();
+        if (!type.equals("city")) return 1;
+        var town = town(id == 0 ? city : id);
+        if (town == null) return 0;
+        var ledger = town.sim.city;
+        return switch (tab) {
+            case "inventory" -> ledger.economy.stock.capacity();
+            case "buildings" -> (int) ledger.buildings.stream().filter(b -> b.state != BuildingEntry.State.RUIN).count();
+            default -> 1;
+        };
+    }
+
+    private Town town(int id) {
+        return towns.stream().filter(town -> town.id == id).findFirst().orElse(null);
+    }
+
+    private ObjectPage cityPage(Town town, String tab, int page, int pageSize) {
+        var ledger = town.sim.city;
+        return switch (tab) {
+            case "needs" -> one(CityNeedsReport.read(ledger));
+            case "inventory" -> {
+                var stock = ledger.economy.stock;
+                int start = page * pageSize;
+                var items = new ArrayList<citysim.CityEconomy.ItemView>();
+                for (int slot = start; slot < stock.capacity() && slot - start < pageSize; slot++) {
+                    var goods = stock.get(slot);
+                    if (goods != null) items.add(new citysim.CityEconomy.ItemView(slot, goods.item(),
+                            goods.count(), goods.max(), !goods.data().isEmpty()));
+                }
+                yield new ObjectPage(stock.capacity(), Map.of("items", items, "used", stock.used(),
+                        "capacity", stock.capacity(), "production", ledger.economy.production()));
+            }
+            case "buildings" -> {
+                var entries = ledger.buildings.stream().filter(b -> b.state != BuildingEntry.State.RUIN).toList();
+                yield new ObjectPage(entries.size(), slice(entries, page, pageSize).stream().map(b -> building(town, b)).toList());
+            }
+            case "population" -> one(Map.of("population", ledger.population, "beds", ledger.totalBeds(),
+                    "workers", ledger.workforce(), "transportDuty", ledger.transportDuty));
+            case "industry" -> one(Map.of("production", ledger.economy.production(), "wood", ledger.timber, "stone", ledger.stone,
+                    "quarry", ledger.quarryWork, "forest", ledger.forestAvailable));
+            case "trade" -> one(market.view(town, cycle));
+            case "war" -> one(war.view());
+            default -> {
+                int pendingCount = 0, pendingBeds = 0;
+                for (var b : ledger.buildings) {
+                    if (b.state == BuildingEntry.State.RUIN || "synced".equals(sync(town, b))) continue;
+                    pendingCount++;
+                    if (b.kind == BuildingKind.HOUSE && b.state == BuildingEntry.State.ACTIVE) pendingBeds += b.bedCount;
+                }
+                String status = town.importedSiteStatus.isEmpty() ? "离线模拟" : town.importedSiteStatus;
+                if (town.mapFull) status = "采样范围内无可扩张陆地";
+                else if (!unlimited && town.chunks.size() >= limit) status = "已达领地上限";
+                String portStatus = town.port == null ? "暂无港址" : ledger.portActive() ? "港口已启用" : "港址已选定";
+                yield one(Map.ofEntries(Map.entry("city", head(town)), Map.entry("population", ledger.population),
+                        Map.entry("beds", ledger.totalBeds()), Map.entry("pendingBeds", pendingBeds),
+                        Map.entry("pendingBuildings", pendingCount), Map.entry("food", ledger.foodPoints),
+                        Map.entry("wood", ledger.timber), Map.entry("stone", ledger.stone),
+                        Map.entry("territory", town.chunks.size()), Map.entry("cycle", ledger.cycleCount),
+                        Map.entry("siteStatus", status), Map.entry("portStatus", portStatus)));
+            }
+        };
+    }
+
+    private String sync(Town town, BuildingEntry entry) {
+        var location = town.buildings.get(entry.id);
+        if (citysim.BuildingDefinitions.get(entry.kind) != null && citysim.BuildingDefinitions.blueprint(entry) == null) {
+            return "asset_pending";
+        }
+        return location == null ? "unlocated" : location.sync();
+    }
+
+    private Map<String, Object> building(Town town, BuildingEntry entry) {
+        var point = town.buildings.get(entry.id);
+        var definition = citysim.BuildingDefinitions.get(entry.kind);
+        return Map.ofEntries(Map.entry("id", entry.id), Map.entry("kind", entry.kind), Map.entry("level", entry.level),
+                Map.entry("beds", entry.bedCount), Map.entry("state", entry.state), Map.entry("sync", sync(town, entry)),
+                Map.entry("x", point == null ? town.hall.x() : point.x()), Map.entry("z", point == null ? town.hall.z() : point.z()),
+                Map.entry("width", definition == null ? 1 : definition.width()),
+                Map.entry("depth", definition == null ? 1 : definition.depth()));
+    }
+
+    private static ObjectPage one(Object data) {
+        return new ObjectPage(1, data);
+    }
+
+    private static <T> List<T> slice(List<T> values, int page, int size) {
+        int start = Math.min(values.size(), page * size);
+        return values.subList(start, Math.min(values.size(), start + size));
+    }
+
     List<CityView> cities() {
         List<CityView> result = new ArrayList<>();
         for (Town town : towns) {

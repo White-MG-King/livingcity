@@ -6,6 +6,7 @@ import com.google.gson.JsonParser;
 import com.livingcity.LivingCityMod;
 import com.livingcity.data.CityData;
 import com.livingcity.data.CityMapSnapshot;
+import com.livingcity.data.CityMapApi;
 import com.livingcity.data.CityRegistry;
 import com.livingcity.data.CityRules.MapSettings;
 import com.livingcity.sensor.CitySimTicker;
@@ -64,6 +65,8 @@ public final class LiveCityMap {
     private final CityMapTerrain mapTerrain;
     private CityMapSnapshot.State snapshot;
     private long snapshotAt;
+    private final Map<String, Long> webOwners = new java.util.HashMap<>();
+    private final Map<String, Long> closedWindows = new java.util.HashMap<>();
 
     private LiveCityMap(MinecraftServer game, UUID host, BooleanSupplier gamePaused) throws IOException {
         this.game = game;
@@ -108,6 +111,7 @@ public final class LiveCityMap {
         var session = opened;
         if (session == null || session.game != server) return;
         opened = null;
+        for (String owner : session.webOwners.keySet()) CityData.get(server).clock().pauses().releaseOwner(owner);
         session.http.stop(0);
         session.workers.shutdownNow();
     }
@@ -137,6 +141,48 @@ public final class LiveCityMap {
                 lastActivity = System.nanoTime();
                 Object response;
                 switch (path) {
+                    case "/api/summary" -> {
+                        requireMethod(exchange, "GET");
+                        var fields = parameters(exchange);
+                        response = onServer(() -> {
+                            heartbeat(fields);
+                            return CityMapApi.summary(game, player(), gamePaused.getAsBoolean());
+                        });
+                    }
+                    case "/api/render" -> {
+                        requireMethod(exchange, "GET");
+                        var fields = parameters(exchange);
+                        int x = number(fields, "x", 0), z = number(fields, "z", 0);
+                        int width = number(fields, "w", 1), depth = number(fields, "h", 1);
+                        if (width < 1 || depth < 1 || width > 4096 || depth > 4096 || (long) width * depth > 1_048_576
+                                || Math.abs((long) x) + width > TerrainAtlas.WORLD_LIMIT || Math.abs((long) z) + depth > TerrainAtlas.WORLD_LIMIT)
+                            throw new HttpProblem(400, "地图对象范围过大，请放大后查看。");
+                        response = onServer(() -> {
+                            var geometry = CityMapApi.render(CityRegistry.get(game), x, z, width, depth);
+                            String revision = x + ":" + z + ":" + width + ":" + depth + ":" + CityMapApi.geometryRevision(geometry);
+                            return revision.equals(fields.get("rev")) ? Map.of("revision", revision, "unchanged", true)
+                                    : Map.of("revision", revision, "unchanged", false, "state", geometry);
+                        });
+                    }
+                    case "/api/object" -> {
+                        requireMethod(exchange, "GET");
+                        var fields = parameters(exchange);
+                        response = onServer(() -> {
+                            var detail = CityMapApi.object(game, fields.getOrDefault("type", "city"), number(fields, "id", 0),
+                                    number(fields, "city", 0), fields.getOrDefault("tab", "overview"), number(fields, "page", 0),
+                                    fields.getOrDefault("type", "city").equals("chunk") ? "" : fields.getOrDefault("rev", ""), number(fields, "x", 0), number(fields, "z", 0));
+                            holdWindow(fields.get("session"), fields.get("window"));
+                            if (!detail.type().equals("chunk") || detail.unchanged()) return detail;
+                            var combined = new java.util.LinkedHashMap<String, Object>();
+                            combined.put("chunk", detail.data());
+                            var land = mapTerrain.landView(number(fields, "x", 0) >> 4, number(fields, "z", 0) >> 4, 1, 1).cells().get(0);
+                            combined.put("land", land);
+                            String revision = detail.revision() + ":" + land.revision();
+                            boolean unchanged = revision.equals(fields.get("rev"));
+                            return new CityMapApi.Page(detail.type(), detail.id(), detail.city(), detail.tab(), detail.page(), detail.pageSize(), detail.total(),
+                                    revision, unchanged, unchanged ? null : combined);
+                        });
+                    }
                     case "/api/state" -> {
                         requireMethod(exchange, "GET");
                         response = onServer(() -> state(false));
@@ -144,6 +190,14 @@ public final class LiveCityMap {
                     case "/api/map/status" -> {
                         requireMethod(exchange, "GET");
                         response = mapTerrain.status(0, 0);
+                    }
+                    case "/api/map/batch" -> {
+                        requireMethod(exchange, "GET");
+                        response = mapTerrain.batchStatus();
+                    }
+                    case "/api/map/profile" -> {
+                        requireMethod(exchange, "GET");
+                        response = mapTerrain.diagnostics.snapshot();
                     }
                     case "/api/map/view" -> {
                         requireMethod(exchange, "GET");
@@ -170,6 +224,21 @@ public final class LiveCityMap {
                                 || Math.abs((long) z) + depth > TerrainAtlas.WORLD_LIMIT) throw new HttpProblem(400, "土地范围超出边界。");
                         response = mapTerrain.landView(x, z, width, depth);
                     }
+                    case "/api/map/debug" -> {
+                        requireMethod(exchange, "GET");
+                        var fields = parameters(exchange);
+                        int x = number(fields, "x", 0), z = number(fields, "z", 0);
+                        int width = number(fields, "w", 1), depth = number(fields, "h", 1);
+                        if (width < 1 || depth < 1 || width > 64 || depth > 64 || Math.abs((long) x) + width > TerrainAtlas.WORLD_LIMIT
+                                || Math.abs((long) z) + depth > TerrainAtlas.WORLD_LIMIT) throw new IllegalArgumentException("调试范围过大");
+                        response = onServer(() -> {
+                            var registry = CityRegistry.get(game);
+                            var spaces = com.livingcity.data.CityMapDebug.spaces(registry, x, z, width, depth);
+                            var roads = registry.roadNetwork().view(x, z, width, depth);
+                            return Map.of("regions", mapTerrain.cachedRegions(x, z, width, depth), "roads", roads.roads(),
+                                    "ends", roads.ends(), "spaces", spaces.items(), "spacesTruncated", spaces.truncated());
+                        });
+                    }
                     case "/api/map/tile" -> {
                         requireMethod(exchange, "GET");
                         var query = TILE_QUERY.matcher(query(exchange));
@@ -179,7 +248,9 @@ public final class LiveCityMap {
                         if (png == null) throw new HttpProblem(404, "瓦片正在更新。");
                         exchange.getResponseHeaders().set("Content-Type", "image/png");
                         exchange.sendResponseHeaders(200, png.length);
-                        exchange.getResponseBody().write(png);
+                        try (var timing = mapTerrain.diagnostics.measure(MapDiagnostics.Stage.HTTP, png.length)) {
+                            exchange.getResponseBody().write(png);
+                        }
                         return;
                     }
                     case "/api/action" -> {
@@ -195,6 +266,8 @@ public final class LiveCityMap {
                 replyJson(exchange, 200, response);
             } catch (HttpProblem error) {
                 replyJson(exchange, error.code, Map.of("error", error.getMessage()));
+            } catch (IllegalArgumentException invalid) {
+                replyJson(exchange, 400, Map.of("error", invalid.getMessage() == null ? "参数无效" : invalid.getMessage()));
             }
         }
     }
@@ -256,9 +329,8 @@ public final class LiveCityMap {
         return snapshot;
     }
 
-    private CityMapSnapshot.State action(JsonObject command) {
+    private Object action(JsonObject command) {
         if (!CityMapSnapshot.canControl(game, player())) throw new HttpProblem(403, "只有房主或管理员可以修改模拟状态。");
-        if (gamePaused.getAsBoolean()) throw new HttpProblem(409, "Minecraft 已在菜单中暂停。请返回游戏后再推进时钟。");
         String action;
         int speed = 0;
         try {
@@ -267,8 +339,16 @@ public final class LiveCityMap {
         } catch (RuntimeException invalid) {
             throw new HttpProblem(400, "时钟命令无效。");
         }
+        if (gamePaused.getAsBoolean() && !action.equals("window")) throw new HttpProblem(409, "Minecraft 已在菜单中暂停。请返回游戏后再推进时钟。");
         CityData root = CityData.get(game);
         switch (action) {
+            case "window" -> {
+                String owner = owner(command.get("session").getAsString());
+                String key = owner + ":" + identifier(command.get("id").getAsString());
+                CityData.get(game).clock().pauses().release(owner, key);
+                closedWindows.put(key, System.nanoTime() + TimeUnit.SECONDS.toNanos(30));
+                if (closedWindows.size() > 256) closedWindows.remove(closedWindows.keySet().iterator().next());
+            }
             case "building" -> {
                 var registry=CityRegistry.get(game);var city=registry.byId(integer(command,"city"));
                 if(city==null||!city.isFounded())throw new HttpProblem(400,"城市不存在");
@@ -277,6 +357,14 @@ public final class LiveCityMap {
                         :city.harness().city.requestBuilding(citysim.BuildingKind.valueOf(command.get("buildingKind").getAsString()),kind.equals("upgrade")?id:-1);
                 if(!ok)throw new HttpProblem(409,"已有工程进行中、建筑不存在或已到最高等级");
                 city.markDirty();
+            }
+            case "roadPlan", "roadCancel" -> {
+                var registry = CityRegistry.get(game);
+                var city = registry.byId(integer(command, "city"));
+                if (city == null || !city.isFounded()) throw new HttpProblem(400, "城市不存在");
+                var result = action.equals("roadPlan") ? registry.roadNetwork().plan(game.getOverworld(), city)
+                        : registry.roadNetwork().cancel(city.id, command.get("segment").getAsLong());
+                if (!result.accepted()) throw new HttpProblem(409, result.reason());
             }
             case "surveySettings" -> {
                 try {
@@ -315,6 +403,7 @@ public final class LiveCityMap {
                 if (!mapTerrain.startImport(player().getChunkPos())) throw new HttpProblem(409, "旧档补绘正在进行。");
             }
             case "mapCancel" -> mapTerrain.cancelImport();
+            case "mapBatch" -> applyMapBatch(command);
             case "speed" -> {
                 if (!CitySimTicker.setSpeed(root, speed)) throw new HttpProblem(400, "请选择 0、1、5、10 或 1000 倍速。");
             }
@@ -339,7 +428,82 @@ public final class LiveCityMap {
             }
             default -> throw new HttpProblem(400, "未知的实时地图操作。");
         }
-        return state(true);
+        return command.has("protocol") && command.get("protocol").getAsInt() == 4
+                ? CityMapApi.summary(game, player(), gamePaused.getAsBoolean()) : state(true);
+    }
+
+    private static Map<String, String> parameters(HttpExchange exchange) {
+        String raw = exchange.getRequestURI().getRawQuery();
+        if (raw == null) return Map.of();
+        if (raw.length() > 2048) throw new IllegalArgumentException("查询参数过长");
+        var fields = new java.util.HashMap<String, String>();
+        for (String field : raw.split("&")) {
+            String[] pair = field.split("=", 2);
+            if (pair.length == 2) fields.put(pair[0], java.net.URLDecoder.decode(pair[1], StandardCharsets.UTF_8));
+        }
+        if (fields.size() > 16) throw new IllegalArgumentException("查询参数过多");
+        return fields;
+    }
+    private static int number(Map<String, String> fields, String name, int fallback) { return Integer.parseInt(fields.getOrDefault(name, Integer.toString(fallback))); }
+    private static String identifier(String id) {
+        if (id == null || !id.matches("[a-zA-Z0-9-]{1,40}")) throw new IllegalArgumentException("查看窗口标识无效");
+        return id;
+    }
+    private static String owner(String session) { return "web-" + identifier(session); }
+    private void holdWindow(String session, String window) {
+        String owner = owner(session), key = owner + ":" + identifier(window);
+        long now = System.nanoTime();
+        closedWindows.values().removeIf(expiry -> expiry <= now);
+        if (closedWindows.containsKey(key)) return;
+        webOwners.values().removeIf(expiry -> expiry <= now);
+        if (webOwners.size() >= 64 && !webOwners.containsKey(owner)) throw new IllegalArgumentException("查看会话达到上限");
+        webOwners.put(owner, now + TimeUnit.SECONDS.toNanos(15));
+        var leases = CityData.get(game).clock().pauses();
+        if (!leases.contains(owner, key, now) && leases.owned(owner, now) >= 4) throw new IllegalArgumentException("每个页面最多四个查看窗口");
+        if (!leases.acquire(owner, key, now, TimeUnit.SECONDS.toNanos(15)))
+            throw new IllegalArgumentException("查看窗口达到上限");
+    }
+    private void heartbeat(Map<String, String> fields) {
+        String windows = fields.getOrDefault("windows", "");
+        if (windows.isEmpty()) return;
+        var ids = windows.split(",");
+        if (ids.length > 4) throw new IllegalArgumentException("每个页面最多四个查看窗口");
+        String owner = owner(fields.get("session"));
+        long now = System.nanoTime();
+        for (String id : ids) CityData.get(game).clock().pauses().renew(owner, owner + ":" + identifier(id), now, TimeUnit.SECONDS.toNanos(15));
+        webOwners.computeIfPresent(owner, (ignored, expiry) -> now + TimeUnit.SECONDS.toNanos(15));
+    }
+
+    private void applyMapBatch(JsonObject command) {
+        String operation;
+        try {
+            operation = command.get("op").getAsString();
+        } catch (RuntimeException invalid) {
+            throw new HttpProblem(400, "批量操作无效。");
+        }
+        if (operation.equals("start")) {
+            boolean started;
+            try {
+                var kinds = java.util.EnumSet.noneOf(citysim.MapBatch.Kind.class);
+                for (var kind : command.getAsJsonArray("kinds")) {
+                    kinds.add(citysim.MapBatch.Kind.valueOf(kind.getAsString().toUpperCase(java.util.Locale.ROOT)));
+                }
+                var preset = citysim.MapBatch.Preset.valueOf(command.get("preset").getAsString().toUpperCase(java.util.Locale.ROOT));
+                started = mapTerrain.startBatch(command.get("scope").getAsString(),
+                        command.has("x") ? integer(command, "x") : 0, command.has("z") ? integer(command, "z") : 0,
+                        command.has("width") ? integer(command, "width") : 0, command.has("depth") ? integer(command, "depth") : 0,
+                        command.has("radius") ? integer(command, "radius") : 0, kinds, preset,
+                        command.has("pauseClock") && command.get("pauseClock").getAsBoolean());
+            } catch (RuntimeException invalid) {
+                throw new HttpProblem(400, "批量范围、处理内容或性能档位无效。");
+            }
+            if (!started) throw new HttpProblem(409, "已有地图批量作业。");
+            return;
+        }
+        if (!operation.equals("pause") && !operation.equals("resume") && !operation.equals("cancel")) {
+            throw new HttpProblem(400, "批量操作无效。");
+        }
+        if (!mapTerrain.controlBatch(operation)) throw new HttpProblem(409, "当前地图批量作业不接受此操作。");
     }
 
     private static int integer(JsonObject body, String field) {
@@ -366,8 +530,11 @@ public final class LiveCityMap {
         }
     }
 
-    private static void replyJson(HttpExchange exchange, int code, Object data) throws IOException {
-        reply(exchange, "application/json", code, JSON.toJson(data).getBytes(StandardCharsets.UTF_8));
+    private void replyJson(HttpExchange exchange, int code, Object data) throws IOException {
+        byte[] bytes = JSON.toJson(data).getBytes(StandardCharsets.UTF_8);
+        try (var timing = mapTerrain.diagnostics.measure(MapDiagnostics.Stage.HTTP, bytes.length)) {
+            reply(exchange, "application/json", code, bytes);
+        }
     }
 
     private static void reply(HttpExchange exchange, String type, int code, byte[] data) throws IOException {
