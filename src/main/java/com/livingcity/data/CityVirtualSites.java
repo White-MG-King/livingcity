@@ -14,18 +14,30 @@ import java.util.function.BiFunction;
 final class CityVirtualSites {
     private final Map<Integer, CityPlot> plots = new LinkedHashMap<>();
     private int cursor;
+    private int terrainCursor;
 
     Map<Integer, CityPlot> plots() { return Collections.unmodifiableMap(plots); }
     CityPlot plot(int id) { return plots.get(id); }
     void remove(int id) { plots.remove(id); }
 
     void update(CityData city, BiFunction<Integer, Integer, CityMapSnapshot.Tile> map) {
+        update(city, map, ignored -> true, ignored -> false);
+    }
+    void update(CityData city, BiFunction<Integer, Integer, CityMapSnapshot.Tile> map,
+                java.util.function.Predicate<CityPlot> ordinary, java.util.function.Predicate<CityPlot> rejected) {
         var ledger = city.harness().city;
         var pending = ledger.buildings.stream().filter(b -> city.land.awaitingSync(city, b)).toList();
         var ids = new HashSet<Integer>();
         for (var building : pending) ids.add(building.id);
         plots.entrySet().removeIf(e -> !ids.contains(e.getKey()) || city.land.mapPlots().containsKey(e.getKey())
                 || city.land.overlapsParcel(e.getValue(), e.getValue().chunkKeys()));
+        // Revisit one provisional building, retaining unknown forecasts until data is available.
+        if (!pending.isEmpty()) {
+            var building = pending.get(Math.floorMod(terrainCursor++, pending.size()));
+            var plot = plots.get(building.id);
+            if (plot != null && building.kind != BuildingKind.PORT && building.kind != BuildingKind.MINE
+                    && rejected.test(plot)) plots.remove(building.id);
+        }
         var chunks = List.copyOf(city.land.chunks);
         if (chunks.isEmpty()) return;
         // Bounded map-only work. Missing hints remain provisional and never acquire tickets.
@@ -54,6 +66,7 @@ final class CityVirtualSites {
                         || city.anchors().stream().anyMatch(plot::contains)) continue;
                 var tile = map.apply(x + definition.width() / 2, z + definition.depth() / 2);
                 if (tile != null && (tile.water() || tile.lava())) continue;
+                if (building.kind != BuildingKind.MINE && !ordinary.test(plot)) continue;
                 plots.put(building.id, plot);
                 break;
             }

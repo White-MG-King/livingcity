@@ -150,6 +150,16 @@ tasks.register('terrainBenchmark', JavaExec) {
     maxHeapSize = '256m'
 }
 
+tasks.register('landBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Compare dev.2 terrain summaries and dev.3 land analysis cache workloads'
+    dependsOn testClasses, offlineAgent
+    classpath = sourceSets.test.runtimeClasspath + sourceSets.main.runtimeClasspath
+    mainClass = 'com.livingcity.web.LandAnalysisBenchmark'
+    jvmArgumentProviders.add(namedMinecraftAccess)
+    maxHeapSize = '256m'
+}
+
 tasks.register('offlineEconomyTest', JavaExec) {
     group = 'verification'
     description = 'Verify land freight, carrier payments, escrow and warehouse delivery checkpoints'

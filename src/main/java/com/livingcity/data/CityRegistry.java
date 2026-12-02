@@ -16,21 +16,17 @@ import java.util.OptionalLong;
 import java.util.TreeMap;
 import java.util.function.LongPredicate;
 import net.minecraft.nbt.NbtCompound;
-import net.minecraft.registry.entry.RegistryEntry;
-import net.minecraft.registry.tag.BiomeTags;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkPos;
 import net.minecraft.world.PersistentState;
-import net.minecraft.world.biome.Biome;
 
 /** All overworld cities and their exclusive chunk ownership are serialized together. */
 public final class CityRegistry extends PersistentState {
     public static final int SAVE_VERSION = 10;
     private final TreeMap<Integer, CityData> cities = new TreeMap<>();
     private final Map<Long, CityData> owners = new HashMap<>();
-    private final Map<Long, RegistryEntry<Biome>> perimeterBiomes = new HashMap<>();
     private final CityRules rules = new CityRules();
     private final GroundPreparation groundPreparation = new GroundPreparation();
     private final CityConstructionQueue construction = new CityConstructionQueue();
@@ -180,13 +176,9 @@ public final class CityRegistry extends PersistentState {
         var claimed = tryTimedExpansion(city, key -> {
             int x = CityData.xOf(key), z = CityData.zOf(key);
             if (!world.getWorldBorder().contains(new ChunkPos(x, z))) return false;
-            var loaded = world.getChunkManager().getWorldChunk(x, z);
-            if (loaded != null) return CitySurface.hasDrySurface(loaded);
-            // Sample the generator's biome at the chunk center, without acquiring a chunk ticket.
-            var biome = perimeterBiomes.computeIfAbsent(key, ignored ->
-                    world.getGeneratorStoredBiome(x * 4 + 2, Math.floorDiv(world.getSeaLevel(), 4), z * 4 + 2));
-            return !biome.isIn(BiomeTags.IS_OCEAN) && !biome.isIn(BiomeTags.IS_RIVER);
-        });
+            var terrain = com.livingcity.web.CityMapTerrain.developmentLand(world, x, z, citysim.TerrainWorkQueue.Priority.P1);
+            return terrain != null && terrain.ordinary();
+        }, key -> com.livingcity.web.CityMapTerrain.developmentCost(world, CityData.xOf(key), CityData.zOf(key)));
         claimed.ifPresent(key -> {
             int x = CityData.xOf(key), z = CityData.zOf(key);
             // Unloaded claims enter the physical survey queue when their chunk loads.
@@ -195,13 +187,17 @@ public final class CityRegistry extends PersistentState {
     }
 
     OptionalLong tryTimedExpansion(CityData city, LongPredicate landEligible) {
+        return tryTimedExpansion(city, landEligible, ignored -> 0);
+    }
+
+    private OptionalLong tryTimedExpansion(CityData city, LongPredicate landEligible, java.util.function.LongToDoubleFunction cost) {
         var ledger = city.harness().city;
         if (!rules.timedExpansion() || !city.isFounded() || ledger.population <= 0
                 || !CityRules.isExpansionCycle(ledger.cycleCount) || !rules.mayExpand(city.land.chunkCount())) return OptionalLong.empty();
         BlockPos hall = city.townHallPos();
         long center = CityData.xzKey(hall.getX() >> 4, hall.getZ() >> 4);
         var next = CityFrontier.bestClaim(city.land.perimeter, city.land.chunks, center,
-                key -> !owners.containsKey(key) && !nations.reserves(key) && landEligible.test(key));
+                key -> !owners.containsKey(key) && !nations.reserves(key) && landEligible.test(key), cost);
         next.ifPresent(key -> addCell(city, key, false));
         return next;
     }
@@ -245,7 +241,6 @@ public final class CityRegistry extends PersistentState {
         if(city.land.chunks.add(k)) {
             landRevision++;
             indexPerimeter(city.land, k);
-            perimeterBiomes.remove(k);
             if (survey) city.land.requestSurvey(CityData.xOf(k), CityData.zOf(k));
             markDirty();
         }

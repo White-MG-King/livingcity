@@ -1,0 +1,114 @@
+package citysim;
+
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+
+/** Bounded server-thread queue for terrain work submitted to an existing worker pool. */
+public final class TerrainWorkQueue<K, V> {
+    public enum Priority { P0, P1, P2, P3 }
+
+    public record Token<K, V>(K key, V value, Priority priority) {}
+
+    public record Metrics(int queued, int inFlight, long offered, long dispatched, long completed,
+                          long coalesced, long promoted, long dropped) {}
+
+    private static final Priority[] PRIORITIES = Priority.values();
+    private static final int CAPACITY = 1024;
+    private static final double NEAR_GUARD = 0.9;
+
+    private final EnumMap<Priority, LinkedHashMap<K, Token<K, V>>> buckets = new EnumMap<>(Priority.class);
+    private final Map<K, Token<K, V>> queued = new HashMap<>();
+    private final Map<K, Token<K, V>> inFlight = new HashMap<>();
+    private int background;
+    private long offered, dispatched, completed, coalesced, promoted, dropped;
+
+    public TerrainWorkQueue() {
+        for (Priority priority : PRIORITIES) buckets.put(priority, new LinkedHashMap<>());
+    }
+
+    /** Returns true when the request is accepted or merged with existing work. */
+    public boolean offer(K key, V value, Priority priority) {
+        Objects.requireNonNull(key);
+        Objects.requireNonNull(value);
+        Objects.requireNonNull(priority);
+        offered++;
+        if (inFlight.containsKey(key)) {
+            coalesced++;
+            return true;
+        }
+        Token<K, V> previous = queued.get(key);
+        if (previous != null) {
+            coalesced++;
+            if (priority.compareTo(previous.priority()) >= 0) return true;
+            buckets.get(previous.priority()).remove(key);
+            promoted++;
+        } else if (queued.size() == CAPACITY && !evictLowerPriority(priority)) {
+            dropped++;
+            return false;
+        }
+        var token = new Token<>(key, value, priority);
+        queued.put(key, token);
+        buckets.get(priority).put(key, token);
+        return true;
+    }
+
+    private boolean evictLowerPriority(Priority priority) {
+        for (int i = PRIORITIES.length - 1; i > priority.ordinal(); i--) {
+            var entries = buckets.get(PRIORITIES[i]).values().iterator();
+            if (entries.hasNext()) {
+                queued.remove(entries.next().key());
+                entries.remove();
+                dropped++;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Dispatches work when the server and worker pool can accept it. At 90% of the MSPT guard,
+     * only P0 may start. P1 through P3 share one active slot even when more workers are idle.
+     */
+    public Token<K, V> poll(double mspt, double guard, int busy, int workers) {
+        if (!Double.isFinite(mspt) || !Double.isFinite(guard) || guard <= 0
+                || mspt >= guard || Math.max(busy, inFlight.size()) >= workers) return null;
+        boolean urgentOnly = background > 0 || mspt >= guard * NEAR_GUARD;
+        for (Priority priority : PRIORITIES) {
+            if (urgentOnly && priority != Priority.P0) break;
+            var entries = buckets.get(priority).values().iterator();
+            if (!entries.hasNext()) continue;
+            Token<K, V> token = entries.next();
+            entries.remove();
+            queued.remove(token.key());
+            inFlight.put(token.key(), token);
+            if (priority != Priority.P0) background++;
+            dispatched++;
+            return token;
+        }
+        return null;
+    }
+
+    /** Releases a dispatched key exactly once, even if an older token is returned late. */
+    public boolean complete(Token<K, V> token) {
+        if (token == null || inFlight.get(token.key()) != token) return false;
+        inFlight.remove(token.key());
+        if (token.priority() != Priority.P0) background--;
+        completed++;
+        return true;
+    }
+
+    public int size() {
+        return queued.size();
+    }
+
+    public boolean hasUrgent() {
+        return !buckets.get(Priority.P0).isEmpty();
+    }
+
+    public Metrics metrics() {
+        return new Metrics(queued.size(), inFlight.size(), offered, dispatched, completed, coalesced, promoted, dropped);
+    }
+}

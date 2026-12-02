@@ -41,6 +41,28 @@ public final class GroundPreparation {
         if (active != null && active.chunk.getPos().toLong() == key) active = null;
     }
 
+    /** Copies an already prepared height surface. No column search is performed here. */
+    public java.util.List<CityMapSnapshot.Tile> snapshot(WorldChunk chunk) {
+        var entry = ready.get(chunk.getPos().toLong());
+        if (entry == null || entry.chunk != chunk) return java.util.List.of();
+        var result = new java.util.ArrayList<CityMapSnapshot.Tile>(256);
+        for (int i = 0; i < 256; i++) {
+            int x = chunk.getPos().getStartX() + (i & 15);
+            int z = chunk.getPos().getStartZ() + (i >> 4);
+            int y = entry.ground[i].groundY();
+            var state = chunk.getBlockState(new net.minecraft.util.math.BlockPos(x, y, z));
+            var biome = chunk.getBiomeForNoiseGen(x >> 2, y >> 2, z >> 2);
+            result.add(CityMapSnapshot.surfaceTile(y,
+                    biome.getKey().map(key -> key.getValue().getPath()).orElse("unknown"), state));
+        }
+        return java.util.List.copyOf(result);
+    }
+
+    public boolean isReady(WorldChunk chunk) {
+        var entry = ready.get(chunk.getPos().toLong());
+        return entry != null && entry.chunk == chunk;
+    }
+
     CitySurface.Column column(WorldChunk chunk, int x, int z) {
         Prepared entry = ready.get(chunk.getPos().toLong());
         return entry != null && entry.chunk == chunk ? entry.ground[(z & 15) * 16 + (x & 15)]

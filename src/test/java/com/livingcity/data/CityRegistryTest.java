@@ -33,6 +33,13 @@ final class CityRegistryTest {
         CityRegistry read = CityRegistry.read(registry.writeNbt(new NbtCompound()));
         var settings = new CityRules.MapSettings(12, 2, 1, 1, 3, 42);
         check(read.rules().survey().equals(CityRules.SurveySettings.defaults()), "legacy survey defaults missing");
+        check(read.rules().land().equals(citysim.LandSuitability.Settings.defaults()), "legacy land thresholds missing");
+        var landSettings = new citysim.LandSuitability.Settings(.25, 96, .5, 2, 5, 4);
+        read.rules().setLand(landSettings);
+        check(CityRegistry.read(read.writeNbt(new NbtCompound())).rules().land().equals(landSettings), "land thresholds changed on reload");
+        var invalidLand = CityRules.writeLand(landSettings);
+        invalidLand.putDouble("maxGrade", Double.NaN);
+        check(CityRules.readLand(invalidLand).equals(citysim.LandSuitability.Settings.defaults()), "invalid thresholds did not fall back");
         var surveySettings = new CityRules.SurveySettings(false, 4, 3);
         read.rules().setSurvey(surveySettings);
         check(CityRegistry.read(read.writeNbt(new NbtCompound())).rules().survey().equals(surveySettings),

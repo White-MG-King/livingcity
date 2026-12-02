@@ -10,6 +10,20 @@ final class CityVirtualBuildingsTest {
     private static void check(boolean ok, String message) { if (!ok) throw new AssertionError(message); }
 
     static void run() {
+        var changedRegistry = new CityRegistry();
+        var changedLand = changedRegistry.found(new BlockPos(8, 64, 8));
+        for (int x = 0; x < 3; x++) for (int z = 0; z < 3; z++) changedRegistry.claim(changedLand, x, z);
+        changedLand.harness().city.placeExisting(BuildingKind.HOUSE, 4);
+        var forecasts = new CityVirtualSites();
+        forecasts.update(changedLand, (x, z) -> null, plot -> true, plot -> false);
+        check(!forecasts.plots().isEmpty(), "test forecast did not acquire a plot");
+        var knownPlots = java.util.Map.copyOf(forecasts.plots());
+        forecasts.update(changedLand, (x, z) -> null, plot -> false, plot -> false);
+        check(forecasts.plots().equals(knownPlots), "missing cache data removed an existing forecast");
+        int unchangedBeds = changedLand.harness().city.totalBeds();
+        for (int i = 0; i < 10; i++) forecasts.update(changedLand, (x, z) -> null, plot -> false, plot -> true);
+        check(forecasts.plots().isEmpty() && changedLand.harness().city.totalBeds() == unchangedBeds,
+                "rejected terrain retained a forecast or changed logical capacity");
         var registry = new CityRegistry();
         registry.rules().setSurvey(new CityRules.SurveySettings(false, 1, 1));
         int delivered = 0;

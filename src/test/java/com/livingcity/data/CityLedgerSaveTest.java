@@ -14,6 +14,7 @@ import java.io.IOException;
 
 public final class CityLedgerSaveTest {
     public static void main(String[] args) throws IOException {
+        com.livingcity.web.LandAnalysisCacheTest.run();
         SimHarness live = new SimHarness(42, new CityConfig());
         live.city.population = 8;
         live.city.foodPoints = 2000;

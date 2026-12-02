@@ -81,9 +81,15 @@ public final class CityLand {
     Map<Integer, CityPlot> mapVirtualPlots() { return virtualSites.plots(); }
 
     public void tickVirtual(ServerWorld world, CityData city) {
-        tickVirtual(city, (x, z) -> com.livingcity.web.CityMapTerrain.cachedSurface(world, x, z));
+        tickVirtual(city, (x, z) -> com.livingcity.web.CityMapTerrain.cachedSurface(world, x, z),
+                plot -> com.livingcity.web.CityMapTerrain.ordinaryPlot(world, plot.x(), plot.z(), plot.width(), plot.depth()),
+                plot -> com.livingcity.web.CityMapTerrain.rejectedPlot(world, plot.x(), plot.z(), plot.width(), plot.depth()));
     }
     void tickVirtual(CityData city, java.util.function.BiFunction<Integer, Integer, CityMapSnapshot.Tile> map) {
+        tickVirtual(city, map, ignored -> true, ignored -> false);
+    }
+    private void tickVirtual(CityData city, java.util.function.BiFunction<Integer, Integer, CityMapSnapshot.Tile> map,
+                             java.util.function.Predicate<CityPlot> ordinary, java.util.function.Predicate<CityPlot> rejected) {
         if (!city.isFounded()) return;
         var ledger = city.harness().city;
         if (portSite == null && ledger.population >= 8 && ledger.totalBeds() >= ledger.population
@@ -104,7 +110,7 @@ public final class CityLand {
             ledger.placeExisting(BuildingKind.PORT, 0);
             ledger.chronicle.log(ledger.dayCount, "港口账本生效 · 等待实景同步");
         }
-        virtualSites.update(city, map);
+        virtualSites.update(city, map, ordinary, rejected);
         city.markDirty();
     }
 
@@ -735,6 +741,11 @@ public final class CityLand {
             java.util.function.LongPredicate blocked = key -> !world.getWorldBorder().contains(new ChunkPos(CityData.xOf(key), CityData.zOf(key)))
                     || (city.registry.owner(CityData.xOf(key), CityData.zOf(key)) != null && !chunks.contains(key));
             List<Long> direct = CityFrontier.candidates(chunks, CityData.xzKey(hall.getX() >> 4, hall.getZ() >> 4), blocked, expand);
+            direct = new ArrayList<>(direct);
+            var costs = new HashMap<Long, Double>();
+            for (long key : direct) costs.put(key, com.livingcity.web.CityMapTerrain.developmentCost(world, CityData.xOf(key), CityData.zOf(key)));
+            direct.sort(Comparator.<Long, Boolean>comparing(key -> !chunks.contains(key))
+                    .thenComparingDouble(costs::get));
             var provisional = virtualSites.plot(waiting.id);
             if (provisional != null) {
                 long preferred = CityData.xzKey(provisional.x() >> 4, provisional.z() >> 4);
@@ -798,6 +809,10 @@ public final class CityLand {
             var plotChunks = footprint.chunkKeys();
             if (plotChunks.stream().anyMatch(part -> (part != key && !chunks.contains(part)) || legacyOccupied.contains(part))
                     || overlapsParcel(footprint, plotChunks)) continue;
+            if (!com.livingcity.web.CityMapTerrain.ordinaryPlot(world, footprint.x(), footprint.z(), footprint.width(), footprint.depth())) {
+                reason = "等待可开发土地 · 地图初筛";
+                continue;
+            }
             surveys++;
             var terrain = CityTerrain.survey(world, footprint, pos -> {
                 long part = CityData.xzKey(pos.getX() >> 4, pos.getZ() >> 4);

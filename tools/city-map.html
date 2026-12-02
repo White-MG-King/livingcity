@@ -150,6 +150,19 @@ aside .file input{position:absolute;width:1px;min-width:0}
    <button id="cancelGroundImport" type="button" hidden>停止补绘</button></div>
   <output id="atlasProgress" aria-live="polite"></output>
   <output id="groundImportProgress" aria-live="polite"></output>
+  <details><summary>普通土地筛选</summary>
+   <form id="landSettings">
+    <label><span>水域覆盖上限 · 0～1</span><input name="maxWaterFraction" type="number" min="0" max="1" step=".05" value=".35" required></label>
+    <label><span>高于海平面上限 · 格</span><input name="maxHeightAboveSea" type="number" min="0" max="1024" value="128" required></label>
+    <label><span>宏观坡度上限 · 高差/水平格</span><input name="maxGrade" type="number" min="0" max="16" step=".05" value=".8" required></label>
+    <label><span>粗糙度上限 · 格</span><input name="maxRoughness" type="number" min="0" max="128" step=".25" value="3" required></label>
+    <label><span>4×4 局部高差上限 · 格</span><input name="maxLocalRelief" type="number" min="0" max="128" step=".5" value="6" required></label>
+    <label><span>相邻区块边缘高差上限 · 格</span><input name="maxEdgeDifference" type="number" min="0" max="128" value="6" required></label>
+    <label><span>有效覆盖率下限 · 0～1</span><input name="minCompleteness" type="number" min="0" max="1" step=".025" value=".875" required></label>
+    <button type="submit" disabled>应用土地阈值</button>
+   </form>
+   <output id="landProgress"></output>
+  </details>
  </details>
 </section>
 <section id="constructionSurvey" class="panel" hidden>
@@ -206,6 +219,7 @@ aside .file input{position:absolute;width:1px;min-width:0}
   <div class="row"><label>群系层 Y <input id="worldY" class="compact" type="number" min="-64" max="319" placeholder="地表"></label>
    <button id="applyLayer" disabled>应用</button><button id="surfaceLayer" disabled>地表</button></div>
  </details>
+ <output id="landLegend" hidden>绿 · 适合开发　黄 · 需要工程　红 · 禁止普通开发　蓝 · 水域　灰 · 待分析。显示视野中心最多 32×32 区块的已有结果。</output>
  <output id="layerHint">放大地图可查看建筑图标和名称。<br>对比描边：绿色新增，红色移除，紫色易主</output>
 </section>
 <section id="inspector" class="panel" hidden>
@@ -386,15 +400,20 @@ function snapshotCampaign(bytes,cities){
   occupations:data.occupations||[],guards:[],sight:4};
 }
 const $=id=>document.getElementById(id),canvas=document.querySelector('canvas'),g=canvas.getContext('2d');
-const layerNames=['疆域','道路','建筑标注','工程用地','市政厅','归属变化','生物群系','航线与船位','战事','官员'],layers=[];
-for(const n of layerNames){let label=document.createElement('label'),cb=document.createElement('input');cb.type='checkbox';cb.checked=true;cb.onchange=draw;layers.push(cb);label.append(cb,n);$('layers').append(label)}
+const layerNames=['疆域','道路','建筑标注','工程用地','市政厅','归属变化','生物群系','航线与船位','战事','官员','土地适宜性'],layers=[];
+for(const n of layerNames){let label=document.createElement('label'),cb=document.createElement('input');cb.type='checkbox';cb.checked=n!=='土地适宜性';cb.onchange=draw;layers.push(cb);label.append(cb,n);$('layers').append(label)}
 let current,old,selected,selectedTile,scale=38,cx=0,cz=0,w=0,h=0;
 let inspectedCity=null;
 const liveAccess=new URLSearchParams(location.hash.slice(1)).get('live');
+layers[10].parentElement.hidden=!liveAccess;
 let offline=false, offlineState, offlineTerrain=new Map(), offlineVersion=-1, actionPending=false;
 let showOffline=true, offlineError='', liveConnected=false;
 const atlasTiles=new Map();
 let atlasView, livePoint, selectedBlock, atlasSettingsSignature='';
+let landOverlay=[],landSignature='',landPollAt=0;
+const landLabels={SUITABLE:'适合开发',ENGINEERING:'需要地形工程',PROHIBITED:'禁止普通开发',WATER:'水域',UNKNOWN:'待分析'};
+const landColors={SUITABLE:'#58a365',ENGINEERING:'#d3a642',PROHIBITED:'#b95851',WATER:'#487faa',UNKNOWN:'#a1a1a1'};
+const landReasons={FLAT_OR_GENTLE:'平坦或缓坡',EARTHWORK:'需一定挖填工程',LAVA:'存在岩浆',WATER_COVERAGE:'水域覆盖过大',INSUFFICIENT_COVERAGE:'地面数据不足',SNOW_MOUNTAIN:'种子雪山提示',HIGH_ELEVATION:'海拔过高',STEEP_GRADE:'宏观坡度过大',ROUGH_GROUND:'地面粗糙',LOCAL_RELIEF:'局部高差过大'};
 const terrainKey=(x,z)=>x+','+z;
 const toolButtons=[...document.querySelectorAll('[data-tools]')];
 let activeTools='world';
@@ -565,6 +584,12 @@ function draw(){
    g.drawImage(image,x0+x*size,y0+z*size,size,size);
   }
  }
+ if(liveAccess&&layers[10].checked){
+  g.globalAlpha=.48;
+  for(const cell of landOverlay){g.fillStyle=landColors[cell.classification];g.fillRect(x0+cell.x*scale,y0+cell.z*scale,scale,scale)}
+  g.globalAlpha=1;
+ }
+ $('landLegend').hidden=!liveAccess||!layers[10].checked;
  if(liveAccess&&selectedBlock){
   g.strokeStyle='#fff7dc';g.lineWidth=1;
   g.strokeRect(x0+selectedBlock[0]*unit,y0+selectedBlock[1]*unit,unit,unit);
@@ -743,6 +768,13 @@ function details(){
     +(ground.lava?' · 岩浆':ground.water?' · 水面':' · 陆地'));
    if(ground.material)lines.push('地表方块 '+ground.material);
    if(ground.waterDepth!=null)lines.push('水深 '+ground.waterDepth+' 方块 · '+(ground.waterDepth<=5?'浅海':ground.waterDepth<=10?'近海':'深海'));
+   const land=point.land;
+   if(land){
+    lines.push('普通土地 '+landLabels[land.classification]+' · '+(landReasons[land.reason]||land.reason));
+    lines.push('分析来源 '+({OBSERVED:'实景地面',SEED:'种子 4×4 估算',UNKNOWN:'未知'}[land.source])+' · 完整度 '+Math.round(land.completeness*100)+'%');
+    if(land.grade!=null)lines.push('宏观坡度 '+land.grade.toFixed(3)+' · 粗糙度 '+land.roughness.toFixed(2)+' · 局部高差 '+land.localRelief.toFixed(1));
+    if(land.meanY!=null)lines.push('裸地 Y '+land.minY+'～'+land.maxY+' · 平均 '+land.meanY.toFixed(1)+' · 开发成本 '+(land.cost?.toFixed(2)||'—'));
+   }
    if(point.connectedWaterCells>0)lines.push('本区块相连水面 '+point.connectedWaterCells+' / 16 子格');
   }else lines.push('地表等待采样');
  }
@@ -1318,6 +1350,7 @@ function terrainViewport(){
 async function pollTerrainViewport(){
  if(liveConnected&&current){
   const viewport=layers[6].checked&&w&&h?terrainViewport():null;
+  if(Date.now()-landPollAt>1000){landPollAt=Date.now();await pollLand();}
   try{
    if(viewport){
     trimAtlasTiles(viewport);
@@ -1337,6 +1370,23 @@ async function pollTerrainViewport(){
   }
  }
  setTimeout(pollTerrainViewport,350);
+}
+
+async function pollLand(){
+ const wide=layers[10].checked;
+ const width=wide?Math.min(32,Math.max(1,Math.ceil(w/scale)+2)):1;
+ const depth=wide?Math.min(32,Math.max(1,Math.ceil(h/scale)+2)):1;
+ const x=Math.floor(cx-width/2),z=Math.floor(cz-depth/2);
+ try{
+  const data=await request('/api/map/land?x='+x+'&z='+z+'&w='+width+'&h='+depth+'&step=1');
+  landOverlay=data.cells;
+  const signature=JSON.stringify(data.thresholds),form=$('landSettings');
+  if(signature!==landSignature){for(const [key,value] of Object.entries(data.thresholds))form.elements[key].value=value;landSignature=signature}
+  for(const field of form.elements)field.disabled=!offlineState?.editable||actionPending||!liveConnected;
+  const cache=data.cache,queue=data.queue;
+  $('landProgress').textContent='区块计算 '+cache.computations+' · 复用 '+cache.hits+' · 失效 '+cache.invalidations+' · 区域重算 '+cache.regionRebuild+' · 排队 '+queue.queued+' · 分析中 '+queue.inFlight;
+  if(wide){draw();refreshAtlasPoint()}
+ }catch(error){$('landProgress').textContent=error.message}
 }
 
 async function refreshAtlasPoint(){
@@ -1447,6 +1497,7 @@ async function connectOffline(){
   layers[5].parentElement.hidden=true;
   layers[7].parentElement.hidden=true;
   $('simSpeed').value='1';
+  $('landSettings').onsubmit=e=>{e.preventDefault();const values=Object.fromEntries([...new FormData(e.target)].map(([key,value])=>[key,Number(value)]));act({action:'landSettings',...values})};
   $('atlasSettings').onsubmit=e=>{
    e.preventDefault();
    const settings=Object.fromEntries([...new FormData(e.target)].map(([key,value])=>[key,Number(value)]));

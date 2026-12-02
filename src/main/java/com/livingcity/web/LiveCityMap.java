@@ -159,6 +159,17 @@ public final class LiveCityMap {
                         }
                         response = mapTerrain.point(x, z, step(query.group(3)));
                     }
+                    case "/api/map/land" -> {
+                        requireMethod(exchange, "GET");
+                        var fields = VIEW_QUERY.matcher(query(exchange));
+                        if (!fields.matches()) throw new HttpProblem(400, "土地范围无效。");
+                        int x = Integer.parseInt(fields.group(1)), z = Integer.parseInt(fields.group(2));
+                        int width = Integer.parseInt(fields.group(3)), depth = Integer.parseInt(fields.group(4));
+                        if (width < 1 || depth < 1 || width > 64 || depth > 64
+                                || Math.abs((long) x) + width > TerrainAtlas.WORLD_LIMIT
+                                || Math.abs((long) z) + depth > TerrainAtlas.WORLD_LIMIT) throw new HttpProblem(400, "土地范围超出边界。");
+                        response = mapTerrain.landView(x, z, width, depth);
+                    }
                     case "/api/map/tile" -> {
                         requireMethod(exchange, "GET");
                         var query = TILE_QUERY.matcher(query(exchange));
@@ -286,6 +297,19 @@ public final class LiveCityMap {
                 } catch (RuntimeException invalid) {
                     throw new HttpProblem(400, "地图设置超出范围，种子线程须小于或等于地图总线程。");
                 }
+            }
+            case "landSettings" -> {
+                try {
+                    var value = new citysim.LandSuitability.Settings(command.get("maxWaterFraction").getAsDouble(),
+                            integer(command, "maxHeightAboveSea"), command.get("maxGrade").getAsDouble(),
+                            command.get("maxRoughness").getAsDouble(), command.get("maxLocalRelief").getAsDouble(),
+                            integer(command, "maxEdgeDifference"), command.get("minCompleteness").getAsDouble());
+                    if (value.maxHeightAboveSea() > 1024 || value.maxGrade() > 16 || value.maxRoughness() > 128
+                            || value.maxLocalRelief() > 128 || value.maxEdgeDifference() > 128) throw new IllegalArgumentException();
+                    var registry = CityRegistry.get(game);
+                    registry.rules().setLand(value);
+                    registry.markDirty();
+                } catch (RuntimeException invalid) { throw new HttpProblem(400, "土地筛选阈值超出范围。"); }
             }
             case "mapImport" -> {
                 if (!mapTerrain.startImport(player().getChunkPos())) throw new HttpProblem(409, "旧档补绘正在进行。");

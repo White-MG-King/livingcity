@@ -5,6 +5,10 @@ import com.livingcity.data.CityData;
 import com.livingcity.data.CityMapSnapshot;
 import com.livingcity.data.CityRegistry;
 import com.livingcity.data.CityRules.MapSettings;
+import citysim.LandSuitability;
+import citysim.DevelopmentRegion;
+import citysim.TerrainWorkQueue;
+import citysim.TerrainWorkQueue.Priority;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
@@ -48,7 +52,12 @@ public final class CityMapTerrain {
 
     record TileInfo(int x, int z, int step, String version) {}
     record View(List<TileInfo> tiles, int requested, Status status) {}
-    record Point(CityMapSnapshot.Tile ground, String source, int step, int connectedWaterCells) {}
+    record Point(CityMapSnapshot.Tile ground, String source, int step, int connectedWaterCells, LandCell land) {}
+    record LandCell(int x, int z, String classification, String reason, String source, String biome, long revision,
+                    Double grade, Double roughness, Double localRelief, Double meanY, Double minY, Double maxY,
+                    double completeness, double water, double lava, Double cost) {}
+    record LandView(List<LandCell> cells, ConstructionTerrainCache.Metrics cache, TerrainWorkQueue.Metrics queue,
+                    LandSuitability.Settings thresholds) {}
     record ImportState(boolean active, int scanned, int imported, int skipped, int painted, int paintPending, String stage) {}
     record Status(MapSettings settings, int maxWorkers, float mspt, int busy, boolean deferred,
                   boolean parallelSeed, int visibleReady, int visibleTotal, int borderLeft, ImportState history) {}
@@ -90,7 +99,22 @@ public final class CityMapTerrain {
     private final Map<Route, Navigation> seaRoutes = new ConcurrentHashMap<>();
     private final java.util.Queue<Route> toNavigate = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final Map<Long, CityMapSnapshot.Tile> seedCache = new LinkedHashMap<>(128, .75f, true);
-    private final LinkedHashMap<Long, TerrainAtlas.Observation> toSave = new LinkedHashMap<>();
+    private record Capture(TerrainAtlas.Observation observation, Long revision) {}
+    private final LinkedHashMap<Long, Capture> toSave = new LinkedHashMap<>();
+    private final Map<Long, Long> dirtyLand = new ConcurrentHashMap<>();
+    private final LinkedHashSet<Long> dirtyRequests = new LinkedHashSet<>();
+    private final Set<Long> saving = ConcurrentHashMap.newKeySet();
+    private long landChangeSequence;
+    private record LandRequest(int x, int z, int width, int depth) {}
+    private final TerrainWorkQueue<LandRequest, LandRequest> landWork = new TerrainWorkQueue<>();
+    private final java.util.Queue<TerrainWorkQueue.Token<LandRequest, LandRequest>> landCompleted =
+            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private volatile LandSuitability.Settings landSettings;
+    private volatile TerrainWorkQueue.Metrics landQueueStats = landWork.metrics();
+    private int precomputeCity, precomputeCell;
+    private boolean preferLand;
+    private int workTick = -1;
+    private long sharedDeadline;
     private final LinkedHashSet<Long> toSample = new LinkedHashSet<>();
     private final LinkedHashSet<Long> constructionSamples = new LinkedHashSet<>();
     private final LinkedHashSet<Long> toPrepare = new LinkedHashSet<>();
@@ -124,6 +148,8 @@ public final class CityMapTerrain {
         atlas = new TerrainAtlas(root.resolve("data/livingcity-map/overworld-v2"));
         regions = root.resolve("region");
         settings = registry.rules().map();
+        landSettings = registry.rules().land();
+        atlas.construction.configure(landSettings);
     }
 
     public static void register() {
@@ -173,14 +199,195 @@ public final class CityMapTerrain {
         return pixel == null ? service.seed(x >> 2, z >> 2, false) : pixel.tile();
     }
 
+    /** Main-thread query. A cache miss queues bounded work and remains unknown. */
+    public static LandSuitability.Evaluation developmentLand(ServerWorld world, int x, int z, Priority priority) {
+        if (world != world.getServer().getOverworld()) return null;
+        var service = get(world.getServer());
+        service.syncLandSettings();
+        if (service.dirtyLand.containsKey(ChunkPos.toLong(x, z))) {
+            service.requestLand(x, z, priority);
+            return null;
+        }
+        var result = service.atlas.construction.ready(x, z);
+        if (result == null) service.requestLand(x, z, priority);
+        return result;
+    }
+
+    public static boolean ordinaryPlot(ServerWorld world, int x, int z, int blocksWide, int blocksDeep) {
+        int left = Math.floorDiv(x, 16), top = Math.floorDiv(z, 16);
+        int width = Math.floorDiv(x + blocksWide - 1, 16) - left + 1;
+        int depth = Math.floorDiv(z + blocksDeep - 1, 16) - top + 1;
+        for (int dz = 0; dz < depth; dz++) for (int dx = 0; dx < width; dx++) {
+            var value = developmentLand(world, left + dx, top + dz, Priority.P0);
+            if (value == null || !value.ordinary()) return false;
+        }
+        if (width == 1 && depth == 1) return true;
+        var region = developmentRegion(world, left, top, width, depth, Priority.P0);
+        return region != null && region.fits(width, depth);
+    }
+
+    public static boolean rejectedPlot(ServerWorld world, int x, int z, int blocksWide, int blocksDeep) {
+        var service = get(world.getServer());
+        service.syncLandSettings();
+        for (int cz = z >> 4; cz <= (z + blocksDeep - 1) >> 4; cz++) {
+            for (int cx = x >> 4; cx <= (x + blocksWide - 1) >> 4; cx++) {
+                if (service.dirtyLand.containsKey(ChunkPos.toLong(cx, cz))) continue;
+                var value = service.atlas.construction.ready(cx, cz);
+                if (value != null && value.classification() != LandSuitability.Classification.UNKNOWN && !value.ordinary()) return true;
+            }
+        }
+        return false;
+    }
+
+    public static double developmentCost(ServerWorld world, int x, int z) {
+        var value = developmentLand(world, x, z, Priority.P1);
+        if (value == null || !value.ordinary()) return Double.POSITIVE_INFINITY;
+        int minX = Math.floorDiv(x, 8) * 8, minZ = Math.floorDiv(z, 8) * 8;
+        var area = developmentRegion(world, minX, minZ, 8, 8);
+        var region = area == null ? null : area.regionAt(new DevelopmentRegion.Cell(x, z));
+        return value.cost() - (region == null ? 0 : Math.log1p(region.area()) * .25);
+    }
+
+    public static DevelopmentRegion developmentRegion(ServerWorld world, int x, int z, int width, int depth) {
+        return developmentRegion(world, x, z, width, depth, Priority.P1);
+    }
+
+    private static DevelopmentRegion developmentRegion(ServerWorld world, int x, int z, int width, int depth, Priority priority) {
+        if (width < 1 || depth < 1 || width > 33 || depth > 33) throw new IllegalArgumentException("Use a bounded region");
+        var service = get(world.getServer());
+        var result = service.atlas.construction.readyRegion(x, z, width, depth, service.landSettings.maxEdgeDifference());
+        if (result == null) {
+            var request = new LandRequest(x, z, width, depth);
+            service.landWork.offer(request, request, priority);
+        }
+        return result;
+    }
+
+    /** Shares the current tick's available main-thread time with construction. */
+    public static long workDeadline(MinecraftServer server, int sliceMs) {
+        var service = get(server);
+        long now = System.nanoTime();
+        if (service.workTick != server.getTicks()) {
+            service.workTick = server.getTicks();
+            float mspt = server.getTickTime();
+            double available = Float.isFinite(mspt) ? Math.max(0, service.settings.guardMs() - mspt) : 0;
+            service.sharedDeadline = now + (long) (Math.min(4 + Math.max(1, service.settings.budgetMs()), available) * 1_000_000);
+        }
+        return Math.min(service.sharedDeadline, now + sliceMs * 1_000_000L);
+    }
+
+    private void requestLand(int x, int z, Priority priority) {
+        if (Math.abs((long) x) >= TerrainAtlas.WORLD_LIMIT || Math.abs((long) z) >= TerrainAtlas.WORLD_LIMIT) return;
+        var request = new LandRequest(x, z, 0, 0);
+        landWork.offer(request, request, priority);
+        long packed = ChunkPos.toLong(x, z);
+        var chunk = world.getChunkManager().getWorldChunk(x, z);
+        if (chunk != null && !registry.groundPreparation().isReady(chunk) && toPrepare.size() < SAMPLE_QUEUE_LIMIT) toPrepare.add(packed);
+        if (dirtyLand.containsKey(packed) && toSample.size() < SAMPLE_QUEUE_LIMIT) toSample.add(packed);
+    }
+
+    private void syncLandSettings() {
+        var thresholds = registry.rules().land();
+        if (!thresholds.equals(landSettings)) {
+            landSettings = thresholds;
+            atlas.construction.configure(thresholds);
+        }
+    }
+
+    private void refillDirty() {
+        for (int i = 0; i < 8 && !dirtyRequests.isEmpty(); i++) {
+            long key = first(dirtyRequests);
+            if (!dirtyLand.containsKey(key)) continue;
+            dirtyRequests.add(key);
+            if (toSample.size() < SAMPLE_QUEUE_LIMIT) toSample.add(key);
+        }
+    }
+
+    private void precomputeLand() {
+        var cities = List.copyOf(registry.cities());
+        if (cities.isEmpty()) return;
+        var city = cities.get(Math.floorMod(precomputeCity++, cities.size()));
+        if (!city.isFounded()) return;
+        var hall = city.townHallPos();
+        // Fixed local windows are shared by every consumer and do not grow with city age.
+        int radius = Math.min(8, settings.border());
+        int side = radius * 2 + 1;
+        for (int n = 0; n < 4; n++) {
+            int cell = Math.floorMod(precomputeCell++, side * side);
+            int x = (hall.getX() >> 4) - radius + cell % side;
+            int z = (hall.getZ() >> 4) - radius + cell / side;
+            if (atlas.construction.ready(x, z) == null) requestLand(x, z, Priority.P2);
+        }
+    }
+
+    private boolean dispatchLand(long deadline) {
+        if (System.nanoTime() >= deadline) return false;
+        var task = landWork.poll(mspt, settings.guardMs(), busy.get(), settings.workers());
+        if (task == null) return false;
+        var request = task.value();
+        var thresholds = landSettings;
+        var loaded = request.width() == 0 ? world.getChunkManager().getWorldChunk(request.x(), request.z()) : null;
+        boolean awaitingGround = loaded != null && !registry.groundPreparation().isReady(loaded);
+        if (request.width() == 0 && (awaitingGround || dirtyLand.containsKey(ChunkPos.toLong(request.x(), request.z())))) {
+            landWork.complete(task);
+            return false;
+        }
+        var token = request.width() == 0 ? atlas.construction.begin(request.x(), request.z()) : null;
+        if (request.width() == 0 && !parallelSeed && atlas.known(request.x(), request.z()) == null) {
+            for (int z = 0; z < 4 && System.nanoTime() < deadline; z++) {
+                for (int x = 0; x < 4 && System.nanoTime() < deadline; x++) seed(request.x() * 4 + x, request.z() * 4 + z, true);
+            }
+        }
+        submit(() -> {
+            try {
+                if (request.width() > 0) {
+                    atlas.construction.regions(request.x(), request.z(), request.width(), request.depth(), thresholds.maxEdgeDifference());
+                } else if (!awaitingGround && !dirtyLand.containsKey(ChunkPos.toLong(request.x(), request.z()))) {
+                    var observed = atlas.observation(request.x(), request.z());
+                    atlas.construction.analyze(token, observed,
+                            (x, z) -> seed(x, z, parallelSeed), generator.seaLevel(), thresholds);
+                }
+            } finally { landCompleted.add(task); }
+        });
+        return true;
+    }
+
+    private LandCell landCell(int x, int z) {
+        var value = atlas.construction.ready(x, z);
+        if (value == null) return new LandCell(x, z, "UNKNOWN", "INSUFFICIENT_COVERAGE", "UNKNOWN", "unknown", 0,
+                null, null, null, null, null, null, 0, 0, 0, null);
+        var p = value.profile();
+        return new LandCell(x, z, value.classification().name(), value.reason().name(), value.source().name(),
+                value.biome(), value.revision(), finite(p.grade()), finite(p.roughness()), finite(p.localRelief()),
+                finite(p.meanDryHeight()), finite(p.minDryHeight()), finite(p.maxDryHeight()),
+                p.validSamples() / 256.0, p.waterSamples() / 256.0, p.lavaSamples() / 256.0, finite(value.cost()));
+    }
+
+    private static Double finite(double value) { return Double.isFinite(value) ? value : null; }
+
+    /** Read-only debug view. Turning it on never schedules analysis. */
+    LandView landView(int x, int z, int width, int depth) {
+        if (width < 1 || depth < 1 || width > 64 || depth > 64) throw new IllegalArgumentException("Land view exceeds 64 chunks");
+        var cells = new ArrayList<LandCell>();
+        for (int dz = 0; dz < depth; dz++) for (int dx = 0; dx < width; dx++) cells.add(landCell(x + dx, z + dz));
+        return new LandView(cells, atlas.construction.metrics(), landQueueStats, landSettings);
+    }
+
     /** Capture the service on the server thread. The returned work reads immutable map
      * records and the same background-safe vanilla generator used by the map renderer. */
     public static java.util.concurrent.Callable<List<Long>> constructionPreflight(ServerWorld world, List<Long> candidates, boolean shore) {
         var snapshot = List.copyOf(candidates);
         if (world != world.getServer().getOverworld()) return () -> snapshot;
         var service = get(world.getServer());
+        service.syncLandSettings();
+        var awaiting = new java.util.HashSet<Long>();
+        for (long key : candidates) {
+            var chunk = world.getChunkManager().getWorldChunk(CityData.xOf(key), CityData.zOf(key));
+            if (chunk != null && !service.registry.groundPreparation().isReady(chunk)) awaiting.add(key);
+        }
         return () -> rankConstruction(service.atlas, snapshot, shore,
-                (x, z) -> service.seed(x, z, service.parallelSeed));
+                (x, z) -> service.seed(x, z, service.parallelSeed), service.generator.seaLevel(), service.landSettings,
+                key -> awaiting.contains(key) || service.dirtyLand.containsKey(ChunkPos.toLong(CityData.xOf(key), CityData.zOf(key))));
     }
 
     private record ConstructionScore(int surface, double slope) {}
@@ -188,17 +395,35 @@ public final class CityMapTerrain {
     static List<Long> rankConstruction(TerrainAtlas atlas, List<Long> candidates, boolean shore,
                                        java.util.function.BiFunction<Integer, Integer, CityMapSnapshot.Tile> seed)
             throws InterruptedException {
+        return rankConstruction(atlas, candidates, shore, seed, 63, LandSuitability.Settings.defaults(), key -> false);
+    }
+
+    static List<Long> rankConstruction(TerrainAtlas atlas, List<Long> candidates, boolean shore,
+                                       java.util.function.BiFunction<Integer, Integer, CityMapSnapshot.Tile> seed,
+                                       int seaLevel, LandSuitability.Settings thresholds,
+                                       java.util.function.LongPredicate unavailable) throws InterruptedException {
         var scores = new LinkedHashMap<Long, ConstructionScore>();
         for (long key : candidates) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             int x = CityData.xOf(key), z = CityData.zOf(key);
             int surface = 0;
             double slope = 0.5;
+            if (unavailable.test(key)) {
+                scores.put(key, new ConstructionScore(0, slope));
+                continue;
+            }
             try {
                 var observed = atlas.constructionTerrain(x, z);
+                if (!shore) {
+                    var token = atlas.construction.begin(x, z);
+                    var evaluation = atlas.construction.analyze(token, atlas.observation(x, z), seed, seaLevel, thresholds);
+                    if (evaluation != null && evaluation.classification() != LandSuitability.Classification.UNKNOWN
+                            && !evaluation.ordinary()) continue;
+                    if (evaluation != null && evaluation.ordinary()) slope = evaluation.cost();
+                }
                 if (observed != null) {
                     surface = !observed.dry() ? 100 : shore && observed.water() ? -20 : -5;
-                    slope = observed.slopeCost();
+                    if (shore) slope = observed.slopeCost();
                 } else {
                     var tile = seed.apply(x * 4 + 2, z * 4 + 2);
                     if (tile != null) surface = tile.lava() ? 100 : tile.water() ? 20 : 0;
@@ -213,7 +438,7 @@ public final class CityMapTerrain {
             scores.put(key, new ConstructionScore(surface, slope));
         }
         var order = Comparator.comparingInt(ConstructionScore::surface).thenComparingDouble(ConstructionScore::slope);
-        return candidates.stream().sorted(Comparator.comparing(scores::get, order)).toList();
+        return candidates.stream().filter(scores::containsKey).sorted(Comparator.comparing(scores::get, order)).toList();
     }
 
     public static void observeConstruction(ServerWorld world, List<Long> chunks) {
@@ -266,7 +491,13 @@ public final class CityMapTerrain {
 
     private void changed(long chunk) {
         registry.groundPreparation().invalidate(chunk);
-        if (nearby.contains(chunk)) toSample.add(chunk);
+        // Invalidate even when the bounded observation queue is already full.
+        if (!dirtyLand.containsKey(chunk)) atlas.construction.invalidate(ChunkPos.getPackedX(chunk), ChunkPos.getPackedZ(chunk));
+        if (dirtyLand.size() < SAMPLE_QUEUE_LIMIT || dirtyLand.containsKey(chunk)) {
+            dirtyLand.put(chunk, ++landChangeSequence);
+            dirtyRequests.add(chunk);
+            if (toSample.size() < SAMPLE_QUEUE_LIMIT) toSample.add(chunk);
+        }
     }
 
     void configure(MapSettings next) {
@@ -312,13 +543,13 @@ public final class CityMapTerrain {
         if (exact != null) {
             boolean nearbySource = playerChunks.stream().anyMatch(center ->
                     Math.abs(center.x - (x >> 4)) <= settings.radius() && Math.abs(center.z - (z >> 4)) <= settings.radius());
-            return new Point(exact.at(x, z), exact.live() && nearbySource ? "live" : "saved", 1, exact.waterAreaAt(x, z));
+            return new Point(exact.at(x, z), exact.live() && nearbySource ? "live" : "saved", 1, exact.waterAreaAt(x, z), landCell(x >> 4, z >> 4));
         }
         for (int layer = 1; layer <= Math.min(TerrainAtlas.MAX_STEP, step * 2); layer *= 2) {
             Key key = Key.at(x >> 4, z >> 4, layer);
             var raster = atlas.ready(key);
             var pixel = raster == null ? null : raster.pixel(key, x, z);
-            if (pixel != null) return new Point(pixel.tile(), pixel.observed() ? "saved" : "seed", layer, 0);
+            if (pixel != null) return new Point(pixel.tile(), pixel.observed() ? "saved" : "seed", layer, 0, landCell(x >> 4, z >> 4));
         }
         return null;
     }
@@ -343,16 +574,23 @@ public final class CityMapTerrain {
 
     private void tick(MinecraftServer server) {
         configure(registry.rules().map());
+        syncLandSettings();
+        for (var completed = landCompleted.poll(); completed != null; completed = landCompleted.poll()) landWork.complete(completed);
+        landQueueStats = landWork.metrics();
         mspt = server.getTickTime();
         deferred = mspt >= settings.guardMs() || !Float.isFinite(mspt);
         if (!Float.isFinite(mspt)) mspt = settings.guardMs();
         if (interest.expires <= System.nanoTime()) atlas.keepVisible(List.of());
-        if (closed || deferred) return;
-        long deadline = System.nanoTime() + (long) (Math.max(0, Math.min(settings.budgetMs(), settings.guardMs() - mspt)) * 1_000_000);
+        if (closed || deferred || settings.budgetMs() == 0 && !landWork.hasUrgent() && constructionSamples.isEmpty()) return;
+        long deadline = workDeadline(server, Math.max(1, settings.budgetMs()));
+        refillDirty();
         if (server.getTicks() % 10 == 0) {
             playerChunks = world.getPlayers().stream().map(player -> player.getChunkPos()).distinct().toList();
             if (!surveyCenters.equals(playerChunks) || server.getTicks() % 40 == 0) requestNearby();
-            queueBorder();
+            if (settings.budgetMs() > 0 && mspt < settings.guardMs() * .9) {
+                queueBorder();
+                precomputeLand();
+            }
         }
         captureNearby(deadline);
         var border = newBorder.getAndSet(null);
@@ -387,32 +625,45 @@ public final class CityMapTerrain {
             }
         }
         nearby = requested;
-        toSample.retainAll(nearby);
+        toSample.removeIf(key -> !nearby.contains(key) && !dirtyLand.containsKey(key));
         toSample.addAll(constructionSamples);
-        toPrepare.retainAll(nearby);
         toSample.addAll(nearby);
     }
 
     private void captureNearby(long deadline) {
+        // Advancing one stable preparation first prevents a stream of map captures starving it.
+        if (System.nanoTime() < deadline && !toPrepare.isEmpty()) {
+            long key = toPrepare.iterator().next();
+            var pos = new ChunkPos(key);
+            var chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
+            if (chunk == null) toPrepare.remove(key);
+            else if (registry.groundPreparation().advance(chunk, Math.min(deadline, System.nanoTime() + 300_000))) {
+                toPrepare.remove(key);
+                if (toSample.size() < SAMPLE_QUEUE_LIMIT) toSample.add(key);
+            }
+        }
         for (int count = 0; count < 3 && System.nanoTime() < deadline && toSave.size() < SAVE_QUEUE_LIMIT && !toSample.isEmpty(); count++) {
             long key = first(toSample);
             var pos = new ChunkPos(key);
             var chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
             if (chunk == null) { constructionSamples.remove(key); continue; }
             var measured = CityMapSnapshot.terrain(chunk);
+            var ground = registry.groundPreparation().snapshot(chunk);
             constructionSamples.remove(key);
             var known = atlas.known(pos.x, pos.z);
-            if (known == null || !known.tiles().equals(measured)) {
-                toSave.put(key, new TerrainAtlas.Observation(pos.x, pos.z, world.getTime(), true, measured));
-            }
-            if (toPrepare.size() < SAMPLE_QUEUE_LIMIT && nearCity(pos.x, pos.z)) toPrepare.add(key);
+            if (shouldCapture(known, measured, ground, dirtyLand.containsKey(key), saving.contains(key))) {
+                toSave.put(key, new Capture(new TerrainAtlas.Observation(pos.x, pos.z, world.getTime(), true, measured, List.of(), ground), dirtyLand.get(key)));
+            } else if (!ground.isEmpty()) dirtyLand.remove(key);
+            if (ground.isEmpty() && toPrepare.size() < SAMPLE_QUEUE_LIMIT
+                    && (nearCity(pos.x, pos.z) || dirtyLand.containsKey(key))) toPrepare.add(key);
         }
-        if (System.nanoTime() < deadline && !toPrepare.isEmpty()) {
-            long key = toPrepare.iterator().next();
-            var pos = new ChunkPos(key);
-            var chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
-            if (chunk == null || registry.groundPreparation().advance(chunk, deadline)) toPrepare.remove(key);
-        }
+    }
+
+    static boolean shouldCapture(TerrainAtlas.Observation known, List<CityMapSnapshot.Tile> measured,
+                                 List<CityMapSnapshot.Tile> ground, boolean dirty, boolean saving) {
+        // A matching older atlas image cannot cancel a newer edit that has yet to be saved.
+        return dirty || saving || known == null || !known.tiles().equals(measured)
+                || !ground.isEmpty() && !ground.equals(known.ground());
     }
 
     private boolean nearCity(int x, int z) {
@@ -456,12 +707,26 @@ public final class CityMapTerrain {
 
     private void dispatch(long deadline) {
         for (int attempts = 0; attempts < settings.workers() && busy.get() < settings.workers(); attempts++) {
-            if (!toSave.isEmpty()) {
-                long key = toSave.keySet().iterator().next();
-                var sample = toSave.remove(key);
-                submit(() -> saveObservation(sample));
+            if (preferLand && dispatchLand(deadline)) {
+                preferLand = false;
                 continue;
             }
+            var writable = toSave.keySet().stream().filter(key -> !saving.contains(key)).findFirst();
+            if (writable.isPresent()) {
+                long key = writable.get();
+                var sample = toSave.remove(key);
+                saving.add(key);
+                preferLand = true;
+                submit(() -> {
+                    try {
+                        saveObservation(sample.observation());
+                        if (!sample.observation().ground().isEmpty() && sample.revision() != null) dirtyLand.remove(key, sample.revision());
+                    } finally { saving.remove(key); }
+                });
+                continue;
+            }
+            if (dispatchLand(deadline)) continue;
+            if (mspt >= settings.guardMs() * .9 || settings.budgetMs() == 0) break;
             var navigation = toNavigate.poll();
             if (navigation != null) {
                 int revision = surfaceRevision.get();
@@ -597,11 +862,15 @@ public final class CityMapTerrain {
     private void close() {
         closed = true;
         cancelImport();
-        for (var sample : toSave.values()) submit(() -> atlas.put(sample));
+        var remaining = List.copyOf(toSave.values());
         toSave.clear();
         workers.shutdown();
         try {
-            if (!workers.awaitTermination(2500, TimeUnit.MILLISECONDS)) workers.shutdownNow();
+            if (workers.awaitTermination(2500, TimeUnit.MILLISECONDS)) {
+                for (var sample : remaining) atlas.put(sample.observation());
+            } else workers.shutdownNow();
+        } catch (IOException unavailableCache) {
+            LivingCityMod.LOGGER.warn("LivingCity map cache could not finish saving", unavailableCache);
         } catch (InterruptedException interrupted) {
             workers.shutdownNow();
             Thread.currentThread().interrupt();

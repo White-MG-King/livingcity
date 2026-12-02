@@ -28,6 +28,7 @@ public final class TerrainAtlasTest {
         testInterruptedRefresh();
         testConstructionRanking();
         testConstructionCacheBound();
+        testLandRefresh();
         var origin = new citysim.SeaLanes.Cell(0, 0);
         var goal = new citysim.SeaLanes.Cell(3, 0);
         var route = citysim.SeaLanes.findRoute(origin, goal, 8, cell -> cell.z() == 1 || cell.z() == 0 && cell.x() != 1);
@@ -49,7 +50,7 @@ public final class TerrainAtlasTest {
         var original = atlas.constructionTerrain(0, 0);
         try {
             require(CityMapTerrain.rankConstruction(atlas, candidates, false, (x, z) -> null)
-                    .equals(List.of(flat, steep, coast, unknown)), "Construction ordering ignored the observed slope");
+                    .equals(List.of(flat, unknown)), "Ordinary preflight accepted extreme terrain or lost its unknown survey fallback");
             require(CityMapTerrain.rankConstruction(atlas, candidates, true, (x, z) -> null).get(0) == coast,
                     "Construction ordering lost its port preference");
             require(atlas.constructionTerrain(0, 0) == original, "Warm preflight recomputed the terrain profile");
@@ -63,7 +64,7 @@ public final class TerrainAtlasTest {
             require(!atlas.put(constructionSurface(0, 1, 1, false)), "Older observation replaced current terrain");
             var reopened = new TerrainAtlas(directory);
             require(CityMapTerrain.rankConstruction(reopened, candidates, false, (x, z) -> null)
-                    .equals(List.of(steep, flat, coast, unknown)), "Disk lookup reused a superseded observation");
+                    .equals(List.of(steep, flat, unknown)), "Disk lookup reused a superseded observation");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new AssertionError("Construction ranking interrupted", interrupted);
@@ -89,6 +90,37 @@ public final class TerrainAtlasTest {
         var canopy = new TerrainAtlas.Observation(0, 0, 2, true,
                 java.util.Collections.nCopies(256, new Tile(90, "forest", false, "oak_leaves", false)));
         require(!cache.summary(canopy).profile().hasGrade(), "Canopy elevations supplied a terrain grade");
+    }
+
+    private static void testLandRefresh() throws IOException {
+        var path = Files.createTempDirectory("livingcity-land-refresh-");
+        var atlas = new TerrainAtlas(path);
+        var steep = constructionSurface(0, 1, 2, false);
+        atlas.put(steep);
+        atlas.construction.invalidate(0, 0);
+        try {
+            var candidates = List.of(CityData.xzKey(0, 0));
+            require(CityMapTerrain.rankConstruction(atlas, candidates, false, (x, z) -> null, 63,
+                    citysim.LandSuitability.Settings.defaults(), key -> true).equals(candidates),
+                    "Dirty terrain was excluded using its old observation");
+            require(atlas.construction.ready(0, 0) == null, "Preflight republished a dirty observation");
+        } catch (InterruptedException failure) { throw new AssertionError(failure); }
+        var ground = java.util.Collections.nCopies(256, new Tile(64, "forest", false, "grass_block", false));
+        var canopy = java.util.Collections.nCopies(256, new Tile(85, "forest", false, "oak_leaves", false));
+        var snapshot = new TerrainAtlas.Observation(0, 0, 2, true, canopy, List.of(), ground);
+        require(atlas.put(snapshot), "Ground snapshot did not replace a legacy observation");
+        var reopened = new TerrainAtlas(path);
+        var saved = reopened.observation(0, 0);
+        require(saved.ground().equals(ground) && saved.tiles().equals(canopy), "Ground and canopy did not survive disk reload");
+        require(reopened.construction.analyze(0, 0, saved, (x, z) -> null, 63,
+                citysim.LandSuitability.Settings.defaults()).ordinary(), "Forest ground was blocked by its tree canopy");
+        require(!CityMapTerrain.shouldCapture(saved, canopy, ground, false, false), "Unchanged clean surface was resaved");
+        require(CityMapTerrain.shouldCapture(saved, canopy, ground, true, false)
+                && CityMapTerrain.shouldCapture(saved, canopy, ground, false, true),
+                "Restoring ground during an in-flight save lost the final snapshot");
+        var json = new com.google.gson.Gson().toJson(new CityMapTerrain.LandCell(0, 0, "UNKNOWN", "INSUFFICIENT_COVERAGE",
+                "UNKNOWN", "unknown", 0, null, null, null, null, null, null, 0, 0, 0, null));
+        require(!json.contains("NaN") && !json.contains("Infinity"), "Unknown terrain broke the HTTP response");
     }
 
     private static TerrainAtlas.Observation constructionSurface(int chunkX, long tick, int grade, boolean water) {

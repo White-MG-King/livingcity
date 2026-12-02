@@ -1,13 +1,30 @@
 package com.livingcity.web;
 
+import citysim.DevelopmentRegion;
+import citysim.DevelopmentRegion.Cell;
+import citysim.LandSuitability;
+import citysim.LandSuitability.Evaluation;
+import citysim.LandSuitability.Settings;
+import citysim.LandSuitability.Source;
+import citysim.LandSuitability.Usage;
 import citysim.TerrainProfile;
+import com.livingcity.data.CityMapSnapshot.Tile;
 
 import java.lang.ref.WeakReference;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.BiFunction;
 
-/** Stores ranking hints for immutable atlas observations. */
-final class ConstructionTerrainCache {
+/** Stores ranking and development hints for a world's immutable terrain observations. */
+public final class ConstructionTerrainCache {
+    private static final int REGION_LIMIT = 32;
+    private static final int REGION_SIDE = DevelopmentRegion.MAX_SIDE;
     private static final Set<String> GROUND = Set.of(
             "grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol", "mycelium", "mud",
             "stone", "deepslate", "tuff", "granite", "andesite", "diorite", "calcite",
@@ -19,55 +36,330 @@ final class ConstructionTerrainCache {
         }
     }
 
-    private record Key(int x, int z) {}
-    private record Entry(WeakReference<TerrainAtlas.Observation> observation, Summary summary) {
-        boolean matches(TerrainAtlas.Observation candidate) {
-            return observation.get() == candidate;
+    record Metrics(long hits, long misses, long computations, long invalidations,
+                   long evictions, long regionsHit, long regionRebuild) {}
+
+    static final class Token {
+        private final Cell cell;
+        private final Entry entry;
+        private final long ticket;
+        private Token(Cell cell, Entry entry, long ticket) {
+            this.cell = cell;
+            this.entry = entry;
+            this.ticket = ticket;
         }
     }
 
-    private final int capacity;
-    private final LinkedHashMap<Key, Entry> summaries = new LinkedHashMap<>(16, .75f, true);
+    private static final class Entry {
+        WeakReference<TerrainAtlas.Observation> observation = new WeakReference<>(null);
+        Summary summary;
+        Analysis analysis;
+        long latestTicket;
+    }
 
-    ConstructionTerrainCache(int capacity) {
+    private record Analysis(WeakReference<TerrainAtlas.Observation> observation, boolean seeded,
+                            int seaLevel, CompletableFuture<Evaluation> result) {
+        boolean matches(TerrainAtlas.Observation candidate, int level) {
+            return seaLevel == level && (seeded ? candidate == null
+                    : candidate != null && observation.get() == candidate);
+        }
+    }
+
+    private record RegionKey(int x, int z, int width, int depth, int maxEdgeDifference) {
+        boolean containsWithHalo(Cell cell) {
+            return cell.x() >= (long) x - 1 && cell.x() <= (long) x + width
+                    && cell.z() >= (long) z - 1 && cell.z() <= (long) z + depth;
+        }
+    }
+
+    private final Object lock = new Object();
+    private final int capacity;
+    private final LinkedHashMap<Cell, Entry> chunks = new LinkedHashMap<>(16, .75f, true);
+    private final LinkedHashMap<RegionKey, CompletableFuture<DevelopmentRegion>> regions =
+            new LinkedHashMap<>(16, .75f, true);
+    private Settings settings = Settings.defaults();
+    private long revision, nextTicket;
+    private long hits, misses, computations, invalidations, evictions, regionsHit, regionRebuild;
+
+    public ConstructionTerrainCache(int capacity) {
         if (capacity < 1) throw new IllegalArgumentException("Capacity must be positive");
         this.capacity = capacity;
     }
 
+    Token begin(int x, int z) {
+        var cell = new Cell(x, z);
+        synchronized (lock) {
+            var entry = chunks.computeIfAbsent(cell, ignored -> new Entry());
+            if (chunks.size() > capacity) {
+                var iterator = chunks.keySet().iterator();
+                Cell evicted = iterator.next();
+                iterator.remove();
+                clearRegions(evicted);
+                evictions++;
+            }
+            return new Token(cell, entry, ++nextTicket);
+        }
+    }
+
+    public void configure(Settings next) {
+        Objects.requireNonNull(next);
+        synchronized (lock) {
+            if (settings.equals(next)) return;
+            settings = next;
+            invalidations += chunks.size();
+            chunks.clear();
+            regions.clear();
+        }
+    }
+
+    void invalidate(int x, int z) {
+        var cell = new Cell(x, z);
+        synchronized (lock) {
+            if (chunks.remove(cell) != null) invalidations++;
+            clearRegions(cell);
+        }
+    }
+
+    Evaluation ready(int x, int z) {
+        synchronized (lock) {
+            var entry = chunks.get(new Cell(x, z));
+            var evaluation = ready(entry);
+            if (evaluation == null) misses++;
+            else hits++;
+            return evaluation;
+        }
+    }
+
+    private static Evaluation ready(Entry entry) {
+        return entry == null || entry.analysis == null ? null : entry.analysis.result().getNow(null);
+    }
+
+    Metrics metrics() {
+        synchronized (lock) {
+            return new Metrics(hits, misses, computations, invalidations, evictions, regionsHit, regionRebuild);
+        }
+    }
+
     Summary summary(TerrainAtlas.Observation observation) {
-        var key = new Key(observation.x(), observation.z());
-        Entry previous;
-        synchronized (summaries) {
-            previous = summaries.get(key);
-            if (previous != null && previous.matches(observation)) return previous.summary();
+        var token = begin(observation.x(), observation.z());
+        Summary previous;
+        synchronized (lock) {
+            previous = token.entry.summary;
+            if (previous != null && token.entry.observation.get() == observation) return previous;
         }
 
         var summary = calculate(observation);
-        synchronized (summaries) {
-            var current = summaries.get(key);
-            if (current != null && current.matches(observation)) return current.summary();
-            // A different calculation won the race. Keep its entry and use our own result.
-            if (current != previous) return summary;
-            summaries.put(key, new Entry(new WeakReference<>(observation), summary));
-            if (summaries.size() > capacity) summaries.remove(summaries.keySet().iterator().next());
+        synchronized (lock) {
+            if (chunks.get(token.cell) != token.entry) return summary;
+            if (token.entry.observation.get() == observation && token.entry.summary != null) return token.entry.summary;
+            if (token.entry.summary == previous) remember(token.entry, observation, summary);
         }
         return summary;
     }
 
+    Evaluation analyze(int x, int z, TerrainAtlas.Observation observation, BiFunction<Integer, Integer, Tile> seed,
+                       int seaLevel, Settings requestedSettings) {
+        return analyze(begin(x, z), observation, seed, seaLevel, requestedSettings);
+    }
+
+    /** Offline adapters share the same bounded feature cache as the live map. */
+    public Evaluation estimate(int x, int z, BiFunction<Integer, Integer, Tile> seed, int seaLevel) {
+        var cached = ready(x, z);
+        return cached == null ? analyze(x, z, null, seed, seaLevel, settings) : cached;
+    }
+
+    Evaluation analyze(Token token, TerrainAtlas.Observation observation, BiFunction<Integer, Integer, Tile> seed,
+                       int seaLevel, Settings requestedSettings) {
+        if (observation != null && (observation.x() != token.cell.x() || observation.z() != token.cell.z())) {
+            throw new IllegalArgumentException("Observation belongs to a different chunk");
+        }
+        Analysis analysis;
+        Summary observedSummary = null;
+        long evaluationRevision = 0;
+        synchronized (lock) {
+            if (!valid(token, requestedSettings)) return null;
+            analysis = token.entry.analysis;
+            boolean matching = analysis != null && analysis.matches(observation, seaLevel);
+            if (!matching && token.ticket < token.entry.latestTicket) return null;
+            token.entry.latestTicket = Math.max(token.entry.latestTicket, token.ticket);
+            if (matching) {
+                hits++;
+            } else {
+                if (ready(token.entry) != null) clearRegions(token.cell);
+                analysis = new Analysis(new WeakReference<>(observation), observation == null, seaLevel,
+                        new CompletableFuture<>());
+                token.entry.analysis = analysis;
+                if (observation != null && token.entry.observation.get() == observation) {
+                    observedSummary = token.entry.summary;
+                }
+                evaluationRevision = ++revision;
+                misses++;
+                computations++;
+            }
+        }
+        if (evaluationRevision == 0) {
+            var result = analysis.result().join();
+            synchronized (lock) {
+                return valid(token, requestedSettings) && token.entry.analysis == analysis ? result : null;
+            }
+        }
+
+        try {
+            Evaluation evaluation;
+            if (observation == null) {
+                evaluation = seedEvaluation(token.cell, seed, seaLevel, requestedSettings, evaluationRevision);
+            } else {
+                if (observedSummary == null) observedSummary = calculate(observation);
+                evaluation = evaluate(observedSummary.profile(), Source.OBSERVED, ground(observation), seaLevel,
+                        requestedSettings, evaluationRevision);
+            }
+            synchronized (lock) {
+                if (!valid(token, requestedSettings) || token.entry.analysis != analysis) evaluation = null;
+                else if (evaluation != null) {
+                    if (observation != null) remember(token.entry, observation, observedSummary);
+                    clearRegions(token.cell);
+                } else {
+                    token.entry.analysis = null;
+                }
+                analysis.result().complete(evaluation);
+            }
+            return evaluation;
+        } catch (RuntimeException | Error failure) {
+            synchronized (lock) {
+                if (token.entry.analysis == analysis) token.entry.analysis = null;
+                analysis.result().completeExceptionally(failure);
+            }
+            throw failure;
+        }
+    }
+
+    private boolean valid(Token token, Settings expected) {
+        return settings.equals(expected) && chunks.get(token.cell) == token.entry;
+    }
+
+    DevelopmentRegion readyRegion(int minX, int minZ, int width, int depth, int maxEdgeDifference) {
+        var key = new RegionKey(minX, minZ, width, depth, maxEdgeDifference);
+        synchronized (lock) {
+            var job = regions.get(key);
+            var result = job == null ? null : job.getNow(null);
+            if (result != null) regionsHit++;
+            return result;
+        }
+    }
+
+    DevelopmentRegion regions(int minX, int minZ, int width, int depth, int maxEdgeDifference) {
+        if (width < 1 || width > REGION_SIDE || depth < 1 || depth > REGION_SIDE) {
+            throw new IllegalArgumentException("Region dimensions must be between 1 and " + REGION_SIDE);
+        }
+        var key = new RegionKey(minX, minZ, width, depth, maxEdgeDifference);
+        CompletableFuture<DevelopmentRegion> job;
+        Map<Cell, Evaluation> snapshot = null;
+        synchronized (lock) {
+            job = regions.get(key);
+            if (job != null) {
+                regionsHit++;
+            } else {
+                job = new CompletableFuture<>();
+                regions.put(key, job);
+                if (regions.size() > REGION_LIMIT) regions.remove(regions.keySet().iterator().next());
+                snapshot = new HashMap<>();
+                long fromX = Math.max(Integer.MIN_VALUE, (long) minX - 1);
+                long toX = Math.min(Integer.MAX_VALUE, (long) minX + width);
+                long fromZ = Math.max(Integer.MIN_VALUE, (long) minZ - 1);
+                long toZ = Math.min(Integer.MAX_VALUE, (long) minZ + depth);
+                for (long z = fromZ; z <= toZ; z++) {
+                    for (long x = fromX; x <= toX; x++) {
+                        var cell = new Cell((int) x, (int) z);
+                        var evaluation = ready(chunks.get(cell));
+                        if (evaluation != null) snapshot.put(cell, evaluation);
+                    }
+                }
+                regionRebuild++;
+            }
+        }
+        if (snapshot == null) {
+            var result = job.join();
+            synchronized (lock) {
+                return regions.get(key) == job ? result : null;
+            }
+        }
+        try {
+            var result = DevelopmentRegion.analyze(minX, minZ, width, depth, snapshot, maxEdgeDifference);
+            synchronized (lock) {
+                if (regions.get(key) != job) result = null;
+                job.complete(result);
+            }
+            return result;
+        } catch (RuntimeException | Error failure) {
+            synchronized (lock) {
+                if (regions.get(key) == job) regions.remove(key);
+                job.completeExceptionally(failure);
+            }
+            throw failure;
+        }
+    }
+
+    private void clearRegions(Cell cell) {
+        regions.keySet().removeIf(key -> key.containsWithHalo(cell));
+    }
+
+    private static void remember(Entry entry, TerrainAtlas.Observation observation, Summary summary) {
+        entry.observation = new WeakReference<>(observation);
+        entry.summary = summary;
+    }
+
+    private static List<Tile> ground(TerrainAtlas.Observation observation) {
+        return observation.ground().isEmpty() ? observation.tiles() : observation.ground();
+    }
+
     private static Summary calculate(TerrainAtlas.Observation observation) {
-        var tiles = observation.tiles();
+        var tiles = ground(observation);
         var profile = TerrainProfile.calculate((x, z) -> {
             int index = z * 16 + x;
-            if (index >= tiles.size()) return null;
-            var tile = tiles.get(index);
-            var surface = tile.lava() ? TerrainProfile.Surface.LAVA
-                    : tile.water() ? TerrainProfile.Surface.WATER
-                    : tile.material() != null && GROUND.contains(tile.material()) ? TerrainProfile.Surface.DRY
-                    : TerrainProfile.Surface.UNKNOWN;
-            return new TerrainProfile.Sample(tile.y(), surface);
+            return index >= tiles.size() ? null : sample(tiles.get(index), false);
         });
-        boolean dry = tiles.stream().anyMatch(tile -> !tile.water() && !tile.lava());
-        boolean water = tiles.stream().anyMatch(tile -> tile.water());
+        boolean dry = observation.tiles().stream().anyMatch(tile -> !tile.water() && !tile.lava());
+        boolean water = observation.tiles().stream().anyMatch(Tile::water);
         return new Summary(profile, dry, water);
+    }
+
+    private static TerrainProfile.Sample sample(Tile tile, boolean seeded) {
+        var surface = tile.lava() ? TerrainProfile.Surface.LAVA
+                : tile.water() ? TerrainProfile.Surface.WATER
+                : seeded || tile.material() != null && GROUND.contains(tile.material()) ? TerrainProfile.Surface.DRY
+                : TerrainProfile.Surface.UNKNOWN;
+        return new TerrainProfile.Sample(tile.y(), surface);
+    }
+
+    private static Evaluation seedEvaluation(Cell cell, BiFunction<Integer, Integer, Tile> seed,
+                                             int seaLevel, Settings settings, long revision) {
+        var tiles = new java.util.ArrayList<Tile>(16);
+        var samples = new TerrainProfile.Sample[16];
+        for (int z = 0; z < 4; z++) {
+            for (int x = 0; x < 4; x++) {
+                var tile = seed.apply(cell.x() * 4 + x, cell.z() * 4 + z);
+                if (tile == null) return null;
+                samples[z * 4 + x] = sample(tile, true);
+                tiles.add(tile);
+            }
+        }
+        var profile = TerrainProfile.calculate((x, z) -> samples[(z / 4) * 4 + x / 4]);
+        return evaluate(profile, Source.SEED, tiles, seaLevel, settings, revision);
+    }
+
+    private static Evaluation evaluate(TerrainProfile profile, Source source, List<Tile> tiles,
+                                       int seaLevel, Settings settings, long revision) {
+        var counts = new TreeMap<String, Integer>();
+        for (var tile : tiles) {
+            if (tile.biome() != null) counts.merge(tile.biome(), 1, Integer::sum);
+        }
+        String biome = "unknown";
+        int count = 0;
+        for (var entry : counts.entrySet()) {
+            if (entry.getValue() <= count) continue;
+            biome = entry.getKey();
+            count = entry.getValue();
+        }
+        return LandSuitability.evaluate(profile, source, biome, revision, seaLevel, Usage.ORDINARY, settings);
     }
 }

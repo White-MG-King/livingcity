@@ -52,10 +52,14 @@ final class TerrainAtlas {
             return new Key(Math.floorDiv(chunkX, CHUNKS * step), Math.floorDiv(chunkZ, CHUNKS * step), step);
         }
     }
-    record Observation(int x, int z, long tick, boolean live, List<Tile> tiles, List<Integer> waterRegions) {
+    record Observation(int x, int z, long tick, boolean live, List<Tile> tiles, List<Integer> waterRegions, List<Tile> ground) {
         Observation {
             tiles = List.copyOf(tiles);
             waterRegions = waterRegions == null ? List.of() : List.copyOf(waterRegions);
+            ground = ground == null ? List.of() : List.copyOf(ground);
+        }
+        Observation(int x, int z, long tick, boolean live, List<Tile> tiles, List<Integer> waterRegions) {
+            this(x, z, tick, live, tiles, waterRegions, List.of());
         }
         Observation(int x, int z, long tick, boolean live, List<Tile> tiles) {
             this(x, z, tick, live, tiles, List.of());
@@ -71,7 +75,7 @@ final class TerrainAtlas {
             for (int z = 0; z < 4; z++) {
                 for (int x = 0; x < 4; x++) if (at(x * 4 + 2, z * 4 + 2).water()) water |= 1 << (z * 4 + x);
             }
-            return new Observation(x, z, tick, live, tiles, SeaLanes.localWaterRegions(water));
+            return new Observation(x, z, tick, live, tiles, SeaLanes.localWaterRegions(water), ground);
         }
     }
     record Pixel(Tile tile, boolean observed) {}
@@ -88,7 +92,7 @@ final class TerrainAtlas {
     }
 
     private final Object io = new Object();
-    private final ConstructionTerrainCache construction = new ConstructionTerrainCache(512);
+    final ConstructionTerrainCache construction = new ConstructionTerrainCache(4096);
     private final Path directory;
     private final int imageCache;
     private final Map<Key, Raster> images = new LinkedHashMap<>(256, .75f, true);
@@ -134,7 +138,7 @@ final class TerrainAtlas {
         synchronized (io) {
             var old = observation(surface.x, surface.z);
             if (old != null && (surface.tick < old.tick || (!surface.live && old.live && surface.tick == old.tick)
-                    || old.tiles.equals(surface.tiles))) return false;
+                    || old.tiles.equals(surface.tiles) && old.ground.equals(surface.ground))) return false;
             // North and north-west samples also shade the tile immediately south/east of an edited chunk.
             for (Key key : affected(surface.x, surface.z)) {
                 RenderJob job = rendering.get(key);
@@ -145,6 +149,7 @@ final class TerrainAtlas {
             }
             write(surfacePath(surface.x, surface.z), surface);
             rememberObservation(surface.x, surface.z, surface);
+            construction.invalidate(surface.x, surface.z);
             return true;
         }
     }

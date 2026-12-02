@@ -17,7 +17,9 @@ public final class EconomyTest {
   var w=fixture();long total=money(w);w.market.advance(w);check(w.market.active.size()==1,"No land procurement");
   var v=w.market.active.values().iterator().next();check(v.carrier()==3&&v.mode().equals("land"),"Efficient third carrier not selected");
   check(money(w)==total&&w.towns.get(2).sim.city.transportDuty==2,"Escrow or carrier labor not conserved");
+  w.landSettings=new LandSuitability.Settings(.25,96,.7,2,5,4,.9);
   var saved=OfflineCheckpoint.write(w);var restored=OfflineCheckpoint.read(saved);check(restored.market.active.get(v.id()).equals(v),"Carrier or preparation lost in checkpoint");
+  check(restored.landSettings.equals(w.landSettings),"Land thresholds lost in checkpoint");
   w=restored;w.cycle=v.arrival();w.market.advance(w);
   check(w.market.active.isEmpty()&&w.towns.get(0).sim.city.stone==8&&w.towns.get(1).sim.city.stone==92&&money(w)==total,"Arrival lost goods or freight");
   check(w.towns.get(2).coins==OfflineMarket.INITIAL_COINS+v.freight()&&w.towns.get(2).sim.city.transportDuty==0,"Freight not paid exactly to carrier");

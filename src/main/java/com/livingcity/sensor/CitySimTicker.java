@@ -67,7 +67,7 @@ public final class CitySimTicker {
         }
         if (server.getTickTime() < registry.rules().map().guardMs()) {
             var world = server.getOverworld();
-            long deadline = System.nanoTime() + (long) (Math.min(4, registry.rules().map().guardMs() - server.getTickTime()) * 1_000_000);
+            long deadline = com.livingcity.web.CityMapTerrain.workDeadline(server, 4);
             int remaining = registry.rules().construction() * 4;
             if (clock.speed() != 0) {
                 var city = server.getTicks() % 2 == 0 ? registry.construction().planningCity() : null;

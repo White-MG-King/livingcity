@@ -48,10 +48,15 @@ public final class CityFrontier {
     private record Candidate(long key, boolean inside, double score) {}
 
     public static OptionalLong bestClaim(Set<Long> perimeter, Set<Long> owned, long center, LongPredicate eligible) {
+        return bestClaim(perimeter, owned, center, eligible, ignored -> 0);
+    }
+
+    public static OptionalLong bestClaim(Set<Long> perimeter, Set<Long> owned, long center, LongPredicate eligible,
+                                         java.util.function.LongToDoubleFunction developmentCost) {
         long best = 0;
         double bestScore = Double.POSITIVE_INFINITY;
         for (long key : perimeter) {
-            double score = score(owned, center, key);
+            double score = score(owned, center, key) + developmentCost.applyAsDouble(key);
             if (score > bestScore || (score == bestScore && key >= best)) continue;
             if (!eligible.test(key)) continue;
             best = key;

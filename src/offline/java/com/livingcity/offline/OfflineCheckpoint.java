@@ -38,6 +38,7 @@ final class OfflineCheckpoint {
         root.putBoolean("imported", world.imported);
         root.putBoolean("unlimited", world.unlimited);
         root.putBoolean("timedExpansion", world.timedExpansion);
+        root.put("landSuitability", com.livingcity.data.CityRules.writeLand(world.landSettings));
         root.putInt("limit", world.limit);
         if (world.layer != null) root.putInt("layer", world.layer);
         root.putLongArray("samples", world.samples.keySet().stream().mapToLong(Long::longValue).toArray());
@@ -127,6 +128,7 @@ final class OfflineCheckpoint {
         require(world.cycle >= 0 && world.cycle < Long.MAX_VALUE / 2 && world.limit >= 32 && world.limit <= 512);
         world.unlimited = root.getBoolean("unlimited");
         world.timedExpansion = root.getBoolean("timedExpansion");
+        world.landSettings = com.livingcity.data.CityRules.readLand(root.getCompound("landSuitability"));
         for (long key : samples) {
             require(Math.abs((long) CityFrontier.x(key)) <= 1875000 && Math.abs((long) CityFrontier.z(key)) <= 1875000);
             world.sample(key);

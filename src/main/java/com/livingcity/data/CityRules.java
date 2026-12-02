@@ -21,6 +21,7 @@ public final class CityRules {
     private int construction = 192;
     private MapSettings map = MapSettings.defaults();
     private SurveySettings survey = SurveySettings.defaults();
+    private citysim.LandSuitability.Settings land = citysim.LandSuitability.Settings.defaults();
 
     public record SurveySettings(boolean enabled, int slots, int workers) {
         public static final int MAX_SLOTS = 4, MAX_WORKERS = 4, CHUNK_LIMIT = 128;
@@ -95,6 +96,8 @@ public final class CityRules {
     public void setMap(MapSettings settings) { map = settings; }
     public SurveySettings survey() { return survey; }
     public void setSurvey(SurveySettings settings) { survey = settings; }
+    public citysim.LandSuitability.Settings land() { return land; }
+    public void setLand(citysim.LandSuitability.Settings settings) { land = java.util.Objects.requireNonNull(settings); }
 
     public boolean mayExpand(int owned) { return unlimited || owned < territory; }
     public void toggleUnlimited() { unlimited = !unlimited; }
@@ -130,6 +133,7 @@ public final class CityRules {
         nbt.putInt("construction", construction);
         nbt.put("map", map.write());
         nbt.put("siteSurvey", survey.write());
+        nbt.put("landSuitability", writeLand(land));
         return nbt;
     }
 
@@ -143,5 +147,34 @@ public final class CityRules {
         if (nbt.contains("construction")) construction = Math.max(96, Math.min(288, nbt.getInt("construction")));
         map = MapSettings.read(nbt.getCompound("map"));
         survey = SurveySettings.read(nbt.getCompound("siteSurvey"));
+        land = readLand(nbt.getCompound("landSuitability"));
+    }
+
+    public static NbtCompound writeLand(citysim.LandSuitability.Settings land) {
+        var tag = new NbtCompound();
+        tag.putDouble("maxWaterFraction", land.maxWaterFraction());
+        tag.putInt("maxHeightAboveSea", land.maxHeightAboveSea());
+        tag.putDouble("maxGrade", land.maxGrade());
+        tag.putDouble("maxRoughness", land.maxRoughness());
+        tag.putDouble("maxLocalRelief", land.maxLocalRelief());
+        tag.putInt("maxEdgeDifference", land.maxEdgeDifference());
+        tag.putDouble("minCompleteness", land.minCompleteness());
+        return tag;
+    }
+
+    public static citysim.LandSuitability.Settings readLand(NbtCompound value) {
+        var defaults = citysim.LandSuitability.Settings.defaults();
+        if (!value.contains("maxWaterFraction", NbtElement.NUMBER_TYPE)
+                || !value.contains("maxHeightAboveSea", NbtElement.NUMBER_TYPE)
+                || !value.contains("maxGrade", NbtElement.NUMBER_TYPE)
+                || !value.contains("maxRoughness", NbtElement.NUMBER_TYPE)
+                || !value.contains("maxLocalRelief", NbtElement.NUMBER_TYPE)
+                || !value.contains("maxEdgeDifference", NbtElement.NUMBER_TYPE)) return defaults;
+        try {
+            return new citysim.LandSuitability.Settings(value.getDouble("maxWaterFraction"),
+                    value.getInt("maxHeightAboveSea"), value.getDouble("maxGrade"), value.getDouble("maxRoughness"),
+                    value.getDouble("maxLocalRelief"), value.getInt("maxEdgeDifference"),
+                    value.contains("minCompleteness", NbtElement.NUMBER_TYPE) ? value.getDouble("minCompleteness") : defaults.minCompleteness());
+        } catch (IllegalArgumentException invalid) { return defaults; }
     }
 }

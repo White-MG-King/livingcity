@@ -62,6 +62,7 @@ final class OfflineWorld implements WarSimulation.World {
     final boolean imported;
     final boolean demo;
     final Map<Long, Sample> samples = new LinkedHashMap<>();
+    private final com.livingcity.web.ConstructionTerrainCache land = new com.livingcity.web.ConstructionTerrainCache(4096);
     private final VanillaSeedSampler sampler;
     private final Map<Long, Town> owners = new HashMap<>();
     private final Map<Integer, Integer> capitals = new TreeMap<>();
@@ -78,6 +79,7 @@ final class OfflineWorld implements WarSimulation.World {
     long cycle;
     boolean unlimited;
     boolean timedExpansion = CityRules.DEFAULT_TIMED_EXPANSION;
+    citysim.LandSuitability.Settings landSettings = citysim.LandSuitability.Settings.defaults();
     int limit = CityFrontier.DEFAULT_LIMIT;
     Integer layer;
     List<Sample> displayed;
@@ -119,6 +121,7 @@ final class OfflineWorld implements WarSimulation.World {
         }
         unlimited = save.rules().getBoolean("unlimited");
         timedExpansion = CityRules.readTimedExpansion(save.rules());
+        landSettings = CityRules.readLand(save.rules().getCompound("landSuitability"));
         if (save.rules().contains("territory")) limit = Math.max(32, Math.min(512, save.rules().getInt("territory")));
         var root = save.registry();
         cycle = root.getInt("registryVersion") >= 5 ? root.getLong("worldCycle") : towns.get(0).sim.city.cycleCount;
@@ -485,7 +488,9 @@ final class OfflineWorld implements WarSimulation.World {
             if (entry.kind == BuildingKind.HOUSE) break;
         }
         if (waiting == null) return;
-        while (!town.lots.isEmpty() && samples.get(town.lots.peek()).water()) town.lots.remove();
+        while (!town.lots.isEmpty() && (samples.get(town.lots.peek()).water()
+                || waiting.kind != BuildingKind.MINE
+                && !developable(town.lots.peek()))) town.lots.remove();
         if (town.lots.isEmpty() && !timedExpansion) expand(town);
         if (town.lots.isEmpty()) return;
         long plot = town.lots.remove();
@@ -497,17 +502,35 @@ final class OfflineWorld implements WarSimulation.World {
 
     private void expand(Town town) {
         if ((!unlimited && town.chunks.size() >= limit) || town.mapFull) return;
-        List<Long> frontier = CityFrontier.candidates(town.chunks, town.center,
-                key -> owners.containsKey(key) || !samples.containsKey(key) || samples.get(key).water(), true);
+        var frontier = CityFrontier.bestClaim(town.exterior, town.chunks, town.center,
+                key -> !owners.containsKey(key) && developable(key), key -> {
+                    var value = landAt(key);
+                    return value == null ? Double.POSITIVE_INFINITY : value.cost();
+                });
         if (frontier.isEmpty()) {
             town.mapFull = true;
             return;
         }
-        long plot = frontier.get(0);
+        long plot = frontier.getAsLong();
         town.chunks.add(plot);
         town.indexExterior(plot);
         owners.put(plot, town);
         town.lots.add(plot);
+    }
+
+    private boolean developable(long key) {
+        var value = landAt(key);
+        return value != null && value.ordinary();
+    }
+
+    private citysim.LandSuitability.Evaluation landAt(long key) {
+        var sample = samples.get(key);
+        if (sample == null || sample.tiles().size() != 16) return null;
+        land.configure(landSettings);
+        return land.estimate(sample.x(), sample.z(), (x, z) -> {
+            var tile = sample.tile(x, z);
+            return new com.livingcity.data.CityMapSnapshot.Tile(tile.y(), tile.biome(), tile.water(), null, false);
+        }, 63);
     }
 
     private static Site siteOf(Cell tile) {
