@@ -23,6 +23,10 @@ public final class CityBlueprint {
             citysim.BuildingKind.HOUSE,"house_4bed_compact",citysim.BuildingKind.WELL,"well",citysim.BuildingKind.PLAZA,"chapel",
             citysim.BuildingKind.PORT,"port");
 
+    public static String developmentName(citysim.BuildingKind kind) {
+        return TYPES.getOrDefault(kind, "development_" + kind.name());
+    }
+
     public static List<Cell> cells(String name) {
         return design(name, BlockRotation.NONE).cells();
     }
@@ -52,6 +56,7 @@ public final class CityBlueprint {
     }
 
     private static Design read(String name) {
+        if (name.startsWith("development_")) return developmentPlaceholder(citysim.BuildingKind.valueOf(name.substring(12)));
         List<Cell> loaded = new ArrayList<>();
         BlockPos entrance = BlockPos.ORIGIN;
         int top = 0, width = 0, depth = 0, height = 0, floorY = 0;
@@ -101,6 +106,23 @@ public final class CityBlueprint {
             throw new IllegalStateException("Blueprint entrance must lie on the edge: " + name);
         }
         return new Design(List.copyOf(loaded), entrance, facing, width, depth, top, floorY);
+    }
+
+    private static Design developmentPlaceholder(citysim.BuildingKind kind) {
+        var definition = citysim.BuildingDefinitions.get(kind);
+        int width = definition.width(), depth = definition.depth();
+        int centre = width / 2;
+        var parts = new ArrayList<Cell>();
+        var floor = Blocks.OAK_PLANKS.getDefaultState();
+        var pillar = Blocks.OAK_LOG.getDefaultState();
+        for (int z = 0; z < depth; z++) for (int x = 0; x < width; x++) {
+            parts.add(new Cell(new BlockPos(x, 0, z), floor));
+            if ((x == 0 || x == width - 1) && (z == 0 || z == depth - 1)) {
+                parts.add(new Cell(new BlockPos(x, 1, z), pillar));
+                parts.add(new Cell(new BlockPos(x, 2, z), pillar));
+            }
+        }
+        return new Design(List.copyOf(parts), new BlockPos(centre, 0, depth - 1), Direction.SOUTH, width, depth, 2, 0);
     }
 
     private static BlockPos position(String coordinates) {

@@ -238,18 +238,31 @@ public final class LiveCityMap {
                         int width = number(fields, "w", 1), depth = number(fields, "h", 1);
                         if (width < 1 || depth < 1 || width > 64 || depth > 64 || Math.abs((long) x) + width > TerrainAtlas.WORLD_LIMIT
                                 || Math.abs((long) z) + depth > TerrainAtlas.WORLD_LIMIT) throw new IllegalArgumentException("调试范围过大");
+                        int planningCity = number(fields, "planningCity", 0);
+                        boolean statusOnly = "1".equals(fields.get("statusOnly"));
                         response = onServer(() -> {
                             var registry = CityRegistry.get(game);
+                            var grid = registry.gridPlanning();
+                            Map<String, Object> payload = new java.util.LinkedHashMap<>();
+                            var selected = registry.byId(planningCity);
+                            if (planningCity > 0 && selected != null && selected.isFounded()) {
+                                payload.put("planning", grid.status(planningCity));
+                                payload.put("development", registry.developmentStatus(planningCity));
+                                payload.put("planningGate", !CityData.get(game).clock().running() ? "城市时钟已暂停"
+                                        : game.getTickTime() >= registry.rules().map().guardMs() ? "TPS 守卫正在暂缓规划" : "");
+                            }
+                            if (statusOnly) return payload;
                             var spaces = com.livingcity.data.CityMapDebug.spaces(registry, x, z, width, depth);
                             var roads = registry.roadNetwork().view(x, z, width, depth);
-                            var grid = registry.gridPlanning();
                             var viewport = new citysim.SpatialIndex.Rect(x * 16, z * 16, width * 16, depth * 16);
                             var streets = grid.streets(viewport);
                             var ends = new java.util.LinkedHashSet<>(roads.ends());
                             ends.addAll(grid.ends(viewport, streets));
-                            return Map.of("regions", mapTerrain.cachedRegions(x, z, width, depth), "roads", roads.roads(),
+                            payload.putAll(Map.of(
+                                    "regions", mapTerrain.cachedRegions(x, z, width, depth), "roads", roads.roads(),
                                     "streets", streets, "blocks", grid.drawings(viewport),
-                                    "ends", ends, "spaces", spaces.items(), "spacesTruncated", spaces.truncated());
+                                    "ends", ends, "spaces", spaces.items(), "spacesTruncated", spaces.truncated()));
+                            return payload;
                         });
                     }
                     case "/api/map/tile" -> {
@@ -375,12 +388,23 @@ public final class LiveCityMap {
                 if(!ok)throw new HttpProblem(409,"已有工程进行中、建筑不存在或已到最高等级");
                 city.markDirty();
             }
-            case "roadPlan", "roadCancel", "roadUpgrade", "roadTrait" -> {
+            case "cancelDevelopment" -> {
+                var registry = CityRegistry.get(game);
+                if (!registry.cancelDevelopment(integer(command, "city"), integer(command, "id"), game.getOverworld().getTime()))
+                    throw new HttpProblem(409, "只有尚未开始实体施工的预约可以取消");
+            }
+            case "developmentPolicy" -> CityRegistry.get(game).configureDevelopment(integer(command, "city"),
+                    citysim.DevelopmentPolicy.valueOf(command.get("policy").getAsString()));
+            case "roadPlan", "roadCancel", "roadUpgrade", "roadTrait", "roadTestMode" -> {
                 var registry = CityRegistry.get(game);
                 var city = registry.byId(integer(command, "city"));
                 if (city == null || !city.isFounded()) throw new HttpProblem(400, "城市不存在");
                 var planning = registry.gridPlanning();
                 var world = game.getOverworld();
+                if (action.equals("roadTestMode")) {
+                    planning.setTestMode(city.id, command.get("enabled").getAsBoolean());
+                    break;
+                }
                 if (action.equals("roadTrait")) {
                     planning.configure(city.id, new citysim.RoadGrid.Trait(
                             citysim.RoadGrid.Style.valueOf(command.get("style").getAsString()), integer(command, "spacing"),

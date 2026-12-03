@@ -3,6 +3,7 @@ package com.livingcity.data;
 import citysim.LandSuitability;
 import citysim.RoadFaces;
 import citysim.RoadGrid;
+import citysim.RoadGrowth;
 import citysim.RoadNetwork;
 import citysim.RoadNetwork.Direction;
 import citysim.RoadNetwork.Point;
@@ -28,9 +29,9 @@ import java.util.Set;
 public final class CityGridPlanning {
     static final String ROAD = "grid-road";
     static final String BLOCK = "grid-block";
-    private static final int MAX_ROADS_PER_CITY = 512;
-    private static final int ANCHOR_LIMIT = 4;
-    private static final int MAX_CANDIDATES = 8;
+    private static final int SIDES_PER_BEARING = 2;
+    private static final int REVIEWS_PER_TICK = 4;
+    private static final int LINK_PROBES = 6;
     private static final int MAX_FREE_LOTS = 24;
     private static final int BLOCK_MARGIN = 72;
     private static final int MAX_ROADS_IN_VIEW = 1024;
@@ -45,23 +46,47 @@ public final class CityGridPlanning {
         }
     }
     public record BlockDrawing(long id, int city, List<Point> ring, List<Rect> interior, int area, String state) {}
-    public record BlockDetail(Block block, int surveyedLots, int occupiedLots, RoadGrid.Trait trait) {}
+    public record BlockDetail(Block block, int surveyedLots, int occupiedLots, RoadGrid.Trait trait,
+                              List<CityDevelopment.Drawing> development) {}
     public record Street(long id, int city, List<Point> points, int width, int reserveWidth, int travelWidth,
                          String level, String state, Rect paved, Rect redline) {}
     public record RoadDetail(Street road, RoadGrid.Section section, int capacity, List<Long> blocks, RoadGrid.Trait trait) {}
     record Settings(int city, RoadGrid.Trait trait) {}
-    record Save(long nextBlock, List<Long> roads, List<Block> blocks, List<Settings> settings) {}
-    private record Anchor(Point point, Direction direction, boolean legacy) {}
-    private record Review(RoadGrid.Draft draft, Map<Long, LandSuitability.Evaluation> terrain, double score) {}
-    private record CandidateId(Point point, Direction direction) {}
+    record Save(long nextBlock, List<Long> roads, List<Block> blocks, List<Settings> settings, List<Integer> testCities) {}
+    public record Status(int city, int roads, int blocks, boolean testMode, String result, String reason) {}
+    record Ground(long tick, int seaLevel, java.util.function.Predicate<Rect> inside,
+                  java.util.function.BiFunction<Integer, Integer, LandSuitability.Evaluation> sample) {}
+    private sealed interface Intent permits SideIntent, StartIntent {}
+    private record SideIntent(CityStreetFrontier.Side side) implements Intent {}
+    private record StartIntent(Point point, Direction direction, int span, int approach, boolean legacy,
+                               boolean sampleHeight, boolean first, boolean left) implements Intent {}
+    private static final class Search {
+        final java.util.ArrayDeque<Intent> intents;
+        final java.util.ArrayDeque<RoadGrowth.Patch> patches = new java.util.ArrayDeque<>();
+        RoadGrowth.Patch best;
+        double score;
+        String reason = "未找到可开发的街区边缘";
+        Search(List<Intent> intents) { this.intents = new java.util.ArrayDeque<>(intents); }
+        boolean finished() { return intents.isEmpty() && patches.isEmpty(); }
+    }
+    private record Review(String reason, Map<Long, LandSuitability.Evaluation> terrain, double score) {
+        Review(String reason) { this(reason, null, 0); }
+    }
     private record PendingBlocks(int city, Rect changed, long retryAt, int tries) {}
 
     private final CityRegistry registry;
     private final Map<Integer, RoadGrid.Trait> traits = new LinkedHashMap<>();
     private final Map<Integer, LinkedHashSet<Long>> roadsByCity = new HashMap<>();
     private final Map<Integer, LinkedHashSet<Long>> blocksByCity = new HashMap<>();
+    private final Map<Integer, java.util.NavigableSet<Long>> blockOrder = new HashMap<>();
+    private final Map<Integer, Long> blockAreas = new HashMap<>();
+    private final Map<Integer, CityStreetFrontier> frontiers = new HashMap<>();
     private final Map<Long, Block> blocks = new LinkedHashMap<>();
     private final Map<Integer, Long> retryAt = new HashMap<>();
+    private final Map<Integer, Search> searches = new HashMap<>();
+    private final Map<Integer, Integer> missedBatches = new HashMap<>();
+    private final Map<Integer, CityRoadNetwork.Result> lastResult = new HashMap<>();
+    private final Set<Integer> testCities = new LinkedHashSet<>();
     private final java.util.ArrayDeque<PendingBlocks> pendingBlocks = new java.util.ArrayDeque<>();
     private long nextBlock = 1;
 
@@ -71,8 +96,33 @@ public final class CityGridPlanning {
     public void configure(int city, RoadGrid.Trait trait) {
         if (registry.byId(city) == null) throw new IllegalArgumentException("未知城市");
         traits.put(city, java.util.Objects.requireNonNull(trait));
-        retryAt.remove(city);
+        resetSearch(city);
         registry.markDirty();
+    }
+
+    public boolean testMode(int city) { return testCities.contains(city); }
+
+    public void setTestMode(int city, boolean enabled) {
+        if (registry.byId(city) == null) throw new IllegalArgumentException("未知城市");
+        if (!(enabled ? testCities.add(city) : testCities.remove(city))) return;
+        resetSearch(city);
+        lastResult.remove(city);
+        registry.markDirty();
+    }
+
+    public Status status(int city) {
+        var last = lastResult.get(city);
+        return new Status(city, roads(city).size(), blocks(city).size(), testMode(city),
+                last == null ? "未运行" : last.accepted() ? "规划成功" : "暂未提交",
+                last == null ? "等待自动规划轮次" : last.reason());
+    }
+
+    private void resetSearch(int city) {
+        retryAt.remove(city);
+        searches.remove(city);
+        missedBatches.remove(city);
+        var frontier = frontiers.get(city);
+        if (frontier != null) frontier.preferCentre();
     }
 
     private RoadNetwork graph() { return registry.roadNetwork().graph(); }
@@ -89,134 +139,356 @@ public final class CityGridPlanning {
                 pendingBlocks.add(new PendingBlocks(pending.city(), pending.changed(), world.getTime() + 80, pending.tries() + 1));
             }
         }
-        if (world.getTime() < retryAt.getOrDefault(city.id, 0L) || System.nanoTime() >= deadline) return;
+        if (world.getTime() < retryAt.getOrDefault(city.id, 0L)) return;
         plan(world, city, deadline);
     }
 
     public CityRoadNetwork.Result plan(ServerWorld world, CityData city, long deadline) {
-        if (!city.isFounded() || city.land.hallMissing || world != world.getServer().getOverworld())
-            return reject("当前城市不能规划道路");
+        if (world != world.getServer().getOverworld()) return reject("当前维度不能规划道路");
+        return plan(city, new Ground(world.getTime(), world.getSeaLevel(), rect -> inside(world, rect),
+                (x, z) -> CityMapTerrain.developmentLand(world, x, z, Priority.P0)), deadline);
+    }
+
+    CityRoadNetwork.Result plan(CityData city, Ground ground, long deadline) {
+        var result = planCandidate(city, ground, deadline);
+        lastResult.put(city.id, result);
+        return result;
+    }
+
+    private CityRoadNetwork.Result planCandidate(CityData city, Ground ground, long deadline) {
+        if (!city.isFounded() || city.land.hallMissing) return defer(ground, city, 200, "市政厅尚未登记或缺失");
         var trait = trait(city.id);
-        if (trait.style() != RoadGrid.Style.ORTHOGONAL) return defer(world, city, 200, "该规划风格尚未实现");
-        if (roads(city.id).size() + 9 > MAX_ROADS_PER_CITY)
-            return defer(world, city, 1200, "城市规划路段达到上限");
+        if (trait.style() != RoadGrid.Style.ORTHOGONAL) return defer(ground, city, 200, "该规划风格尚未实现");
+        if (System.nanoTime() >= deadline) return defer(ground, city, 20, "本轮共享计算预算已用完");
 
         var ledger = city.harness().city;
         int missing = Math.max(0, ledger.population - ledger.totalBeds());
-        int wanted = Math.min(MAX_FREE_LOTS, Math.max((missing + 3) / 4,
-                ledger.activeProject != null && ledger.activeProject.targetId < 0 ? 1 : 0));
-        if (wanted == 0) return defer(world, city, 100, "当前没有新增土地需求");
-        int reserve = (wanted * trait.expansionReserve() + 199) / 200;
-        int needed = Math.min(MAX_FREE_LOTS, wanted + reserve);
-        int previous = 0;
-        for (long id : blocks(city.id)) {
-            if (System.nanoTime() >= deadline) return defer(world, city, 20, "等待规划预算");
-            previous += freeLots(blocks.get(id).interior(), needed - previous);
-            if (previous >= needed) return defer(world, city, 100, "已有足够待整备街区");
-        }
-
-        var cache = new HashMap<Long, LandSuitability.Evaluation>();
-        var options = anchors(world, city, cache);
-        Review best = null;
-        int checked = 0;
-        for (int spacing : new int[] { trait.spacing(), Math.max(24, trait.spacing() - 8) }) {
-            for (var anchor : options) {
-                if (checked++ >= MAX_CANDIDATES) break;
-                if (System.nanoTime() >= deadline) break;
-                var draft = RoadGrid.draft(anchor.point(), anchor.direction(), trait, spacing, anchor.legacy());
-                if (draft == null) continue;
-                var review = review(world, city, draft, trait, cache, deadline);
-                if (review != null && (best == null || review.score() > best.score())) best = review;
+        boolean newProject = ledger.activeProject != null && ledger.activeProject.targetId < 0;
+        int wanted = Math.min(MAX_FREE_LOTS, (missing + 3) / 4);
+        var demand = city.land.development.demand(city, ground.tick());
+        if (wanted == 0 && (newProject || demand.buildings() > 0
+                || testMode(city.id) && blocks(city.id).isEmpty())) wanted = 1;
+        if (wanted == 0) return defer(ground, city, 100, "当前没有新增土地需求");
+        // Outstanding ledger buildings require space even when their beds already count.
+        long neededArea = demand.squareMetres() * city.land.development.policy().reservePercent() / 100;
+        long availableArea = Math.max(0, blockAreas.getOrDefault(city.id, 0L) - city.land.development.usedArea());
+        boolean canFit = demand.buildings() == 0;
+        for (var block : blockBatch(city.id, 0)) {
+            int remaining = block.area() - city.land.development.used(block.id());
+            if (remaining >= (long) demand.minimumFrontage() * demand.minimumDepth()) {
+                canFit |= block.interior().stream().anyMatch(r -> Math.min(r.width(), r.depth()) >= demand.minimumFrontage()
+                        && Math.max(r.width(), r.depth()) >= demand.minimumDepth());
             }
         }
-        if (best == null) return defer(world, city, 80, "等待合适的连续地形、路口或空闲红线");
-        var terrain = best.terrain();
-        var accepted = reserveDistrict(city.id, best.draft(), lots -> summarize(lotTerrain(lots, terrain)));
-        retryAt.put(city.id, world.getTime() + (accepted.accepted() ? 160 : 80));
+        if (demand.buildings() > 0 && canFit && availableArea >= neededArea && !city.land.development.needsAlternativeLand())
+            return defer(ground, city, 40, "既有街区可承接空间需求");
+        int reserve = (wanted * trait.expansionReserve() + 199) / 200;
+        int forecastLimit = switch (city.land.development.policy()) { case COMPACT -> 4; case STANDARD -> 6; case EXPANSIVE -> 12; };
+        int needed = Math.min(forecastLimit, wanted + reserve);
+        int previous = 0;
+        for (var block : demand.buildings() > 0 ? List.<Block>of() : blockBatch(city.id, 0)) {
+            previous += freeLots(block.interior(), needed - previous);
+            if (previous >= needed) return defer(ground, city, 100, "已有足够待整备街区");
+        }
+        if (System.nanoTime() >= deadline) return defer(ground, city, 20, "本轮共享计算预算已用完");
+
+        return search(ground, city, trait, deadline);
+    }
+
+    private CityRoadNetwork.Result search(Ground ground, CityData city, RoadGrid.Trait trait, long deadline) {
+        var cache = new HashMap<Long, LandSuitability.Evaluation>();
+        int id = city.id;
+        var search = searches.computeIfAbsent(id, ignored -> new Search(intents(city, trait)));
+        for (int reviewed = 0; !search.finished() && reviewed < REVIEWS_PER_TICK && System.nanoTime() < deadline; reviewed++) {
+            if (search.patches.isEmpty()) {
+                search.patches.addAll(resolve(search.intents.remove(), ground, city, trait, cache, search));
+                if (search.patches.isEmpty()) continue;
+            }
+            var patch = search.patches.remove();
+            var candidate = review(ground, city, patch, trait, cache);
+            if (candidate.reason() != null) search.reason = candidate.reason();
+            else if (search.best == null || candidate.score() > search.score) {
+                search.best = patch;
+                search.score = candidate.score();
+            }
+        }
+        if (!search.finished() || System.nanoTime() >= deadline)
+            return defer(ground, city, 20, "正在比较局部街区边缘：" + search.reason);
+        searches.remove(id);
+        if (search.best == null) {
+            missedBatches.merge(id, 1, Integer::sum);
+            return defer(ground, city, 20, search.reason);
+        }
+        // Land, protection and competing reservations may have changed while the batch was running.
+        var chosen = search.best;
+        var review = review(ground, city, chosen, trait, cache);
+        if (review.reason() != null) return defer(ground, city, 20, review.reason());
+        var lots = chosen.land() == null ? List.<Rect>of() : List.of(chosen.land());
+        var accepted = reserve(city.id, chosen.added(), chosen.reused(), lots,
+                area -> summarize(lotTerrain(area, review.terrain())), formName(chosen.form()));
+        if (accepted.accepted()) {
+            missedBatches.remove(id);
+            var frontier = frontiers.get(id);
+            if (frontier != null) frontier.preferCentre();
+        } else missedBatches.merge(id, 1, Integer::sum);
+        retryAt.put(id, ground.tick() + (accepted.accepted() ? 80 : 20));
         return accepted;
     }
 
-    private List<Anchor> anchors(ServerWorld world, CityData city, Map<Long, LandSuitability.Evaluation> cache) {
+    private List<Intent> intents(CityData city, RoadGrid.Trait trait) {
+        var result = new ArrayList<Intent>();
         var hall = city.townHallPos();
-        var result = new LinkedHashMap<CandidateId, Anchor>();
-        var ids = List.copyOf(roads(city.id));
-        for (int i = ids.size() - 1, checks = 0; i >= 0 && result.size() < ANCHOR_LIMIT && checks < 48; i--, checks++) {
-            var edge = graph().segment(ids.get(i));
-            if (edge == null || edge.spec().reserveWidth() == 1) continue;
-            extend(result, edge, edge.from(), false);
-            extend(result, edge, edge.to(), false);
+        var frontier = frontiers.get(city.id);
+        if (frontier != null) {
+            var sides = frontier.batch(SIDES_PER_BEARING);
+            sides.stream().map(SideIntent::new).forEach(result::add);
+            if (!sides.isEmpty() && missedBatches.getOrDefault(city.id, 0) < 2) return result;
+            // Only a blocked edge search considers extending a trunk into more distant land.
+            for (var side : sides.stream().limit(4).toList()) {
+                var road = graph().segment(side.road());
+                if (road == null) continue;
+                for (var point : road.points()) {
+                    if (unusedDirection(city.id, point, RoadGrowth.move(point, side.outward(), 1))) {
+                        result.add(new StartIntent(point, side.outward(), trait.spacing(), 16, false, false, false, false));
+                    }
+                }
+            }
+            if (!result.isEmpty()) return result;
         }
-        if (!result.isEmpty()) return result.values().stream().limit(ANCHOR_LIMIT).toList();
         var around = new Rect(hall.getX() - 24, hall.getZ() - 24, 49, 49);
-        for (var edge : legacyIn(city.id, around, 96)) {
-            if (result.size() >= 2) break;
-            extend(result, edge, edge.from(), true);
-            extend(result, edge, edge.to(), true);
+        var initial = new java.util.EnumMap<Direction, StartIntent>(Direction.class);
+        for (var edge : legacyIn(city.id, around, 64)) {
+            for (long end : new long[]{edge.from(), edge.to()}) {
+                var point = graph().node(end).point();
+                for (var d : Direction.values()) {
+                    if (!unusedDirection(city.id, point, RoadGrowth.move(point, d, 1))) continue;
+                    initial.putIfAbsent(d, new StartIntent(point, d, trait.spacing(), 8, true, false, true, false));
+                }
+            }
+            if (initial.size() == Direction.values().length) break;
         }
-        for (var direction : Direction.values()) {
-            if (result.size() >= ANCHOR_LIMIT) break;
-            int x = hall.getX() + 9 * direction.dx, z = hall.getZ() + 9 * direction.dz;
-            var value = sample(world, x >> 4, z >> 4, cache);
-            if (value == null || !value.ordinary() || value.profile().waterSamples() != 0) continue;
-            var point = new Point(x, (int) Math.round(value.profile().meanDryHeight()), z);
-            result.putIfAbsent(new CandidateId(point, direction), new Anchor(point, direction, true));
+        result.addAll(initial.values());
+        int compact = Math.max(RoadGrowth.MIN_SIDE, trait.spacing() - 8);
+        for (var d : Direction.values()) {
+            var point = new Point(hall.getX() + 9 * d.dx, hall.getY(), hall.getZ() + 9 * d.dz);
+            result.add(new StartIntent(point, d, trait.spacing(), 8, true, true, true, false));
+            result.add(new StartIntent(point, d, compact, 8, true, true, true, true));
         }
-        return List.copyOf(result.values());
+        return result;
     }
 
-    private void extend(Map<CandidateId, Anchor> result, Segment edge, long end, boolean legacy) {
-        if (graph().atNode(end).size() != 1) return;
-        var point = graph().node(end).point();
-        var points = edge.points();
-        Point neighbor = end == edge.from() ? points.get(1) : points.get(points.size() - 2);
-        int dx = Integer.signum(point.x() - neighbor.x()), dz = Integer.signum(point.z() - neighbor.z());
-        for (var forward : Direction.values()) {
-            if (dx != forward.dx || dz != forward.dz) continue;
-            for (int turn : new int[]{0, 1, 3}) {
-                var direction = Direction.values()[(forward.ordinal() + turn) % 4];
-                result.putIfAbsent(new CandidateId(point, direction), new Anchor(point, direction, legacy));
+    private List<RoadGrowth.Patch> resolve(Intent intent, Ground ground, CityData city, RoadGrid.Trait trait,
+                                           Map<Long, LandSuitability.Evaluation> cache, Search search) {
+        var street = RoadGrid.growthStreet(trait, false);
+        if (intent instanceof StartIntent start) {
+            var point = start.point();
+            if (start.sampleHeight()) {
+                var value = sample(ground, point.x() >> 4, point.z() >> 4, cache);
+                String reason = terrainRejection(value);
+                if (reason != null) {
+                    search.reason = reason;
+                    return List.of();
+                }
+                point = new Point(point.x(), (int) Math.round(value.profile().meanDryHeight()), point.z());
+            }
+            var stem = start.legacy() ? RoadNetwork.Spec.basic() : RoadGrid.growthStreet(trait, true);
+            var patch = RoadGrowth.seed(point, start.direction(), start.span(), start.span(), start.approach(),
+                    start.first(), start.left(), street, stem);
+            return patch == null ? List.of() : List.of(patch);
+        }
+        var side = ((SideIntent) intent).side();
+        var border = graph().segment(side.road());
+        if (border == null || !blocks.containsKey(side.block())) return List.of();
+        var a = border.points().get(0);
+        var b = border.points().get(1);
+        var direction = side.outward();
+        var far = RoadGrowth.move(b, direction, RoadGrowth.MAX_SIDE);
+        var local = gridIn(city.id, expand(bounds(List.of(a, b, far)), 2));
+        var depths = new LinkedHashSet<Integer>();
+        var contacts = new HashMap<Integer, Integer>();
+        boolean northSouth = direction.dx == 0;
+        for (var segment : local) for (var point : segment.points()) {
+            if (point.y() != a.y()) continue;
+            int depth = (point.x() - a.x()) * direction.dx + (point.z() - a.z()) * direction.dz;
+            if (depth < RoadGrowth.MIN_SIDE || depth > RoadGrowth.MAX_SIDE) continue;
+            if ((northSouth ? point.x() == a.x() || point.x() == b.x() : point.z() == a.z() || point.z() == b.z()))
+                contacts.merge(depth, 1, Integer::sum);
+        }
+        contacts.entrySet().stream().sorted(Map.Entry.<Integer, Integer>comparingByValue().reversed()
+                .thenComparingInt(item -> Math.abs(trait.spacing() - item.getKey())).thenComparingInt(Map.Entry::getKey))
+                .limit(2).forEach(item -> depths.add(item.getKey()));
+        depths.add(trait.spacing());
+        if (contacts.isEmpty()) depths.add(Math.max(RoadGrowth.MIN_SIDE, trait.spacing() - 8));
+        var patches = new ArrayList<RoadGrowth.Patch>();
+        for (int depth : depths) {
+            var patch = RoadGrowth.rectangle(a, b, direction, depth, street, local);
+            if (patch != null) patches.add(patch);
+        }
+        // Look for one useful parallel-road shortcut using the same bounded local graph.
+        if (patches.stream().noneMatch(p -> p.form() == RoadGrowth.Form.INFILL)) {
+            var link = localLink(city.id, border, direction, street, local);
+            if (link != null) patches.add(link);
+        }
+        return patches;
+    }
+
+    private static String formName(RoadGrowth.Form form) {
+        return switch (form) {
+            case FIRST_BLOCK -> "首个街区";
+            case EDGE -> "共享边界扩张";
+            case INFILL -> "填补街区空缺";
+            case LINK -> "连接相邻道路";
+            case BACKBONE -> "骨干延伸并形成街区";
+        };
+    }
+
+    private RoadGrowth.Patch localLink(int city, Segment border, Direction outward, RoadNetwork.Spec street,
+                                       List<Segment> local) {
+        RoadGrowth.Patch best = null;
+        int probes = 0;
+        for (long endpoint : new long[]{border.from(), border.to()}) {
+            var a = graph().node(endpoint).point();
+            if (!unusedDirection(city, a, RoadGrowth.move(a, outward, 1))) continue;
+            var considered = new LinkedHashSet<Long>();
+            for (var road : local) {
+                if (road.id() == border.id() || road.points().size() != 2) continue;
+                for (long target : new long[]{road.from(), road.to()}) {
+                    var b = graph().node(target).point();
+                    int depth = (b.x() - a.x()) * outward.dx + (b.z() - a.z()) * outward.dz;
+                    if (depth < 12 || depth > RoadGrowth.MAX_SIDE || !b.equals(RoadGrowth.move(a, outward, depth))
+                            || !unusedDirection(city, b, a) || !considered.add(target)) continue;
+                    if (probes++ >= LINK_PROBES) return best;
+                    int detour = localDistance(endpoint, target, a);
+                    if (detour < depth + 12) continue;
+                    double saved = detour - depth;
+                    if (best == null || saved > best.linkSaving()) {
+                        best = new RoadGrowth.Patch(RoadGrowth.Form.LINK, List.of(new RoadGrid.Edge(a, b, street)),
+                                List.of(), null, saved);
+                    }
+                }
             }
         }
+        return best;
     }
 
-    private Review review(ServerWorld world, CityData city, RoadGrid.Draft draft, RoadGrid.Trait trait,
-                          Map<Long, LandSuitability.Evaluation> cache, long deadline) {
+    private record Walk(long node, int distance) {}
+
+    private int localDistance(long from, long to, Point centre) {
+        var queue = new java.util.PriorityQueue<Walk>(Comparator.comparingInt(Walk::distance));
+        var distance = new HashMap<Long, Integer>();
+        distance.put(from, 0);
+        queue.add(new Walk(from, 0));
+        for (int checked = 0; !queue.isEmpty() && checked < 64; checked++) {
+            var row = queue.remove();
+            if (row.distance() != distance.get(row.node())) continue;
+            if (row.node() == to) return row.distance();
+            for (var edge : graph().atNode(row.node())) {
+                if (edge.state() == RoadNetwork.State.CANCELLED || edge.points().size() != 2) continue;
+                long neighbor = edge.from() == row.node() ? edge.to() : edge.from();
+                var point = graph().node(neighbor).point();
+                if (point.y() != centre.y() || RoadGrowth.length(centre, point) > 128) continue;
+                int proposed = row.distance() + RoadGrowth.length(edge.points().get(0), edge.points().get(1));
+                if (proposed >= distance.getOrDefault(neighbor, Integer.MAX_VALUE)) continue;
+                distance.put(neighbor, proposed);
+                queue.add(new Walk(neighbor, proposed));
+            }
+        }
+        return -1;
+    }
+
+    private Review review(Ground ground, CityData city, RoadGrowth.Patch patch, RoadGrid.Trait trait,
+                          Map<Long, LandSuitability.Evaluation> cache) {
         var claims = new ArrayList<Claim>();
-        var grades = new LinkedHashMap<Long, LandSuitability.Evaluation>();
-        for (var edge : draft.edges()) {
-            if (System.nanoTime() >= deadline) return null;
-            var bounds = RoadGrid.redline(edge.a(), edge.b(), edge.spec().reserveWidth());
-            if (!inside(world, bounds)) return null;
-            if (!unusedDirection(city.id, edge.a(), edge.b()) || !unusedDirection(city.id, edge.b(), edge.a())) return null;
+        var footprints = new ArrayList<Rect>();
+        for (var reused : patch.reused()) {
+            if (!reused.equals(graph().segment(reused.id()))) return new Review("共享道路已经变更");
+        }
+        var lot = patch.land();
+        if (lot != null && (!ground.inside().test(lot) || localBlocks(city.id, lot).stream()
+                .anyMatch(block -> block.interior().stream().anyMatch(lot::intersects))
+                || spaces().query(lot).stream().anyMatch(hit -> hit.claim().role() == SpatialIndex.Role.ROAD)))
+            return new Review("候选街区与既有街区或走廊重叠");
+        for (var edge : patch.added()) {
+            var bounds = edge.footprint();
+            if (!ground.inside().test(bounds)) return new Review("红线超出世界边界");
+            if (!unusedDirection(city.id, edge.a(), edge.b()) || !unusedDirection(city.id, edge.b(), edge.a()))
+                return new Review("路口已有同向路段");
             for (var block : localBlocks(city.id, bounds)) {
-                if (block.interior().stream().anyMatch(bounds::intersects)) return null;
+                if (block.interior().stream().anyMatch(bounds::intersects)) return new Review("红线侵入现有街区");
             }
-            for (int z = bounds.z() >> 4; z <= bounds.maxZ() >> 4; z++) for (int x = bounds.x() >> 4; x <= bounds.maxX() >> 4; x++) {
-                if (!allowed(world, city, edge, x, z, cache, grades)) return null;
-            }
-            if (intersectsActiveGrading(bounds)) return null;
+            if (intersectsActiveGrading(bounds)) return new Review("红线与正在进行的地形整备冲突");
+            footprints.add(bounds);
             claims.add(claim(city.id, edge));
         }
-        if (!spaces().check(claims).available()) return null;
-        int free = 0;
-        for (var lot : draft.lots()) {
-            for (int z = lot.z() >> 4; z <= lot.maxZ() >> 4; z++) for (int x = lot.x() >> 4; x <= lot.maxX() >> 4; x++) {
-                if (!allowed(world, city, null, x, z, cache, grades)) return null;
+        if (!spaces().check(claims).available()) return new Review("红线与建筑、保护区或既有道路冲突");
+
+        var grades = new LinkedHashMap<Long, LandSuitability.Evaluation>();
+        String blocked = null;
+        boolean waiting = false;
+        // Prime every profile in this bounded candidate, then let the existing queue finish the work.
+        for (int i = 0; i < footprints.size() + (lot == null ? 0 : 1); i++) {
+            var edge = i < footprints.size() ? patch.added().get(i) : null;
+            var rect = edge != null ? footprints.get(i) : lot;
+            for (int z = rect.z() >> 4; z <= rect.maxZ() >> 4; z++) for (int x = rect.x() >> 4; x <= rect.maxX() >> 4; x++) {
+                var owner = registry.owner(x, z);
+                if (owner != null && owner != city) return new Review("候选范围进入其他城市领地");
+                var value = sample(ground, x, z, cache);
+                var reason = terrainRejection(value);
+                if (value == null || value.profile() == null || value.profile().unknownSamples() != 0) {
+                    waiting = true;
+                    continue;
+                }
+                if (reason != null) blocked = reason;
+                else if (!RoadGrid.allowedGround(value, edge, ground.seaLevel(), registry.rules().land()))
+                    blocked = "道路纵坡、局部高差或设计高程不符";
+                grades.put(CityData.xzKey(x, z), value);
             }
-            int available = freeLots(List.of(lot), MAX_FREE_LOTS);
-            if (available == 0) return null;
-            free += available;
         }
-        if (!continuous(grades, registry.rules().land().maxEdgeDifference())) return null;
+        if (blocked != null) return new Review(blocked);
+        if (waiting) return new Review("等待候选区块地形缓存");
+        if (!continuous(grades, registry.rules().land().maxEdgeDifference())) return new Review("区块边缘高差不连续");
+        int free = lot == null ? 0 : freeLots(List.of(lot), MAX_FREE_LOTS);
+        if (lot != null && free == 0) return new Review("街区内没有空闲地块");
+        long area = lot == null ? 0 : (long) lot.width() * lot.depth();
+        if (lot != null) {
+            var occupied = spaces().query(lot).stream().anyMatch(hit -> switch (hit.claim().role()) {
+                case BUILDING, PLAYER_PROTECTED -> true;
+                default -> false;
+            });
+            if (occupied) area = Math.min(area, free * 64L);
+        }
         var terrain = summarize(grades);
-        double gross = draft.lots().stream().mapToLong(r -> (long) r.width() * r.depth()).sum();
-        double footprint = draft.edges().stream().mapToLong(e -> {
-            var area = RoadGrid.redline(e.a(), e.b(), e.spec().reserveWidth());
-            return (long) area.width() * area.depth();
-        }).sum();
-        double score = free * (1 + trait.enclosure() / 100.0) + gross * trait.expansionReserve() / 50_000.0
-                - footprint * trait.compactness() / 100_000.0 - terrain.meanCost() * (1 + trait.terrainAdaptation() / 10.0);
-        return new Review(draft, Map.copyOf(grades), score);
+        double gradeWork = grades.values().stream().mapToDouble(value -> value.profile().localRelief()).average().orElse(0);
+        double share = patch.reused().stream().mapToInt(edge -> RoadGrowth.length(edge.points().get(0), edge.points().get(1))).sum();
+        var contacts = new LinkedHashSet<Point>();
+        double price = 0;
+        for (var edge : patch.added()) {
+            price += RoadGrowth.length(edge.a(), edge.b()) * (edge.spec().buildCost()
+                    + 8 * edge.spec().maintenanceCost() + edge.spec().reserveWidth() * 0.18);
+            if (graph().nodeAt(city.id, edge.a()) != null) contacts.add(edge.a());
+            if (graph().nodeAt(city.id, edge.b()) != null) contacts.add(edge.b());
+        }
+        var start = patch.added().isEmpty() ? patch.reused().get(0).points().get(0) : patch.added().get(0).a();
+        var hall = city.townHallPos();
+        double distance = lot == null ? Math.hypot(start.x() - hall.getX(), start.z() - hall.getZ())
+                : Math.hypot(lot.x() + lot.width() / 2.0 - hall.getX(), lot.z() + lot.depth() / 2.0 - hall.getZ());
+        var weights = city.land.development.policy().streetWeights();
+        double score = weights.area() * area / 1024.0 * (0.75 + trait.enclosure() / 200.0)
+                + weights.reuse() * share / 32.0
+                + weights.connectivity() * (Math.max(0, contacts.size() - 1) * 0.4 + patch.linkSaving() / 64.0)
+                - weights.roads() * price / Math.max(48, area == 0 ? 72 : area / 8.0)
+                - weights.earthwork() * (terrain.meanCost() + gradeWork * 0.25) * (0.5 + trait.terrainAdaptation() / 100.0)
+                - weights.distance() * distance / Math.max(24, trait.spacing()) * (0.5 + trait.compactness() / 100.0);
+        if (lot == null && score <= 0) return new Review("连接收益不足");
+        return new Review(null, grades, score);
+    }
+
+    private static String terrainRejection(LandSuitability.Evaluation value) {
+        if (value == null || value.profile() == null || value.profile().unknownSamples() != 0)
+            return "等待候选区块地形缓存";
+        if (value.profile().waterSamples() != 0 || value.profile().lavaSamples() != 0) return "候选地形含水域或岩浆";
+        if (!value.ordinary()) return "候选地形禁止普通开发（" + value.reason() + "）";
+        return null;
     }
 
     private boolean intersectsActiveGrading(Rect corridor) {
@@ -294,8 +566,17 @@ public final class CityGridPlanning {
     }
 
     private LandSuitability.Evaluation sample(ServerWorld world, int x, int z, Map<Long, LandSuitability.Evaluation> cache) {
+        return sample((cx, cz) -> CityMapTerrain.developmentLand(world, cx, cz, Priority.P1), x, z, cache);
+    }
+
+    private static LandSuitability.Evaluation sample(Ground ground, int x, int z, Map<Long, LandSuitability.Evaluation> cache) {
+        return sample(ground.sample(), x, z, cache);
+    }
+
+    private static LandSuitability.Evaluation sample(java.util.function.BiFunction<Integer, Integer, LandSuitability.Evaluation> source,
+                                                     int x, int z, Map<Long, LandSuitability.Evaluation> cache) {
         long chunk = CityData.xzKey(x, z);
-        if (!cache.containsKey(chunk)) cache.put(chunk, CityMapTerrain.developmentLand(world, x, z, Priority.P1));
+        if (!cache.containsKey(chunk)) cache.put(chunk, source.apply(x, z));
         return cache.get(chunk);
     }
 
@@ -304,34 +585,52 @@ public final class CityGridPlanning {
                 && world.getWorldBorder().contains(new BlockPos(rect.maxX(), 0, rect.maxZ()));
     }
 
-    CityRoadNetwork.Result reserveDistrict(int city, RoadGrid.Draft draft, Terrain terrain) {
-        return reserveDistrict(city, draft, ignored -> terrain);
-    }
-
-    private CityRoadNetwork.Result reserveDistrict(int city, RoadGrid.Draft draft, java.util.function.Function<List<Rect>, Terrain> terrain) {
-        if (draft.edges().isEmpty()) return reject("没有可预约路段");
-        var claims = draft.edges().stream().map(edge -> claim(city, edge)).toList();
-        var lease = registry.spaces().reserve(claims, registry.worldCycle() + 1);
-        if (lease == null) return reject("红线预约冲突");
-        if (!registry.spaces().commit(lease.id())) {
-            registry.spaces().cancel(lease.id());
-            return reject("红线提交冲突");
+    CityRoadNetwork.Result reserve(int city, List<RoadGrid.Edge> edges, List<Segment> reused, List<Rect> lots,
+                                          java.util.function.Function<List<Rect>, Terrain> terrain, String reason) {
+        if (!edges.isEmpty()) {
+            var claims = edges.stream().map(edge -> claim(city, edge)).toList();
+            var lease = registry.spaces().reserve(claims, registry.worldCycle() + 1);
+            if (lease == null) return reject("红线预约冲突");
+            if (!registry.spaces().commit(lease.id())) {
+                registry.spaces().cancel(lease.id());
+                return reject("红线提交冲突");
+            }
         }
         var added = new ArrayList<Segment>();
-        for (var edge : draft.edges()) {
+        for (var edge : edges) {
             var segment = graph().addOrthogonal(city, edge.a(), edge.b(), edge.spec());
             roadsByCity.computeIfAbsent(city, ignored -> new LinkedHashSet<>()).add(segment.id());
             roadByKey.put(roadKey(city, edge.a(), edge.b()), segment.id());
             added.add(segment);
         }
-        var faces = RoadFaces.detect(added);
-        if (faces.size() != draft.lots().size()) {
+        var local = new ArrayList<>(added);
+        local.addAll(reused);
+        var faces = lots.isEmpty() ? List.<RoadFaces.Face>of() : RoadFaces.detect(local);
+        if (faces.size() != lots.size()) {
             for (var edge : added) withdraw(edge);
             return reject("无法验证规划街区围合");
         }
-        for (var face : faces) install(city, face, terrain.apply(face.interior()), nextBlock++);
+        var verified = new ArrayList<RoadFaces.Face>();
+        for (var face : faces) {
+            var land = face.interior().stream().flatMap(rect -> lots.stream()
+                    .map(lot -> intersection(rect, lot)).filter(java.util.Objects::nonNull)).toList();
+            int area = land.stream().mapToInt(rect -> rect.width() * rect.depth()).sum();
+            if (area < RoadFaces.MIN_AREA) {
+                for (var edge : added) withdraw(edge);
+                return reject("经过地形验收的街区面积不足");
+            }
+            verified.add(new RoadFaces.Face(face.ring(), face.roads(), land, area));
+        }
+        for (var face : verified) install(city, face, terrain.apply(face.interior()), nextBlock++);
         registry.markDirty();
-        return new CityRoadNetwork.Result(true, added.get(0).id(), "正交路网已预约，街区待整备");
+        long id = added.isEmpty() ? reused.get(0).id() : added.get(0).id();
+        return new CityRoadNetwork.Result(true, id, reason + " · 红线已预约");
+    }
+
+    private static Rect intersection(Rect a, Rect b) {
+        if (!a.intersects(b)) return null;
+        int x = Math.max(a.x(), b.x()), z = Math.max(a.z(), b.z());
+        return new Rect(x, z, Math.min(a.maxX(), b.maxX()) - x + 1, Math.min(a.maxZ(), b.maxZ()) - z + 1);
     }
 
     private void install(int city, RoadFaces.Face face, Terrain terrain, long id) {
@@ -342,6 +641,17 @@ public final class CityGridPlanning {
         }
         blocks.put(id, block);
         blocksByCity.computeIfAbsent(city, ignored -> new LinkedHashSet<>()).add(id);
+        blockOrder.computeIfAbsent(city, ignored -> new java.util.TreeSet<>()).add(id);
+        blockAreas.merge(city, (long) block.area(), Long::sum);
+        indexFrontier(block);
+    }
+
+    private void indexFrontier(Block block) {
+        var city = registry.byId(block.city());
+        if (city == null || !city.isFounded()) return;
+        var hall = city.townHallPos();
+        frontiers.computeIfAbsent(block.city(), ignored -> new CityStreetFrontier())
+                .add(block, new Point(hall.getX(), hall.getY(), hall.getZ()), graph());
     }
 
     private void withdraw(Segment edge) {
@@ -368,14 +678,19 @@ public final class CityGridPlanning {
         var edge = graph().segment(id);
         Rect changed = redline(edge, edge.spec().reserveWidth());
         var affected = localBlocks(city, changed);
+        if (affected.stream().anyMatch(b -> registry.byId(city).land.development.used(b.id()) > 0))
+            return reject("道路服务于已预约地块，须先取消地块或保留现有通道");
         withdraw(edge);
         for (var block : affected) {
+            frontiers.get(city).remove(block, id);
             blocks.remove(block.id());
             blocksByCity.get(city).remove(block.id());
+            blockOrder.get(city).remove(block.id());
+            blockAreas.merge(city, -(long) block.area(), Long::sum);
             registry.spaces().release(blockKey(city, block.id()));
         }
         if (!affected.isEmpty() && rebuild(city, changed, affected, survey)) retry.accept(changed);
-        retryAt.remove(city);
+        resetSearch(city);
         registry.markDirty();
         return new CityRoadNetwork.Result(true, id, "道路红线已释放，相邻街区已更新");
     }
@@ -506,10 +821,58 @@ public final class CityGridPlanning {
         var block = blocks.get(id);
         if (block == null) return null;
         int plots = block.interior().stream().mapToInt(r -> (r.width() / 8) * (r.depth() / 8)).sum();
-        return new BlockDetail(block, plots, plots - freeLots(block.interior(), plots), trait(block.city()));
+        return new BlockDetail(block, plots, plots - freeLots(block.interior(), plots), trait(block.city()),
+                developmentDrawings(bounds(block.ring()), id));
     }
 
     public Block getBlock(long id) { return blocks.get(id); }
+
+    public long reservedLand(int city) { return blockAreas.getOrDefault(city, 0L); }
+
+    List<CityDevelopment.Drawing> developmentDrawings(Rect view, long block) {
+        var result = new ArrayList<CityDevelopment.Drawing>();
+        var seen = new LinkedHashSet<SpatialIndex.Key>();
+        for (var hit : spaces().query(view)) {
+            var key = hit.claim().key();
+            if (!key.purpose().equals("building") || !seen.add(key)) continue;
+            var city = registry.byId(key.city());
+            if (city == null) continue;
+            var site = city.land.development.site(Integer.parseInt(key.ref()));
+            if (site == null || block > 0 && site.block() != block) continue;
+            var row = city.land.development.drawing(city.id, site);
+            if (!row.state().equals("DELIVERED") && city.land.hasActiveConstruction() && city.land.development.site(site.id()) != null
+                    && city.land.constructionMatches(site.id()) && city.land.siteStatus().contains("暂停")) {
+                row = new CityDevelopment.Drawing(row.id(), row.city(), row.block(), row.rect(), row.grade(), row.zone(),
+                        "BLOCKED", row.cut(), row.fill(), row.earthwork(), city.land.siteStatus(), row.blueprint(), row.rotation());
+            }
+            result.add(row);
+            if (result.size() >= 256) break;
+        }
+        return List.copyOf(result);
+    }
+
+    List<Block> blockBatch(int city, int count) {
+        var ids = blockOrder.get(city);
+        if (ids == null || ids.isEmpty()) return List.of();
+        // Global block IDs avoid walking the complete city for each bounded local slice.
+        long first = ids.first(), last = ids.last();
+        long offset = Math.floorMod((long) count * CityDevelopment.BLOCK_BATCH, last - first + 1);
+        var rows = new ArrayList<Block>();
+        for (long id : ids.headSet(last - offset, true).descendingSet()) {
+            rows.add(blocks.get(id));
+            if (rows.size() >= CityDevelopment.BLOCK_BATCH) return rows;
+        }
+        for (long id : ids.tailSet(last - offset, false).descendingSet()) {
+            rows.add(blocks.get(id));
+            if (rows.size() >= CityDevelopment.BLOCK_BATCH) break;
+        }
+        return rows;
+    }
+
+    List<Street> frontage(Block block) {
+        return block.roads().stream().map(graph()::segment).filter(java.util.Objects::nonNull)
+                .map(CityGridPlanning::street).toList();
+    }
 
     private int freeLots(List<Rect> rects, int limit) {
         int available = 0;
@@ -572,8 +935,8 @@ public final class CityGridPlanning {
                 new Rect(p.x() - 31, p.z() - 31, 64, 64), p.y());
     }
 
-    private CityRoadNetwork.Result defer(ServerWorld world, CityData city, long ticks, String reason) {
-        retryAt.put(city.id, world.getTime() + ticks);
+    private CityRoadNetwork.Result defer(Ground ground, CityData city, long ticks, String reason) {
+        retryAt.put(city.id, ground.tick() + ticks);
         return reject(reason);
     }
 
@@ -581,12 +944,13 @@ public final class CityGridPlanning {
 
     Save snapshot() {
         return new Save(nextBlock, roadsByCity.values().stream().flatMap(Set::stream).sorted().toList(), List.copyOf(blocks.values()),
-                traits.entrySet().stream().map(e -> new Settings(e.getKey(), e.getValue())).toList());
+                traits.entrySet().stream().map(e -> new Settings(e.getKey(), e.getValue())).toList(), List.copyOf(testCities));
     }
 
     void restore(Save saved) {
         if (saved == null) return;
         nextBlock = saved.nextBlock();
+        testCities.addAll(saved.testCities());
         for (var settings : saved.settings()) traits.put(settings.city(), settings.trait());
         for (long id : saved.roads()) {
             var segment = graph().segment(id);
@@ -601,6 +965,9 @@ public final class CityGridPlanning {
                 throw new IllegalArgumentException("无效的城市街区");
             blocks.put(block.id(), block);
             blocksByCity.computeIfAbsent(block.city(), ignored -> new LinkedHashSet<>()).add(block.id());
+            blockOrder.computeIfAbsent(block.city(), ignored -> new java.util.TreeSet<>()).add(block.id());
+            blockAreas.merge(block.city(), (long) block.area(), Long::sum);
+            indexFrontier(block);
         }
     }
 }

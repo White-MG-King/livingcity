@@ -13,17 +13,25 @@ final class CityVirtualBuildingsTest {
         var changedRegistry = new CityRegistry();
         var changedLand = changedRegistry.found(new BlockPos(8, 64, 8));
         for (int x = 0; x < 3; x++) for (int z = 0; z < 3; z++) changedRegistry.claim(changedLand, x, z);
-        changedLand.harness().city.placeExisting(BuildingKind.HOUSE, 4);
-        var forecasts = new CityVirtualSites();
-        forecasts.update(changedLand, (x, z) -> null, plot -> true, plot -> false);
-        check(!forecasts.plots().isEmpty(), "test forecast did not acquire a plot");
-        var knownPlots = java.util.Map.copyOf(forecasts.plots());
-        forecasts.update(changedLand, (x, z) -> null, plot -> false, plot -> false);
-        check(forecasts.plots().equals(knownPlots), "missing cache data removed an existing forecast");
-        int unchangedBeds = changedLand.harness().city.totalBeds();
-        for (int i = 0; i < 10; i++) forecasts.update(changedLand, (x, z) -> null, plot -> false, plot -> true);
-        check(forecasts.plots().isEmpty() && changedLand.harness().city.totalBeds() == unchangedBeds,
-                "rejected terrain retained a forecast or changed logical capacity");
+        var home = changedLand.harness().city.placeExisting(BuildingKind.HOUSE, 4);
+        var savedWithForecast = changedRegistry.writeNbt(new NbtCompound());
+        var legacyForecasts = new NbtCompound();
+        var futurePlot = new CityPlot(20, 20, 7, 9);
+        legacyForecasts.put(Integer.toString(home.id), futurePlot.write());
+        savedWithForecast.getCompound("cities").getCompound(Integer.toString(changedLand.id))
+                .put("virtualSites", legacyForecasts);
+        var reloaded = CityRegistry.read(savedWithForecast);
+        var cityWithoutForecast = reloaded.byId(changedLand.id);
+        var loadedHome = cityWithoutForecast.harness().city.buildings.stream()
+                .filter(row -> row.id == home.id).findFirst().orElseThrow();
+        check(cityWithoutForecast.land.mapBuilding(cityWithoutForecast, loadedHome) == null
+                        && cityWithoutForecast.land.displayPlots(cityWithoutForecast).isEmpty(),
+                "A legacy virtual position appeared on the map without a road-connected reservation");
+        check(reloaded.spaces().index().query(CitySpaces.rect(futurePlot)).stream()
+                        .noneMatch(row -> row.claim().key().purpose().equals("virtual-site")),
+                "A legacy virtual footprint took up space");
+        check(cityWithoutForecast.harness().city.totalBeds() == changedLand.harness().city.totalBeds(),
+                "Removing preview locations changed ledger capacity");
         var registry = new CityRegistry();
         registry.rules().setSurvey(new CityRules.SurveySettings(false, 1, 1));
         int delivered = 0;
@@ -44,7 +52,7 @@ final class CityVirtualBuildingsTest {
             check(city.anchorCount() == 0 && ledger.totalBeds() >= 24, "housing still depends on world placement");
             check(ledger.coveredBy(BuildingKind.WELL) > 0, "virtual service building has no coverage");
             check(ledger.pendingBuildings() == 0 && city.land.pendingSync(city) >= 6, "capacity and sync queues remain coupled");
-            check(!city.land.mapVirtualPlots().isEmpty(), "funded homes absent from the map");
+            check(city.land.displayPlots(city).isEmpty(), "ordinary sites appeared without district planning");
             delivered += city.land.pendingSync(city);
         }
         check(delivered > 4, "global survey concurrency limited core delivery");
@@ -53,7 +61,7 @@ final class CityVirtualBuildingsTest {
         for (var city : registry.cities()) {
             var loaded = restored.byId(city.id);
             check(loaded.harness().city.totalBeds() == city.harness().city.totalBeds(), "virtual beds lost on reload");
-            check(loaded.land.mapVirtualPlots().equals(city.land.mapVirtualPlots()), "provisional footprints moved on reload");
+            check(loaded.land.displayPlots(loaded).isEmpty(), "reading the ledger displayed unassigned houses");
             check(loaded.land.pendingSync(loaded) == city.land.pendingSync(city), "sync queue lost on reload");
         }
 
@@ -102,6 +110,9 @@ final class CityVirtualBuildingsTest {
                 "virtual port cannot operate or charged incorrect materials");
         harbor.land.tickVirtual(harbor, map);
         check(economy.countActive(BuildingKind.PORT) == 1, "virtual port duplicated");
+        var dock = economy.buildings.stream().filter(row -> row.kind == BuildingKind.PORT).findFirst().orElseThrow();
+        check(harbor.land.mapBuilding(harbor, dock) != null && harbor.land.displayPlots(harbor).containsKey(dock.id),
+                "The reserved port site disappeared from the map");
         System.out.println("VIRTUAL BUILDINGS PASS: " + delivered + " completed buildings across 24 cities without a Minecraft world; services, map-only port, persistence, legacy migration and no double activation");
     }
 }

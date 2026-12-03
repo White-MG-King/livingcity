@@ -85,6 +85,17 @@ final class CityTerrain {
         return new Survey(plot, area, chunks, heights, trunkTops, surfaces, editable, baseY);
     }
 
+    static Survey atGrade(Survey survey, int grade, int limit) {
+        if (survey == null) return null;
+        for (int dz = 0; dz < survey.plot().depth(); dz++) for (int dx = 0; dx < survey.plot().width(); dx++) {
+            int x = survey.plot().x() + dx - survey.area().x();
+            int z = survey.plot().z() + dz - survey.area().z();
+            if (Math.abs(survey.heights()[z * survey.area().width() + x] - grade) > limit) return null;
+        }
+        return new Survey(survey.plot(), survey.area(), survey.chunks(), survey.heights(), survey.trunkTops(),
+                survey.surfaces(), survey.editable(), grade);
+    }
+
     static Plan plan(ServerWorld world, Survey survey, CityBlueprint.Design blueprint, List<BlockPos> road) {
         CityPlot plot = survey.plot(), area = survey.area();
         int base = survey.baseY(), size = survey.heights().length;

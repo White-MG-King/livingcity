@@ -85,9 +85,7 @@ public final class CityMapSnapshot {
                         entry.kind==citysim.BuildingKind.WAREHOUSE?54*entry.level:0,
                         citysim.BuildingDefinitions.exists(entry.kind)?citysim.BuildingDefinitions.get(entry.kind).defense()*entry.level:0));
         }
-        var allPlots = new java.util.LinkedHashMap<>(land.mapVirtualPlots());
-        allPlots.putAll(land.mapPlots());
-        List<Plot> plots = allPlots.entrySet().stream().map(entry -> {
+        List<Plot> plots = land.displayPlots(city).entrySet().stream().map(entry -> {
             var rect = entry.getValue();
             return new Plot(entry.getKey(), rect.x(), rect.z(), rect.width(), rect.depth());
         }).toList();

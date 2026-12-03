@@ -26,7 +26,189 @@ public final class CitySpacesTest {
         constructionProjectionIsNotDuplicated();
         roadNetworkSurvivesReload();
         gridPlansSurviveReload();
+        gridPlanningResumesAcrossColdTerrain();
+        developmentDemandAndSharedBoundary();
+        streetGrowthBuildsCompactMesh();
+        streetGrowthFollowsDryCorridor();
         System.out.println("CITY SPACES PASS: runtime anchor updates, stable claims, persisted leases, road graph and legacy projections");
+    }
+
+    private static void developmentDemandAndSharedBoundary() {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 64, 8));
+        var ledger = city.harness().city;
+        for (int i = 0; i < 80; i++) ledger.placeExisting(BuildingKind.HOUSE, 4);
+        ledger.population = ledger.totalBeds() - 1;
+        long start = System.nanoTime();
+        var demand = city.land.development.demand(city, 0);
+        long elapsed = System.nanoTime() - start;
+        require(demand.buildings() >= 80 && demand.squareMetres() >= 80 * 7 * 9,
+                "Satisfied economic beds incorrectly cleared unplaced building demand");
+        var grid = registry.gridPlanning();
+        var trait = citysim.RoadGrid.Trait.standard();
+        var a = new citysim.RoadNetwork.Point(24, 64, 8);
+        var terrain = new CityGridPlanning.Terrain(64, 64, 0, 1, 0);
+        var draft = citysim.RoadGridTest.historicPair(a, trait);
+        require(grid.reserve(city.id, draft.edges(), List.of(), draft.lots(), ignored -> terrain, "历史街区").accepted(), "Cannot seed streets");
+        var outside = draft.edges().get(4);
+        var view = new Rect(-140, -140, 280, 280);
+        var boundary = grid.streets(view).stream().filter(s -> s.points().containsAll(List.of(outside.a(), outside.b())))
+                .findFirst().orElseThrow();
+        long geometryStart = System.nanoTime();
+        var reused = registry.roadNetwork().graph().segment(boundary.id());
+        var branch = citysim.RoadGrowth.rectangle(outside.a(), outside.b(), citysim.RoadNetwork.Direction.NORTH, 32,
+                citysim.RoadGrid.growthStreet(trait, false), List.of(reused));
+        require(branch != null && grid.reserve(city.id, branch.added(), branch.reused(), List.of(branch.land()),
+                ignored -> terrain, "侧向扩张").accepted(), "Could not expand perpendicular using the existing redline");
+        long geometryElapsed = System.nanoTime() - geometryStart;
+        var blocks = grid.drawings(view);
+        require(grid.streets(view).size() == 12 && blocks.size() == 3
+                && grid.road(boundary.id()).blocks().size() == 2, "Shared street was duplicated or the original block was lost");
+        require(grid.cancel(city.id, boundary.id(), ignored -> terrain).accepted() && grid.drawings(view).size() == 2,
+                "Removing shared road failed to merge two adjacent blocks");
+        registry.configureDevelopment(city.id, citysim.DevelopmentPolicy.COMPACT);
+        var saved = CityRegistry.read(registry.writeNbt(new NbtCompound()));
+        require(saved.byId(city.id).land.development.policy() == citysim.DevelopmentPolicy.COMPACT
+                        && citysim.DevelopmentPolicy.COMPACT.reservePercent() < citysim.DevelopmentPolicy.EXPANSIVE.reservePercent(),
+                "Development policy is missing or lost on reload");
+        System.out.printf(java.util.Locale.ROOT, "DEVELOPMENT PASS: 80+ unplaced, shared street, policy reload; first scans %.3f ms, local branch %.3f ms%n",
+                elapsed / 1e6, geometryElapsed / 1e6);
+    }
+
+    private static void gridPlanningResumesAcrossColdTerrain() {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 65, 8));
+        var ledger = city.harness().city;
+        ledger.population = 0;
+        ledger.buildings.clear();
+        ledger.activeProject = null;
+        var grid = registry.gridPlanning();
+        var profile = citysim.TerrainProfile.calculate((x, z) ->
+                new citysim.TerrainProfile.Sample(64, citysim.TerrainProfile.Surface.DRY));
+        var flat = citysim.LandSuitability.evaluate(profile, citysim.LandSuitability.Source.OBSERVED, "plains",
+                1, 63, citysim.LandSuitability.Usage.ORDINARY, registry.rules().land());
+        var wanted = new java.util.HashSet<Long>();
+        var ready = new java.util.HashSet<Long>();
+        var ground = new CityGridPlanning.Ground(20, 63, rect -> true, (x, z) -> {
+            long key = CityData.xzKey(x, z);
+            if (Math.abs(x) <= 1 && Math.abs(z) <= 1 || ready.contains(key)) return flat;
+            wanted.add(key);
+            return null;
+        });
+        require(!grid.plan(city, ground, Long.MAX_VALUE).accepted() && wanted.isEmpty(),
+                "A new city without demand should not plan in normal mode: " + grid.status(city.id));
+        grid.setTestMode(city.id, true);
+        require(grid.testMode(city.id), "Initial district preview was not enabled");
+        require(!grid.plan(city, ground, Long.MIN_VALUE).accepted() && wanted.isEmpty()
+                        && grid.status(city.id).reason().contains("预算"), "No budget still performed terrain work");
+        require(!grid.plan(city, ground, Long.MAX_VALUE).accepted() && wanted.size() > 4
+                        && grid.status(city.id).reason().contains("地形缓存"), "Cold candidate stopped after its first missing profile");
+        var first = Set.copyOf(wanted);
+        grid.plan(city, ground, Long.MAX_VALUE);
+        require(wanted.size() > first.size(), "Retry repeated the same candidate directions");
+        for (int turn = 0; grid.status(city.id).roads() == 0 && turn < 12; turn++) {
+            ready.addAll(wanted);
+            grid.plan(city, ground, Long.MAX_VALUE);
+        }
+        var view = new Rect(-120, -120, 240, 240);
+        var streets = grid.streets(view);
+        require(grid.status(city.id).roads() == 5 && grid.status(city.id).blocks() == 1
+                        && streets.stream().anyMatch(road -> road.reserveWidth() >= 4)
+                        && !grid.ends(view, streets).isEmpty(),
+                "Automatic planning did not create the initial block and its redlines: " + grid.status(city.id));
+        require(grid.drawings(view).stream().allMatch(block -> block.state().equals("AWAITING_PREPARATION")),
+                "Undeveloped blocks were delivered");
+        var redline = streets.stream().filter(road -> road.reserveWidth() >= 4).findFirst().orElseThrow().redline();
+        require(!registry.spaces().buildingAvailable(city, 101, new CityPlot(redline.x(), redline.z(), 1, 1)),
+                "Ordinary building availability ignored an automatically planned redline");
+        var reloaded = CityRegistry.read(registry.writeNbt(new NbtCompound()));
+        require(reloaded.gridPlanning().status(city.id).roads() == 5 && reloaded.gridPlanning().testMode(city.id),
+                "Roads and test mode did not survive reload");
+        reloaded.gridPlanning().setTestMode(city.id, false);
+        require(!reloaded.gridPlanning().testMode(city.id)
+                        && reloaded.gridPlanning().status(city.id).roads() == 5, "Disabling initial district preview removed road reservations");
+        System.out.println("CITY GRID FIELD PASS: demand, budget, cold cache, rotated retries, width, blocks, outlets and mode persistence");
+    }
+
+    private record Growth(CityRegistry registry, CityData city, java.util.List<String> changes) {}
+
+    private static Growth growStreets(boolean corridor, int target) {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 65, 8));
+        var ledger = city.harness().city;
+        for (int i = 0; i < 380; i++) ledger.placeExisting(BuildingKind.HOUSE, 4);
+        ledger.population = ledger.totalBeds();
+        var dry = citysim.TerrainProfile.calculate((x, z) ->
+                new citysim.TerrainProfile.Sample(64, citysim.TerrainProfile.Surface.DRY));
+        var wet = citysim.TerrainProfile.calculate((x, z) ->
+                new citysim.TerrainProfile.Sample(63, citysim.TerrainProfile.Surface.WATER));
+        var settings = registry.rules().land();
+        var flat = citysim.LandSuitability.evaluate(dry, citysim.LandSuitability.Source.OBSERVED, "plains", 1,
+                63, citysim.LandSuitability.Usage.ORDINARY, settings);
+        var water = citysim.LandSuitability.evaluate(wet, citysim.LandSuitability.Source.OBSERVED, "river", 1,
+                63, citysim.LandSuitability.Usage.ORDINARY, settings);
+        var changes = new java.util.ArrayList<String>();
+        var grid = registry.gridPlanning();
+        for (int turn = 0; turn < 640 && grid.status(city.id).blocks() < target; turn++) {
+            var ground = new CityGridPlanning.Ground(turn * 80L, 63, rect -> true,
+                    (x, z) -> corridor && (z < 0 || z > 2) ? water : flat);
+            var result = grid.plan(city, ground, Long.MAX_VALUE);
+            if (result.accepted()) changes.add(result.reason());
+        }
+        require(grid.status(city.id).blocks() >= target, "Street growth stopped: " + grid.status(city.id) + " " + changes);
+        return new Growth(registry, city, List.copyOf(changes));
+    }
+
+    private static void streetGrowthBuildsCompactMesh() {
+        var trial = growStreets(false, 16);
+        var grid = trial.registry().gridPlanning();
+        var view = new Rect(-512, -512, 1024, 1024);
+        var blocks = grid.drawings(view);
+        var roads = grid.streets(view);
+        var graph = new java.util.HashMap<Long, CityGridPlanning.Street>();
+        for (var road : roads) graph.put(road.id(), road);
+        var counts = new java.util.HashMap<Long, Integer>();
+        for (var drawing : blocks) for (long road : grid.getBlock(drawing.id()).roads()) counts.merge(road, 1, Integer::sum);
+        var horizontal = counts.entrySet().stream().filter(entry -> entry.getValue() == 2)
+                .map(e -> graph.get(e.getKey())).filter(r -> r.points().get(0).z() == r.points().get(1).z()).count();
+        var vertical = counts.values().stream().filter(value -> value == 2).count() - horizontal;
+        require(horizontal > 2 && vertical > 2, "Shared edges did not span both axes");
+        require(trial.changes().stream().anyMatch(message -> message.contains("填补街区空缺")),
+                "Layout never joined an existing corridor on multiple sides: " + trial.changes());
+        require(trial.changes().stream().noneMatch(message -> message.contains("骨干延伸")),
+                "Open flat ground needed a linear extension: " + trial.changes());
+        var actual = roads.stream().mapToInt(row -> citysim.RoadGrowth.length(row.points().get(0), row.points().get(1))).sum();
+        int linear = 0, first = 0;
+        for (var block : blocks) {
+            int w = block.ring().stream().mapToInt(p -> p.x()).max().orElseThrow()
+                    - block.ring().stream().mapToInt(p -> p.x()).min().orElseThrow();
+            int h = block.ring().stream().mapToInt(p -> p.z()).max().orElseThrow()
+                    - block.ring().stream().mapToInt(p -> p.z()).min().orElseThrow();
+            linear += 2 * (w + h) - Math.max(w, h);
+            first = Math.min(first == 0 ? Integer.MAX_VALUE : first, Math.max(w, h));
+        }
+        linear += first; // A chain can reuse at most one side per new block.
+        int area = blocks.stream().mapToInt(CityGridPlanning.BlockDrawing::area).sum();
+        require(actual < linear, "Grid consumed " + actual + " road blocks, chain lower bound " + linear);
+        var restored = CityRegistry.read(trial.registry().writeNbt(new NbtCompound()));
+        require(restored.gridPlanning().streets(view).equals(roads) && restored.gridPlanning().drawings(view).equals(blocks),
+                "Reading the new mesh changed existing road or block IDs");
+        System.out.printf(java.util.Locale.ROOT,
+                "STREET MESH PASS: %d blocks, %d horizontal/%d vertical shared roads, %d centreline and %d chain, area %d; %.4f vs %.4f road blocks per m2%n",
+                blocks.size(), horizontal, vertical, actual, linear, area, (double) actual / area, (double) linear / area);
+    }
+
+    private static void streetGrowthFollowsDryCorridor() {
+        var trial = growStreets(true, 8);
+        var grid = trial.registry().gridPlanning();
+        var view = new Rect(-512, -64, 1024, 192);
+        var blocks = grid.drawings(view);
+        int west = blocks.stream().flatMap(b -> b.ring().stream()).mapToInt(p -> p.x()).min().orElseThrow();
+        int east = blocks.stream().flatMap(b -> b.ring().stream()).mapToInt(p -> p.x()).max().orElseThrow();
+        require(east - west >= 128 && grid.streets(view).stream().allMatch(s -> s.redline().z() >= 0
+                        && s.redline().maxZ() < 48), "Street growth crossed the water instead of using the dry corridor");
+        System.out.printf("STREET OBSTACLE PASS: %d blocks grew along %d blocks of dry land within the 48-block corridor%n",
+                blocks.size(), east - west);
     }
 
     private static void gridPlansSurviveReload() {
@@ -35,7 +217,7 @@ public final class CitySpacesTest {
         var grid = registry.gridPlanning();
         var trait = new citysim.RoadGrid.Trait(citysim.RoadGrid.Style.ORTHOGONAL, 32, 90, 80, 25, 1, 70, 70, 50);
         grid.configure(city.id, trait);
-        var draft = citysim.RoadGrid.draft(new citysim.RoadNetwork.Point(24, 64, 8), citysim.RoadNetwork.Direction.EAST, trait, 32, true);
+        var draft = citysim.RoadGridTest.historicPair(new citysim.RoadNetwork.Point(24, 64, 8), trait);
         var summary = new CityGridPlanning.Terrain(64, 64, 0, 14, 1);
         var sampleEdge = draft.edges().get(0);
         int x = (sampleEdge.a().x() + sampleEdge.b().x()) / 2, z = (sampleEdge.a().z() + sampleEdge.b().z()) / 2;
@@ -46,17 +228,17 @@ public final class CitySpacesTest {
         require(CityRegistry.read(oldSave).gridPlanning().snapshot().blocks().isEmpty(), "Optional planning NBT has no legacy default");
         require(registry.spaces().occupy(new Claim(obstacle, Role.PLAYER_PROTECTED, new Rect(x, z, 1, 1), new Vertical(90, 95), List.of())),
                 "Could not place player protection fixture");
-        require(!grid.reserveDistrict(city.id, draft, summary).accepted() && grid.snapshot().roads().isEmpty(),
+        require(!grid.reserve(city.id, draft.edges(), List.of(), draft.lots(), ignored -> summary, "历史街区").accepted() && grid.snapshot().roads().isEmpty(),
                 "Conflicting redline created a partial district");
         registry.spaces().release(obstacle);
         var house = new Key(city.id, "existing-plot", "test-existing-building");
         require(registry.spaces().occupy(new Claim(house, Role.BUILDING, new Rect(x, z, 1, 1)))
-                        && !grid.reserveDistrict(city.id, draft, summary).accepted(),
+                        && !grid.reserve(city.id, draft.edges(), List.of(), draft.lots(), ignored -> summary, "历史街区").accepted(),
                 "A new road could occupy a building already on its redline");
         registry.spaces().release(house);
 
         var view = new Rect(-64, -64, 200, 200);
-        var added = grid.reserveDistrict(city.id, draft, summary);
+        var added = grid.reserve(city.id, draft.edges(), List.of(), draft.lots(), ignored -> summary, "历史街区");
         require(added.accepted() && grid.streets(view).size() == 9 && grid.drawings(view).size() == 2,
                 "Grid transaction did not establish exactly two adjacent blocks");
         require(grid.ends(view, grid.streets(view)).stream().anyMatch(end -> end.x() == draft.outlet().x() && end.z() == draft.outlet().z()),
@@ -159,7 +341,9 @@ public final class CitySpacesTest {
         record.getCompound("buildingPlots").put(Integer.toString(id), new CityPlot(22, 5, 5, 5).write());
         record.getCompound("roads").putLongArray(Long.toString(CityData.xzKey(1, 0)),
                 new long[]{new BlockPos(23, 64, 5).asLong(), new BlockPos(26, 64, 8).asLong()});
-        record.getCompound("virtualSites").put(Integer.toString(id), new CityPlot(22, 5, 5, 5).write());
+        var ghosts = new NbtCompound();
+        ghosts.put(Integer.toString(id), new CityPlot(22, 5, 5, 5).write());
+        record.put("virtualSites", ghosts);
         record.putLong("buildOrigin", new BlockPos(22, 64, 5).asLong());
         record.putInt("buildId", id);
         record.putLongArray("accessRoad", new long[]{new BlockPos(20, 64, 8).asLong(), new BlockPos(21, 64, 8).asLong()});

@@ -56,8 +56,7 @@ final class CityPort {
         var hall = city.townHallPos();
         if (plot.intersects(new CityPlot(hall.getX() - 1, hall.getZ() - 1, 3, 3))
                 || city.land.mapQuarry() != null && plot.contains(city.land.mapQuarry())
-                || !city.registry.canClaimPlot(city, plot) || city.land.overlapsParcel(plot, plot.chunkKeys())
-                || city.land.mapVirtualPlots().values().stream().anyMatch(plot::intersects)) return null;
+                || !city.registry.canClaimPlot(city, plot) || city.land.overlapsParcel(plot, plot.chunkKeys())) return null;
         return site;
     }
 

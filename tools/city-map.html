@@ -258,6 +258,14 @@ aside .file input{position:absolute;width:1px;min-width:0}
   <label><input type="checkbox" data-debug="blocks"> 待整备街区</label>
   <label><input type="checkbox" data-debug="spaces"> 空间占用</label>
   <label><input type="checkbox" data-debug="regions"> 开发区域</label>
+  <div class="row">
+   <label>城市 <select id="planningCity" aria-label="规划调试城市"></select></label>
+   <button id="planningTest" type="button" disabled>开启首个街区试建</button>
+   <label>发展策略 <select id="developmentPolicy" disabled><option value="STANDARD">默认</option><option value="COMPACT">紧凑</option><option value="EXPANSIVE">扩张</option></select></label>
+  </div>
+  <output id="planningSummary" aria-live="polite"></output>
+  <output id="developmentSummary"></output>
+  <p>首个街区试建允许城市在没有建设需求时先规划一个街区。普通建筑始终沿规划街区选址和施工。</p>
   <output id="debugStatus"></output>
  </details>
  <details id="biomeLayer" hidden><summary>群系采样高度</summary>
@@ -339,7 +347,7 @@ function parseNBT(bytes){
 function pos(n){return [Number(n>>38n),Number(BigInt.asIntN(26,n>>12n))]}
 function chunk(n){return [Number(n>>32n),Number(BigInt.asIntN(32,n))]}
 const buildingNames={HOUSE:'住宅',PLAZA:'广场',WELL:'水井',QUARRY:'采石场',PORT:'港口',HALL:'市政厅',HALL_MISSING:'市政厅缺失',COLONY:'拓殖目标',WAREHOUSE:'仓库',TRADE_POST:'商栈',CASTLE:'城堡',WALL:'城墙',SAWMILL:'锯木场',MINE:'矿场',SMELTER:'冶炼工坊',SMITHY:'铁匠铺'};
-const syncNames={pending:'等待同步',syncing:'同步中',unlocated:'等待同步·待选址',synced:'已同步',asset_pending:'外观待补充',core_only:'功能方块已接入'};
+const syncNames={pending:'等待同步',syncing:'同步中',unlocated:'等待街区选址',synced:'已同步',asset_pending:'外观待补充',core_only:'功能方块已接入'};
 function buildingLabel(kind,id,sync){return (buildingNames[kind]||kind||'建筑')+' #'+id+(sync?' · '+(syncNames[sync]||sync):'')}
 const needNames=['温饱','住房','安全','卫生','社交','精神','秩序'];
 const needUnits=['饱食点','床','人','人','人','人','人'];
@@ -394,10 +402,10 @@ function mapData(root){
   }
   for(const b of buildings){
    if(c.anchors?.[b.id]!==undefined||b.state==='RUIN')continue;
-   const p=c.buildingPlots?.[b.id]||c.virtualSites?.[b.id];
-   const [hx,hz]=c.townHall!==undefined?pos(c.townHall):[0,0];
-   const x=p?p.x+Math.floor(p.width/2):hx,z=p?p.z+Math.floor(p.depth/2):hz;
-   const sync=c.buildId===b.id?'syncing':p?'pending':'unlocated';
+   const p=c.buildingPlots?.[b.id]||(b.kind==='PORT'&&c.portSite?c.virtualSites?.[b.id]:null);
+   if(!p)continue;
+   const x=p.x+Math.floor(p.width/2),z=p.z+Math.floor(p.depth/2);
+   const sync=c.buildId===b.id?'syncing':'pending';
    cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind:b.kind,buildingId:b.id,sync,label:buildingLabel(b.kind,b.id,sync)});
   }
   for(const [bid,n] of Object.entries(c.entrances||{}))point(n,id,'entrance',name(bid,'工程')+'入口 #'+bid);
@@ -414,7 +422,9 @@ function mapData(root){
    plot(bid,{x:x*16,z:z*16,width:16,depth:16});
   }
   for(const [bid,p] of Object.entries(c.buildingPlots||{}))plot(bid,p);
-  for(const [bid,p] of Object.entries(c.virtualSites||{}))if(!c.buildingPlots?.[bid])plot(bid,p);
+  if(c.portSite)for(const [bid,p] of Object.entries(c.virtualSites||{})){
+   if(kinds.get(bid)==='PORT'&&!c.buildingPlots?.[bid])plot(bid,p);
+  }
   if(c.quarry!==undefined)point(c.quarry,id,'quarry',(c.ledger?.quarryWork??0)>=8?'采石场 · 已投产':'采石场 · 建设中','QUARRY');
   for(const roads of Object.values(c.roads||{}))for(const n of roads){const [x,z]=pos(n);cell(x>>4,z>>4).roads.push([x,z])}
  }
@@ -697,6 +707,7 @@ function draw(){
   g.lineWidth=2;g.strokeStyle='#122e31';g.strokeRect(x0+x*scale,y0+z*scale,scale,scale);
  }
  if(layers[0].checked&&current)drawCityBorders(x0,y0);
+ if(liveConnected)drawDevelopment(x0,y0,unit);
  drawPlanningDebug(x0,y0,unit);
  if(layers[3].checked&&current?.plots?.length){
   g.strokeStyle='#755232';g.lineWidth=1.5;g.setLineDash([4,3]);
@@ -1249,6 +1260,21 @@ for(const button of document.querySelectorAll('[data-object]'))button.onclick=()
  tellObject('在地图上右键点选'+objectNames[objectTool]+'。');
 };
 for(const layer of debugLayers)layer.onchange=()=>{debugKey='';pollPlanningDebug();draw()};
+$('debugLayers').ontoggle=pollPlanningDebug;
+$('planningCity').onchange=()=>{showPlanningStatus();pollPlanningDebug();};
+$('developmentPolicy').onchange=async()=>{
+ const policy=$('developmentPolicy'), city=Number($('planningCity').value);
+ policy.disabled=true;
+ await act({action:'developmentPolicy',city,policy:policy.value});
+ pollPlanningDebug();
+};
+$('planningTest').onclick=async()=>{
+ const plan=planningDebug?.planning;
+ if(!plan||String(plan.city)!==$('planningCity').value)return;
+ $('planningTest').disabled=true;
+ await act({action:'roadTestMode',city:plan.city,enabled:!plan.testMode});
+ pollPlanningDebug();
+};
 
 function viewportChunks(limit){
  const axis=(center,pixels)=>{
@@ -1264,7 +1290,7 @@ function scheduleGeometry(){
  if(!usesLightMap()||(liveAccess&&!liveConnected)||!offlineState?.present||!w||!h)return;
  const view=viewportChunks(renderChunkLimit());
  if(geometryRequest&&view.query!==geometryRequest.key)geometryRequest.controller.abort();
- if(debugRequest&&viewportChunks(48).query!==debugRequest.key)debugRequest.controller.abort();
+ if(debugRequest&&viewportChunks(48).query!==debugRequest.view)debugRequest.controller.abort();
  if(view.query===geometryRequest?.key||view.query===geometryKey){
   clearTimeout(geometryTimer);scheduledGeometryKey='';
   return;
@@ -1326,27 +1352,94 @@ function fitLightWorld(){
  draw();
 }
 
+function showPlanningStatus(data){
+ const select=$('planningCity'), button=$('planningTest'), policy=$('developmentPolicy');
+ policy.disabled=true;$('developmentSummary').textContent='';
+ const planning=data?.planning;
+ if(!planning||String(planning.city)!==select.value){
+  $('planningSummary').textContent=select.value?'等待读取规划状态':'当前没有可规划的城市';
+  button.disabled=true;
+  button.textContent='开启首个街区试建';
+  return;
+ }
+ $('planningSummary').textContent='规划路段 '+planning.roads+' · 待整备街区 '+planning.blocks
+  +' · 最近结果 '+planning.result+' · '+planning.reason+(data.planningGate?' · '+data.planningGate:'');
+ button.disabled=actionPending||!offlineState?.editable||Boolean(offlineState?.gamePaused);
+ button.textContent=planning.testMode?'关闭首个街区试建':'开启首个街区试建';
+ const dev=data.development;
+ if(dev){
+  policy.disabled=button.disabled;policy.value=dev.policy;
+  $('developmentSummary').textContent='待落实 '+dev.buildings+' 栋 · 需求 '+dev.demandArea+' 格² · 街区 '+dev.reservedArea+' 格² · 已占 '+dev.usedArea+' 格² · '+dev.reason;
+ }
+}
+
 async function pollPlanningDebug(){
- const active=debugLayers.some(layer=>layer.checked);
+ const panel=$('debugLayers'), select=$('planningCity');
+ const active=panel.open||debugLayers.some(layer=>layer.checked);
  if(!liveConnected||!active){
   debugRequest?.controller.abort();
   planningDebug=null;debugKey='';$('debugStatus').textContent='';
   return;
  }
+ if(panel.open){
+  const ids=(offlineState?.cities||[]).filter(city=>city.hall).map(city=>String(city.id));
+  if(ids.join(',')!==select.dataset.cities){
+   const prior=select.value;
+   select.replaceChildren(...ids.map(id=>new Option('城市 #'+id,id)));
+   if(ids.includes(prior))select.value=prior;
+   select.dataset.cities=ids.join(',');
+   showPlanningStatus();
+  }
+ }
  const {query}=viewportChunks(48);
- if(debugRequest?.key===query&&!debugRequest.controller.signal.aborted)return;
+ const city=panel.open?select.value:'';
+ const requestQuery=city?query+'&planningCity='+encodeURIComponent(city)+(debugLayers.some(layer=>layer.checked)?'':'&statusOnly=1'):query;
+ if(debugRequest?.key===requestQuery&&!debugRequest.controller.signal.aborted)return;
  debugRequest?.controller.abort();
- const pending={key:query,controller:new AbortController()};
+ const pending={key:requestQuery,view:query,controller:new AbortController()};
  debugRequest=pending;
  if(debugKey!==query){planningDebug=null;draw();}
  try{
-  const data=await request('/api/map/debug?'+query,{signal:pending.controller.signal});
-  if(debugRequest!==pending||query!==viewportChunks(48).query||!debugLayers.some(layer=>layer.checked))return;
+  const data=await request('/api/map/debug?'+requestQuery,{signal:pending.controller.signal});
+  if(debugRequest!==pending||query!==viewportChunks(48).query)return;
   planningDebug=data;debugKey=query;$('debugStatus').textContent='视野中心最多 48 × 48 区块';
+  if(panel.open)showPlanningStatus(data);
   draw();
  }catch(error){
-  if(!pending.controller.signal.aborted)$('debugStatus').textContent='调试数据暂不可用';
+  if(!pending.controller.signal.aborted){
+   $('debugStatus').textContent='调试数据暂不可用';
+   showPlanningStatus();
+  }
  }finally{if(debugRequest===pending)debugRequest=null;}
+}
+
+const zoneNames={RESIDENTIAL:'居住',COMMERCIAL:'商业',PRODUCTION:'生产',CIVIC:'公共服务',RESERVE:'储备'};
+const zoneColors={RESIDENTIAL:'#63a878',COMMERCIAL:'#ce9c47',PRODUCTION:'#7a88ac',CIVIC:'#ba759d',RESERVE:'#94a37a'};
+const developmentStates={LOGICAL_DEVELOPED:'逻辑土地已开发 · 待验收',TERRAIN_VALIDATED:'地块已授权',
+ GRADING:'实体土地整备中',BUILDING:'地基已验收 · 建筑施工中',DELIVERED:'已交付',BLOCKED:'暂停'};
+function drawDevelopment(x0,y0,unit){
+ if(!geometryState)return;
+ const drawing=(r)=>[x0+r.x*unit,y0+r.z*unit,r.width*unit,r.depth*unit];
+ for(const block of geometryState.streetBlocks||[]){
+  g.fillStyle=zoneColors.RESERVE+'32';
+  for(const area of block.interior||[])g.fillRect(...drawing(area));
+ }
+ if(!debugLayers.some(layer=>layer.checked&&layer.dataset.debug==='redlines')){
+  for(const road of geometryState.designRoads||[]){
+   if(!road.redline)continue;
+   g.fillStyle='#65538337';g.fillRect(...drawing(road.redline));
+  }
+ }
+ for(const site of geometryState.development||[]){
+  const color=site.state==='BLOCKED'?'#b95d42':zoneColors[site.zone]||zoneColors.RESERVE;
+  g.fillStyle=color+(site.state==='DELIVERED'?'67':'44');
+  g.fillRect(...drawing(site.rect));
+  g.lineWidth=site.state==='GRADING'?2:1;
+  g.strokeStyle=color;
+  g.setLineDash(site.state==='DELIVERED'?[]:[3,2]);
+  g.strokeRect(...drawing(site.rect));
+ }
+ g.setLineDash([]);
 }
 
 function drawPlanningDebug(x0,y0,unit){
@@ -1613,7 +1706,13 @@ function renderObject(win,{data,total,pageSize=32}){
  }else if(win.type==='block'){
   const block=data.block;
   if(!block)return;
-  pair('状态','待土地整备');pair('所属城市','#'+block.city);
+  const plots=data.development||[];
+  pair('状态',plots.length?'分地块开发':'待土地整备');pair('所属城市','#'+block.city);
+  if(plots.length){
+   pair('分区', [...new Set(plots.map(plot=>zoneNames[plot.zone]))].join('、'));
+   pair('已开发面积',plots.reduce((area,plot)=>area+plot.rect.width*plot.rect.depth,0)+' / '+block.area+' 格²');
+   for(const plot of plots)pair('地块 #'+plot.id,zoneNames[plot.zone]+' · '+developmentStates[plot.state]+' · Y '+plot.grade);
+  }
   pair('红线外净面积',block.area+' 格²');
   pair('可容纳的 8 × 8 方格',Math.max(0,data.surveyedLots-data.occupiedLots)+' / '+data.surveyedLots);
   pair('围合路段',block.roads?.map(id=>'#'+id).join('、'));
@@ -1638,12 +1737,24 @@ function renderObject(win,{data,total,pageSize=32}){
   pair('床位',data.beds??data.bedCount);pair('状态',data.state);
   if(data.x!=null)pair('位置',data.x+', '+data.z);
   if(data.width)pair('占地',data.width+' × '+data.depth+' 方块');
+  if(data.standardHoursPerArea!=null)pair('参考工时', Number(data.standardHoursPerArea.toFixed(2))+' 工时 / 格²');
+  if(data.development){
+   const plot=data.development;
+   pair('街区 / 分区','#'+plot.block+' · '+zoneNames[plot.zone]);
+   pair('空间交付',developmentStates[plot.state]+' · Y '+plot.grade);
+   pair('地块工程',plot.reason+' · 挖 '+plot.cut+' / 填 '+plot.fill+' 方块');
+   pair('素材 / 朝向',plot.blueprint+' · '+plot.rotation);
+   if(['LOGICAL_DEVELOPED','BLOCKED'].includes(plot.state)&&liveAccess){
+    const cancel=makeButton('取消地块预约',()=>{if(allowed())act({action:'cancelDevelopment',city:Number(win.city),id:data.id});});
+    cancel.dataset.edit='';cancel.disabled=!allowed();body.append(cancel);
+   }
+  }
   if(['HOUSE','WAREHOUSE','TRADE_POST','CASTLE','SAWMILL','MINE','SMELTER','SMITHY','WALL'].includes(data.kind)&&(data.level||1)<(['HOUSE','WAREHOUSE'].includes(data.kind)?3:2)){
    const busy=data.busy??!!city?.project;
    const button=makeButton('升级',()=>operation('upgrade',data.kind,data.id));button.dataset.edit='';button.disabled=!allowed()||busy;body.append(button);
    if(busy)line('账本工程进行中。');
   }
-  if(['asset_pending','core_only'].includes(data.sync)){
+  if(data.removableWithoutBlueprint||['asset_pending','core_only'].includes(data.sync)){
    const button=makeButton('拆除',()=>operation('demolish',data.kind,data.id));button.dataset.edit='';button.disabled=!allowed();body.append(button);
   }
  }else if(win.type==='chunk'){

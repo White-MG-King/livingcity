@@ -29,13 +29,16 @@ public final class CityMapApi {
                            CityMapSnapshot.Point quarrySite, double quarry, PortDrawing trade) {}
     public record PortDrawing(CityTrade.Port port, boolean operating) {}
     public record BuildingDetail(int id, String kind, int level, int beds, String state, String sync,
-                                 int x, int z, int width, int depth, boolean busy) {}
+                                 Integer x, Integer z, int width, int depth, boolean busy, CityDevelopment.Drawing development, Double standardHoursPerArea,
+                                 boolean removableWithoutBlueprint) {}
     private record GeometryKey(int id, int nation, CityMapSnapshot.Point hall, boolean missing,
                                List<CityMapSnapshot.Point> chunks, List<CityMapSnapshot.Point> roads,
                                List<CityMapSnapshot.Building> buildings, List<CityMapSnapshot.Plot> plots,
                                CityMapSnapshot.Point quarry, PortDrawing port) {}
     public record RenderState(String mode, List<Geometry> cities, Object war, List<CityMapSnapshot.Expedition> expeditions,
-                              List<CityTrade.Sailing> voyages, boolean tradeSupported, boolean unlimited, String layer) {}
+                              List<CityTrade.Sailing> voyages, boolean tradeSupported, boolean unlimited, String layer,
+                              List<CityGridPlanning.BlockDrawing> streetBlocks, List<CityGridPlanning.Street> designRoads,
+                              List<CityDevelopment.Drawing> development) {}
     public record Page(String type, long id, int city, String tab, int page, int pageSize, int total,
                        String revision, boolean unchanged, Object data) {}
 
@@ -93,9 +96,7 @@ public final class CityMapApi {
                         entry.kind == citysim.BuildingKind.WAREHOUSE ? 54 * entry.level : 0,
                         definition == null ? 0 : definition.defense() * entry.level));
             }
-            var footprints = new LinkedHashMap<>(city.land.mapVirtualPlots());
-            footprints.putAll(city.land.mapPlots());
-            var plots = footprints.entrySet().stream().filter(entry -> {
+            var plots = city.land.displayPlots(city).entrySet().stream().filter(entry -> {
                 var rect = entry.getValue();
                 return rect.x() < ((long) x + width) * 16 && rect.maxX() >= (long) x * 16
                         && rect.z() < ((long) z + depth) * 16 && rect.maxZ() >= (long) z * 16;
@@ -118,8 +119,10 @@ public final class CityMapApi {
             var journey = registry.nations().journey(city.nationId(), registry.worldCycle());
             if (journey != null) journeys.add(new CityMapSnapshot.Expedition(city.nationId(), journey));
         }
+        var grid = registry.gridPlanning();
+        var view = new citysim.SpatialIndex.Rect(x * 16, z * 16, width * 16, depth * 16);
         return new RenderState("live", List.copyOf(rows), mapWar, List.copyOf(journeys), registry.trade().voyages(registry.worldCycle()),
-                true, registry.rules().unlimited(), "surface");
+                true, registry.rules().unlimited(), "surface", grid.drawings(view), grid.streets(view), grid.developmentDrawings(view, 0));
     }
 
     private static boolean inside(int cx, int cz, int x, int z, int width, int depth) {
@@ -130,7 +133,8 @@ public final class CityMapApi {
         var geometry = render.cities().stream().map(row -> new GeometryKey(row.id(), row.nationId(), row.hall(), row.missing(),
                 row.chunks(), row.roads(), row.buildings(), row.plots(), row.quarrySite(), row.trade())).toList();
         try {
-            var bytes = JSON.toJson(Map.of("cities", geometry, "war", render.war(), "expeditions", render.expeditions(), "voyages", render.voyages()))
+            var bytes = JSON.toJson(Map.of("cities", geometry, "war", render.war(), "expeditions", render.expeditions(), "voyages", render.voyages(), "streetBlocks", render.streetBlocks(),
+                    "designRoads", render.designRoads(), "development", render.development()))
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8);
             return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
         } catch (java.security.NoSuchAlgorithmException unavailable) { throw new IllegalStateException(unavailable); }
@@ -164,10 +168,14 @@ public final class CityMapApi {
             if (type.equals("building")) {
                 var building = ledger.buildings.stream().filter(b -> b.id == id).findFirst().orElseThrow(() -> new IllegalArgumentException("建筑不存在"));
                 var pos = city.land.mapBuilding(city, building);
-                var rect = city.land.mapPlots().getOrDefault(id, city.land.mapVirtualPlots().get(id));
+                var rect = city.land.displayPlot(building);
                 data = new BuildingDetail(id, building.kind.name(), building.level, building.bedCount, building.state.name(),
-                        city.land.syncStatus(city, building), pos.getX(), pos.getZ(), rect == null ? 0 : rect.width(),
-                        rect == null ? 0 : rect.depth(), ledger.activeProject != null);
+                        city.land.syncStatus(city, building), pos == null ? null : pos.getX(), pos == null ? null : pos.getZ(),
+                        rect == null ? 0 : rect.width(),
+                        rect == null ? 0 : rect.depth(), ledger.activeProject != null,
+                        city.land.development.site(id) == null ? null : city.land.development.drawing(city.id, city.land.development.site(id)),
+                        BuildingDefinitions.exists(building.kind) ? citysim.DevelopmentPolicy.hoursPerSquareMetre(building.kind, ledger.config) : null,
+                        BuildingDefinitions.blueprint(building) == null && !city.land.mapPlots().containsKey(id));
             } else if (type.equals("city")) {
                 switch (tab) {
                     case "needs" -> data = CityNeedsReport.read(ledger);
@@ -179,7 +187,8 @@ public final class CityMapApi {
                     case "buildings" -> {
                         total = ledger.buildings.size();
                         data = slice(ledger.buildings, page).stream().map(b -> Map.of("id", b.id, "kind", b.kind.name(),
-                                "state", b.state.name(), "bedCount", b.bedCount, "level", b.level, "busy", ledger.activeProject != null)).toList();
+                                "state", b.state.name(), "bedCount", b.bedCount, "level", b.level, "busy", ledger.activeProject != null,
+                                "sync", city.land.syncStatus(city, b))).toList();
                     }
                     case "industry" -> data = Map.of("production", ledger.economy.production(), "forest", ledger.forestAvailable,
                             "quarryWork", ledger.quarryWork, "wood", ledger.timber, "stone", ledger.stone, "economy", ledger.economy.status(ledger));

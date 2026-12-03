@@ -1,7 +1,6 @@
 package citysim;
 
 import java.util.List;
-import java.util.Set;
 
 /** Geometry and terrain checks shared by the server-side grid planner. */
 public final class RoadGridTest {
@@ -16,34 +15,34 @@ public final class RoadGridTest {
 
     static void run() {
         var trait = RoadGrid.Trait.standard();
+        var street = RoadGrid.growthStreet(trait, false);
         for (var direction : RoadNetwork.Direction.values()) {
-            var draft = RoadGrid.draft(ANCHOR, direction, trait, trait.spacing(), true);
-            check(draft != null && draft.edges().size() == 9 && draft.lots().size() == 2, "Two-block grid");
-            var graph = new RoadNetwork();
-            var roads = insert(graph, draft);
-            var faces = RoadFaces.detect(roads);
-            check(faces.size() == 2, "Only the two smallest faces should count");
-            check(faces.stream().allMatch(f -> f.interior().size() == 1)
-                    && Set.copyOf(faces.stream().flatMap(f -> f.interior().stream()).toList()).equals(Set.copyOf(draft.lots())),
-                    "Redline and enclosed geometry disagree after rotation");
-            var outlet = graph.nodeAt(1, draft.outlet());
-            check(graph.atNode(outlet.id()).size() == 1, "Missing expansion outlet");
-            check(!graph.connected(roads.get(0).from(), outlet.id()), "Planned roads were added to traffic");
+            for (boolean left : new boolean[]{false, true}) {
+                var patch = RoadGrowth.seed(ANCHOR, direction, 32, 32, 8, true, left, street, RoadNetwork.Spec.basic());
+                var graph = new RoadNetwork();
+                var roads = insert(graph, patch.added());
+                var faces = RoadFaces.detect(roads);
+                check(roads.size() == 5 && faces.size() == 1 && faces.get(0).interior().equals(List.of(patch.land())),
+                        "One street-facing block has different geometry after rotation");
+                check(graph.atNode(graph.nodeAt(1, ANCHOR).id()).size() == 1, "Missing access to the first block");
+                check(!graph.connected(roads.get(0).from(), graph.nodeAt(1, ANCHOR).id()), "Planned roads were added to traffic");
+            }
         }
+        infill(street);
         for (var level : RoadGrid.Level.values()) {
             var spec = RoadGrid.spec(level);
             var section = RoadGrid.section(spec);
             check(section.totalWidth() == spec.reserveWidth() && section.pavedWidth() == spec.paveWidth(), "Section sums");
         }
         var wider = new RoadGrid.Trait(trait.style(), 40, 97, 50, 25, 1, 75, 100, 60);
-        var overprovisioned = RoadGrid.draft(ANCHOR, RoadNetwork.Direction.EAST, wider, 40, false).edges().get(0).spec();
+        var overprovisioned = RoadGrid.growthStreet(wider, false);
         var upgrade = RoadGrid.upgraded(overprovisioned, RoadGrid.Level.LOCAL);
         check(upgrade != null && upgrade.reserveWidth() == overprovisioned.reserveWidth() && upgrade.paveWidth() > overprovisioned.paveWidth(), "Internal upgrade");
         check(RoadGrid.upgraded(overprovisioned, RoadGrid.Level.COLLECTOR) == null, "Out-of-line upgrade");
-        var radial = new RoadGrid.Trait(RoadGrid.Style.RADIAL, 40, 97, 50, 25, 1, 75, 100, 60);
-        check(RoadGrid.draft(ANCHOR, RoadNetwork.Direction.EAST, radial, 40, false).edges().isEmpty(), "Unimplemented style was used");
         var strategic = new RoadGrid.Trait(trait.style(), 24, 5, 50, 100, 2, 75, 100, 60);
-        check(RoadGrid.draft(ANCHOR, RoadNetwork.Direction.EAST, strategic, 24, false) == null, "Redline left an unusable block");
+        var wide = RoadGrid.growthStreet(strategic, true);
+        check(RoadGrowth.seed(ANCHOR, RoadNetwork.Direction.EAST, 24, 24, 8, true, false, wide, wide) == null,
+                "Redline left an unusable block");
 
         var edge = new RoadGrid.Edge(ANCHOR, new RoadNetwork.Point(-20, 64, 63), RoadGrid.spec(RoadGrid.Level.ALLEY));
         var flat = new TerrainProfile(0, 0, 256, 0, 0, 0, 64, 64, 64, 0, java.util.Map.of());
@@ -55,7 +54,7 @@ public final class RoadGridTest {
         check(!allowed(steep, "plains", edge), "Excessive road grade admitted");
         check(!allowed(incomplete, "plains", edge) && !allowed(water, "plains", edge), "Unknown cells or water admitted");
         check(!RoadGrid.allowedGround(null, edge, 63, LandSuitability.Settings.defaults()), "Unknown terrain treated as land");
-        System.out.println("ROAD GRID PASS: four rotations, elementary blocks, preserved outlets, widths and upgrades, terrain restrictions, no traffic before delivery");
+        System.out.println("ROAD GRID PASS: rotated seed geometry, chained shared sides, duplicate prevention, terrain, width and grade constraints");
     }
 
     private static boolean allowed(TerrainProfile land, String biome, RoadGrid.Edge edge) {
@@ -64,8 +63,58 @@ public final class RoadGridTest {
         return RoadGrid.allowedGround(value, edge, 63, settings);
     }
 
-    private static List<RoadNetwork.Segment> insert(RoadNetwork graph, RoadGrid.Draft draft) {
-        return draft.edges().stream().map(edge -> graph.addOrthogonal(1, edge.a(), edge.b(), edge.spec())).toList();
+    private static List<RoadNetwork.Segment> insert(RoadNetwork graph, List<RoadGrid.Edge> edges) {
+        return edges.stream().map(edge -> graph.addOrthogonal(1, edge.a(), edge.b(), edge.spec())).toList();
+    }
+
+    private static void infill(RoadNetwork.Spec street) {
+        var northWest = new RoadNetwork.Point(0, 64, 0);
+        var centre = new RoadNetwork.Point(16, 64, 0);
+        var northEast = new RoadNetwork.Point(32, 64, 0);
+        var southWest = new RoadNetwork.Point(0, 64, 32);
+        var southEast = new RoadNetwork.Point(32, 64, 32);
+        var graph = new RoadNetwork();
+        var existing = insert(graph, List.of(new RoadGrid.Edge(northWest, centre, street),
+                new RoadGrid.Edge(centre, northEast, street), new RoadGrid.Edge(northWest, southWest, street),
+                new RoadGrid.Edge(northEast, southEast, street)));
+        var patch = RoadGrowth.rectangle(northWest, northEast, RoadNetwork.Direction.SOUTH, 32, street, existing);
+        check(patch != null && patch.form() == RoadGrowth.Form.INFILL && patch.reused().equals(List.of(existing.get(0),
+                existing.get(1), existing.get(3), existing.get(2))) && patch.added().size() == 1,
+                "A gap with three existing sides should add exactly one road");
+        var link = patch.added().get(0);
+        check(link.a().equals(southWest) && link.b().equals(southEast), "The new road failed to link the two existing axes");
+        var joined = new java.util.ArrayList<>(existing);
+        joined.addAll(insert(graph, patch.added()));
+        var faces = RoadFaces.detect(joined);
+        check(faces.size() == 1 && faces.get(0).interior().equals(List.of(patch.land())), "Chained boundary did not form one face");
+        var complete = RoadGrowth.rectangle(northWest, northEast, RoadNetwork.Direction.SOUTH, 32, street, joined);
+        check(complete != null && complete.added().isEmpty() && complete.reused().size() == 5,
+                "A complete existing boundary requested a duplicate road");
+    }
+
+    /** Historical nine-edge shape for testing saved roads, never passed to automatic planning. */
+    public record LegacyPair(List<RoadGrid.Edge> edges, List<SpatialIndex.Rect> lots, RoadNetwork.Point outlet) {}
+    public static LegacyPair historicPair(RoadNetwork.Point anchor, RoadGrid.Trait trait) {
+        var east = RoadNetwork.Direction.EAST;
+        var south = RoadNetwork.Direction.SOUTH;
+        var north = RoadNetwork.Direction.NORTH;
+        var middle = RoadGrowth.move(anchor, east, 8);
+        var far = RoadGrowth.move(middle, east, trait.spacing());
+        var northNear = RoadGrowth.move(middle, north, trait.spacing());
+        var southNear = RoadGrowth.move(middle, south, trait.spacing());
+        var northFar = RoadGrowth.move(far, north, trait.spacing());
+        var southFar = RoadGrowth.move(far, south, trait.spacing());
+        var outlet = RoadGrowth.move(far, east, 8);
+        var street = RoadGrid.growthStreet(trait, false);
+        var centreStreet = RoadGrid.growthStreet(trait, true);
+        var roads = List.of(new RoadGrid.Edge(northNear, middle, street), new RoadGrid.Edge(middle, southNear, street),
+                new RoadGrid.Edge(northFar, far, street), new RoadGrid.Edge(far, southFar, street),
+                new RoadGrid.Edge(northNear, northFar, street), new RoadGrid.Edge(southNear, southFar, street),
+                new RoadGrid.Edge(middle, far, centreStreet), new RoadGrid.Edge(anchor, middle, RoadNetwork.Spec.basic()),
+                new RoadGrid.Edge(far, outlet, street));
+        var faces = RoadFaces.detect(insert(new RoadNetwork(), roads));
+        check(faces.size() == 2, "Historical fixture geometry changed");
+        return new LegacyPair(roads, faces.stream().flatMap(face -> face.interior().stream()).toList(), outlet);
     }
 
     private static void benchmark() {
@@ -75,7 +124,7 @@ public final class RoadGridTest {
         var roads = new java.util.ArrayList<RoadNetwork.Segment>();
         for (int i = 0; i < 4; i++) {
             var start = new RoadNetwork.Point(120 * i, 64, 0);
-            roads.addAll(insert(graph, RoadGrid.draft(start, RoadNetwork.Direction.NORTH, trait, 32, true)));
+            roads.addAll(insert(graph, historicPair(start, trait).edges()));
         }
         for (int count : new int[]{9, 36}) {
             var local = List.copyOf(roads.subList(0, count));

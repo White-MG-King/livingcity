@@ -1,32 +1,12 @@
 package citysim;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Objects;
 
-/**
- * Pure logical road-grid planning for dev.5.
- *
- * <p>This class only produces immutable plans. It does not read or mutate a
- * {@link RoadNetwork}, does not inspect terrain, and does not occupy spatial
- * claims. The caller is responsible for terrain, world-boundary, existing-road
- * and {@link SpatialIndex} admission checks, and for applying traffic only to
- * {@link RoadNetwork.State#DELIVERED} segments.</p>
- */
+/** Road hierarchy, corridor geometry, and terrain constraints shared by street planners. */
 public final class RoadGrid {
-    /** Inclusive range accepted by {@link Trait} and by the orthogonal draft. */
+    /** Preferred spacing range accepted by {@link Trait}. */
     public static final int MIN_SPACING = 24;
     public static final int MAX_SPACING = 64;
-    /** A developable lot must retain at least this many blocks in both axes. */
-    public static final int MIN_LOT_SIDE = 8;
-    /** Hard bound for the whole local draft, in blocks. */
-    public static final int MAX_SPAN = 160;
-
-    /** Short stub from the anchor to the midpoint of the first row. */
-    private static final int ACCESS_STEM = 8;
-    /** Short continuation from the midpoint of the second row. */
-    private static final int OUTLET_STEM = 8;
-
     private static final double[] GRADES = {0.50, 0.40, 0.30, 0.20, 0.12};
     private static final int[] RADII = {0, 2, 4, 8, 16};
     private static final int[] CAPACITIES = {12, 24, 48, 96, 192};
@@ -42,7 +22,7 @@ public final class RoadGrid {
     /**
      * Stable description of a local grid. Percent fields are in the inclusive
      * range 0..100. {@code reserveBias} is 0..2. Fields not used by the simple
-     * orthogonal template are retained for external scoring.
+     * geometry are retained for external scoring.
      */
     public record Trait(Style style, int spacing, int regularity, int enclosure, int mainRatio,
                         int reserveBias, int compactness, int terrainAdaptation, int expansionReserve) {
@@ -185,19 +165,6 @@ public final class RoadGrid {
     }
 
     /**
-     * A local plan. {@code outlet} is the outward end of the exit stub and is
-     * {@code null} for an unsupported (future) style.
-     */
-    public record Draft(List<Edge> edges, List<SpatialIndex.Rect> lots, RoadNetwork.Point outlet) {
-        public Draft {
-            edges = List.copyOf(edges);
-            lots = List.copyOf(lots);
-        }
-
-        public boolean isEmpty() { return edges.isEmpty() && lots.isEmpty() && outlet == null; }
-    }
-
-    /**
      * Inclusive integer redline rectangle. Each axis spans
      * {@code [min-(width-1)/2, max+width/2]}, so an even width is one block
      * wider on the positive side. Works for points, axis-aligned roads and
@@ -227,101 +194,13 @@ public final class RoadGrid {
         return new SpatialIndex.Rect((int) lowX, (int) lowZ, (int) rectWidth, (int) rectDepth);
     }
 
-    /**
-     * Builds the orthogonal two-lot local template.
-     *
-     * <p>The anchor is joined by one entrance stub to the midpoint of the first
-     * row. Seven segmented edges then outline two side-by-side blocks and their
-     * central divider. One exit stub leaves the midpoint of the second row.
-     * Nothing else is connected. For future styles the method returns an empty
-     * draft. A spacing outside 24..64, or a spacing that leaves less than an
-     * 8x8 developable rectangle after redlines, returns {@code null}.</p>
-     *
-     * <p>{@code legacyAccess} makes only the entrance stub use
-     * {@link RoadNetwork.Spec#basic()}, under the assumption that the anchor is
-     * the sole contact with an already delivered legacy road.</p>
-     */
-    public static Draft draft(RoadNetwork.Point anchor, RoadNetwork.Direction direction, Trait trait,
-                              int spacing, boolean legacyAccess) {
-        Objects.requireNonNull(anchor, "anchor");
-        Objects.requireNonNull(direction, "direction");
-        Objects.requireNonNull(trait, "trait");
-        if (trait.style() != Style.ORTHOGONAL) return new Draft(List.of(), List.of(), null);
-        if (spacing < MIN_SPACING || spacing > MAX_SPACING) return null;
-        if (!coordinatesSafe(anchor)) return null;
-
-        Level baseLevel = Level.ALLEY;
-        Level mainLevel = advance(baseLevel, 1);
-        int mainGroups = mainGroups(trait.mainRatio());
-        Level centerLevel = mainGroups >= 1 ? mainLevel : baseLevel;
-        Level sideLevel = mainGroups >= 2 ? mainLevel : baseLevel;
-        Level rowLevel = mainGroups >= 3 ? mainLevel : baseLevel;
-        Level rightLevel = sideLevel;
-        if (trait.regularity() < 60) {
-            // Lower regularity permits one side to be one step wider; higher
-            // regularity keeps the two sides balanced.
-            rightLevel = advance(rightLevel, 1);
-        }
-
-        RoadNetwork.Spec baseSpec = reserve(baseLevel, trait.reserveBias());
-        RoadNetwork.Spec entrySpec = legacyAccess ? RoadNetwork.Spec.basic() : baseSpec;
-        RoadNetwork.Spec exitSpec = baseSpec;
-        RoadNetwork.Spec centerSpec = reserve(centerLevel, trait.reserveBias());
-        RoadNetwork.Spec leftSpec = reserve(sideLevel, trait.reserveBias());
-        RoadNetwork.Spec rightSpec = reserve(rightLevel, trait.reserveBias());
-        RoadNetwork.Spec rowSpec = reserve(rowLevel, trait.reserveBias());
-
-        int stem = Math.max(ACCESS_STEM, rowSpec.reserveWidth() / 2 + 4);
-        int top = stem + spacing;
-        RoadNetwork.Point bl = local(anchor, direction, stem, -spacing);
-        RoadNetwork.Point bm = local(anchor, direction, stem, 0);
-        RoadNetwork.Point br = local(anchor, direction, stem, spacing);
-        RoadNetwork.Point tl = local(anchor, direction, top, -spacing);
-        RoadNetwork.Point tm = local(anchor, direction, top, 0);
-        RoadNetwork.Point tr = local(anchor, direction, top, spacing);
-        RoadNetwork.Point outlet = local(anchor, direction, top + OUTLET_STEM, 0);
-
-        var edges = new ArrayList<Edge>(9);
-        // Seven core segments: two split row segments on each row, two sides,
-        // and the central divider. No non-existent shortcut is added.
-        edges.add(new Edge(bl, bm, rowSpec));
-        edges.add(new Edge(bm, br, rowSpec));
-        edges.add(new Edge(tl, tm, rowSpec));
-        edges.add(new Edge(tm, tr, rowSpec));
-        edges.add(new Edge(bl, tl, leftSpec));
-        edges.add(new Edge(br, tr, rightSpec));
-        edges.add(new Edge(bm, tm, centerSpec));
-        // One entrance stub at the anchor and one exit stub at the far midpoint.
-        edges.add(new Edge(anchor, bm, entrySpec));
-        edges.add(new Edge(tm, outlet, exitSpec));
-
-        SpatialIndex.Rect west = lot(edges, anchor, direction, -spacing, 0, stem, top);
-        SpatialIndex.Rect east = lot(edges, anchor, direction, 0, spacing, stem, top);
-        if (west == null || east == null) return null;
-        if (west.width() < MIN_LOT_SIDE || west.depth() < MIN_LOT_SIDE
-                || east.width() < MIN_LOT_SIDE || east.depth() < MIN_LOT_SIDE) {
-            return null;
-        }
-        for (SpatialIndex.Rect lot : List.of(west, east)) {
-            for (Edge edge : edges) {
-                if (lot.intersects(edge.footprint())) return null;
-            }
-        }
-        if (!withinSpan(anchor, outlet, edges, List.of(west, east))) return null;
-
-        return new Draft(edges, List.of(west, east), outlet);
-    }
-
-    private static int mainGroups(int mainRatio) {
-        if (mainRatio <= 0) return 0;
-        if (mainRatio < 50) return 1;
-        if (mainRatio < 85) return 2;
-        return 3;
-    }
-
     private static Level advance(Level level, int steps) {
         int index = Math.min(Level.values().length - 1, level.ordinal() + steps);
         return Level.values()[index];
+    }
+
+    public static RoadNetwork.Spec growthStreet(Trait trait, boolean backbone) {
+        return reserve(backbone && trait.mainRatio() > 0 ? Level.LOCAL : Level.ALLEY, trait.reserveBias());
     }
 
     private static RoadNetwork.Spec reserve(Level level, int bias) {
@@ -330,132 +209,4 @@ public final class RoadGrid {
                 road.maxGrade(), road.minRadius(), road.capacity(), road.frontage(), road.buildCost(), road.maintenanceCost(), road.era());
     }
 
-    private static boolean coordinatesSafe(RoadNetwork.Point anchor) {
-        long x = anchor.x();
-        long z = anchor.z();
-        return x - MAX_SPAN >= Integer.MIN_VALUE && x + MAX_SPAN <= Integer.MAX_VALUE
-                && z - MAX_SPAN >= Integer.MIN_VALUE && z + MAX_SPAN <= Integer.MAX_VALUE;
-    }
-
-    private static RoadNetwork.Point local(RoadNetwork.Point anchor, RoadNetwork.Direction direction, int u, int v) {
-        int perpX = -direction.dz;
-        int perpZ = direction.dx;
-        long x = (long) anchor.x() + (long) direction.dx * u + (long) perpX * v;
-        long z = (long) anchor.z() + (long) direction.dz * u + (long) perpZ * v;
-        if (x < Integer.MIN_VALUE || x > Integer.MAX_VALUE || z < Integer.MIN_VALUE || z > Integer.MAX_VALUE) {
-            throw new IllegalArgumentException("Local grid coordinate overflow");
-        }
-        return new RoadNetwork.Point((int) x, anchor.y(), (int) z);
-    }
-
-    /**
-     * Computes one developable rectangle from the redlines that actually bound
-     * it. The calculation is done in local (u,v) coordinates so that mirroring
-     * and the world-axis asymmetry of {@link #redline} are handled consistently.
-     */
-    private static SpatialIndex.Rect lot(List<Edge> edges, RoadNetwork.Point anchor,
-                                         RoadNetwork.Direction direction,
-                                         int v0, int v1, int u0, int u1) {
-        int uSign = direction.dx != 0 ? direction.dx : direction.dz;
-        int perpX = -direction.dz;
-        int perpZ = direction.dx;
-        int vSign = perpX != 0 ? perpX : perpZ;
-
-        int uLow = u0;
-        int uHigh = u1;
-        int vLow = v0;
-        int vHigh = v1;
-        for (Edge edge : edges) {
-            int au = localU(edge.a(), anchor, direction);
-            int bu = localU(edge.b(), anchor, direction);
-            int av = localV(edge.a(), anchor, direction);
-            int bv = localV(edge.b(), anchor, direction);
-            int width = edge.spec().reserveWidth();
-            if (au == bu) {
-                // A row road. It constrains the u axis if its v span can reach
-                // this block; the grid only ever produces full-width rows.
-                if (Math.max(av, bv) < v0 || Math.min(av, bv) > v1) continue;
-                int low = au - lowerExtent(width, uSign);
-                int high = au + upperExtent(width, uSign);
-                if (au <= u0) {
-                    uLow = Math.max(uLow, high + 1);
-                } else if (au >= u1) {
-                    uHigh = Math.min(uHigh, low - 1);
-                } else {
-                    return null; // A road through the middle cannot leave one rectangle.
-                }
-            } else if (av == bv) {
-                // A longitudinal road. It constrains the v axis when its u span
-                // reaches this block.
-                if (Math.max(au, bu) < u0 || Math.min(au, bu) > u1) continue;
-                int low = av - lowerExtent(width, vSign);
-                int high = av + upperExtent(width, vSign);
-                if (av <= v0) {
-                    vLow = Math.max(vLow, high + 1);
-                } else if (av >= v1) {
-                    vHigh = Math.min(vHigh, low - 1);
-                } else {
-                    return null;
-                }
-            } else {
-                return null; // The orthogonal template never produces diagonals.
-            }
-        }
-        if (uLow > uHigh || vLow > vHigh) return null;
-
-        RoadNetwork.Point first = local(anchor, direction, uLow, vLow);
-        RoadNetwork.Point second = local(anchor, direction, uHigh, vHigh);
-        int minX = Math.min(first.x(), second.x());
-        int maxX = Math.max(first.x(), second.x());
-        int minZ = Math.min(first.z(), second.z());
-        int maxZ = Math.max(first.z(), second.z());
-        return new SpatialIndex.Rect(minX, minZ, maxX - minX + 1, maxZ - minZ + 1);
-    }
-
-    private static int lowerExtent(int width, int sign) {
-        return sign > 0 ? (width - 1) / 2 : width / 2;
-    }
-
-    private static int upperExtent(int width, int sign) {
-        return sign > 0 ? width / 2 : (width - 1) / 2;
-    }
-
-    private static int localU(RoadNetwork.Point point, RoadNetwork.Point anchor,
-                              RoadNetwork.Direction direction) {
-        int dx = point.x() - anchor.x();
-        int dz = point.z() - anchor.z();
-        return dx * direction.dx + dz * direction.dz;
-    }
-
-    private static int localV(RoadNetwork.Point point, RoadNetwork.Point anchor,
-                              RoadNetwork.Direction direction) {
-        int perpX = -direction.dz;
-        int perpZ = direction.dx;
-        int dx = point.x() - anchor.x();
-        int dz = point.z() - anchor.z();
-        return dx * perpX + dz * perpZ;
-    }
-
-    private static boolean withinSpan(RoadNetwork.Point anchor, RoadNetwork.Point outlet,
-                                      List<Edge> edges, List<SpatialIndex.Rect> lots) {
-        long minX = Math.min(anchor.x(), outlet.x());
-        long maxX = Math.max(anchor.x(), outlet.x());
-        long minZ = Math.min(anchor.z(), outlet.z());
-        long maxZ = Math.max(anchor.z(), outlet.z());
-        for (Edge edge : edges) {
-            for (RoadNetwork.Point point : List.of(edge.a(), edge.b())) {
-                minX = Math.min(minX, point.x());
-                maxX = Math.max(maxX, point.x());
-                minZ = Math.min(minZ, point.z());
-                maxZ = Math.max(maxZ, point.z());
-            }
-        }
-        for (SpatialIndex.Rect lot : lots) {
-            minX = Math.min(minX, lot.x());
-            maxX = Math.max(maxX, lot.maxX());
-            minZ = Math.min(minZ, lot.z());
-            maxZ = Math.max(maxZ, lot.maxZ());
-        }
-        return maxX - minX <= MAX_SPAN && maxZ - minZ <= MAX_SPAN;
-    }
 }

@@ -47,6 +47,28 @@ public final class CityRegistry extends PersistentState {
     public CitySpaces spaces() { return spaces; }
     public CityRoadNetwork roadNetwork() { return roadNetwork; }
     public CityGridPlanning gridPlanning() { return gridPlanning; }
+
+    public Map<String, Object> developmentStatus(int id) {
+        var city = byId(id);
+        if (city == null) return Map.of();
+        var development = city.land.development;
+        var demand = development.snapshotDemand();
+        return Map.of("policy", development.policy().name(), "buildings", demand.buildings(),
+                "demandArea", demand.squareMetres(), "reservedArea", gridPlanning.reservedLand(id),
+                "usedArea", development.usedArea(), "sites", development.plannedCount(), "reason", city.land.siteStatus());
+    }
+
+    public boolean cancelDevelopment(int cityId, int building, long tick) {
+        var city = byId(cityId);
+        return city != null && city.land.cancelUnstartedDevelopment(city, building, tick);
+    }
+
+    public void configureDevelopment(int id, citysim.DevelopmentPolicy policy) {
+        var city = byId(id);
+        if (city == null || !city.isFounded()) throw new IllegalArgumentException("城市不存在");
+        city.land.development.policy(policy);
+        city.markDirty();
+    }
     public long landRevision() { return landRevision; }
     public List<ChunkPos> claimedChunks(int limit) {
         if (limit < 1 || limit > citysim.MapBatch.CHUNK_LIMIT || owners.size() > limit) {
@@ -186,12 +208,19 @@ public final class CityRegistry extends PersistentState {
 
 
     public void tickExpansion(ServerWorld world, CityData city) {
+        var site = city.land.development.waiting();
         var claimed = tryTimedExpansion(city, key -> {
             int x = CityData.xOf(key), z = CityData.zOf(key);
             if (!world.getWorldBorder().contains(new ChunkPos(x, z))) return false;
             var terrain = com.livingcity.web.CityMapTerrain.developmentLand(world, x, z, citysim.TerrainWorkQueue.Priority.P1);
             return terrain != null && terrain.ordinary();
-        }, key -> com.livingcity.web.CityMapTerrain.developmentCost(world, CityData.xOf(key), CityData.zOf(key)));
+        }, key -> {
+            double cost = com.livingcity.web.CityMapTerrain.developmentCost(world, CityData.xOf(key), CityData.zOf(key));
+            if (site == null) return cost;
+            int dx = Math.abs(CityData.xOf(key) - (site.approach().getX() >> 4));
+            int dz = Math.abs(CityData.zOf(key) - (site.approach().getZ() >> 4));
+            return cost - Math.max(0, 7 - dx - dz);
+        });
         claimed.ifPresent(key -> {
             int x = CityData.xOf(key), z = CityData.zOf(key);
             // Unloaded claims enter the physical survey queue when their chunk loads.

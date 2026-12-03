@@ -18,7 +18,7 @@ final class CityGridSave {
 
     static NbtCompound write(CityGridPlanning.Save save) {
         var tag = new NbtCompound();
-        tag.putInt("version", 1);
+        tag.putInt("version", 2);
         tag.putLong("nextBlock", save.nextBlock());
         tag.putLongArray("roads", save.roads().stream().mapToLong(Long::longValue).toArray());
         var blocks = new NbtList();
@@ -59,12 +59,14 @@ final class CityGridSave {
             settings.add(row);
         }
         tag.put("settings", settings);
+        tag.putIntArray("roadTests", save.testCities().stream().mapToInt(Integer::intValue).toArray());
         return tag;
     }
 
     static CityGridPlanning.Save read(NbtCompound tag) {
         if (tag.isEmpty()) return null;
-        if (tag.getInt("version") != 1) throw new IllegalArgumentException("Unknown street planning version");
+        int version = tag.getInt("version");
+        if (version < 1 || version > 2) throw new IllegalArgumentException("Unknown street planning version");
         long next = tag.getLong("nextBlock");
         if (next < 1) throw new IllegalArgumentException("Invalid street block ID sequence");
         var roads = ids(tag.getLongArray("roads"));
@@ -111,7 +113,9 @@ final class CityGridSave {
             settings.add(new CityGridPlanning.Settings(city, new RoadGrid.Trait(RoadGrid.Style.valueOf(row.getString("style")),
                     v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7])));
         }
-        return new CityGridPlanning.Save(next, roads, List.copyOf(blocks), List.copyOf(settings));
+        List<Integer> tests = version == 1 ? List.of()
+                : Arrays.stream(tag.getIntArray("roadTests")).filter(id -> id > 0).distinct().boxed().toList();
+        return new CityGridPlanning.Save(next, roads, List.copyOf(blocks), List.copyOf(settings), tests);
     }
 
     private static List<Long> ids(long[] array) {

@@ -28,9 +28,10 @@ final class CityEconomySaveTest {
         check(restored.harness().city.activeProject.targetId==home.id&&restored.harness().city.activeProject.targetLevel==2,"Upgrade target lost on load");
         var projection=new CityData();projection.foundCity(new BlockPos(8,64,8));
         var upgradedHome=projection.harness().city.placeExisting(BuildingKind.HOUSE,12);upgradedHome.level=3;
-        check(projection.land.hasRemoteDemand(projection),"Upgrade finishing early prevented the base building from ever appearing");
+        int unplacedBeforeAnchor = projection.land.development.demand(projection, 0).buildings();
+        check(unplacedBeforeAnchor > 0,"Upgrade finishing early dropped the base building space demand");
         projection.setBuildingAnchor(upgradedHome.id,new BlockPos(20,64,8));
-        check(!projection.land.hasRemoteDemand(projection),"Missing upgrade artwork repeatedly requested remote chunks");
+        check(projection.land.development.demand(projection, 20).buildings()==unplacedBeforeAnchor-1,"Missing upgrade artwork created a second site for an anchored building");
         var old=new CityData();old.foundCity(new BlockPos(24,64,8));var legacy=old.writeNbt(new NbtCompound());
         var n=legacy.getCompound("ledger");n.remove("economy");n.putInt("schemaVersion",4);n.putDouble("timber",37);n.putDouble("stone",29);n.putDouble("foodPoints",12345);
         var migrated=CityData.fromNbt(legacy);var m=migrated.harness().city;

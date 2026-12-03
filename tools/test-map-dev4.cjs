@@ -44,6 +44,8 @@ const plannedRoad = {id:45,city:1,points:[{x:15,y:64,z:3},{x:25,y:64,z:3}],width
 const plannedBlock = {id:61,city:1,ring:[{x:16,y:64,z:6},{x:31,y:64,z:6},{x:31,y:64,z:19},{x:16,y:64,z:19}],
  interior:[{x:18,z:9,width:10,depth:9}],area:90,state:'AWAITING_PREPARATION',roads:[45,46,47,48],
  terrain:{minY:63,maxY:64,meanCost:.2,observed:1,estimated:2}};
+const grownSite={id:21,city:1,block:61,rect:{x:10,z:10,width:4,depth:4},grade:64,zone:'RESIDENTIAL',state:'DELIVERED',
+ cut:2,fill:1,earthwork:4,reason:'建筑已落成',blueprint:'house_4bed_compact',rotation:'NONE'};
 const planningTrait={style:'ORTHOGONAL',spacing:32,regularity:90,enclosure:80,mainRatio:25,reserveBias:1,compactness:70,terrainAdaptation:70,expansionReserve:50};
 const town = {...city, chunks:[{x:0,z:0},{x:1,z:0}],roads:[{x:13,z:8}],
  buildings:[{id:21,kind:'HOUSE',x:10,z:10,level:1,sync:'synced',beds:3}],
@@ -64,6 +66,7 @@ const war = {relations:[],armies:[{city:1,nation:7,x:11,z:8,soldiers:20,organiza
  guards:[{city:1,soldiers:7}],reports:[]};
 const seen = {summaries:[], renders:[], objects:[], actions:[], debug:[], unexpected:[], offlineStates:0};
 const leases = new Set();
+let roadTestMode=false;
 let batch,blocksRender=false,abortedRenders=0,modernOffline=false;
 const summary = () => ({protocol:4,mode:'live',present:true,editable:true,world:'地图测试',cycles:30,
  speed:5,effective:leases.size?0:5,gamePaused:false,suspended:!!leases.size,limit:128,layer:'surface',cities:[city],player:hall});
@@ -103,7 +106,7 @@ const fixture = http.createServer(async (req,res) => {
     await delay(650);
     if (res.destroyed) return;
    }
-   json(params.rev===revision?{revision,unchanged:true}:{revision,unchanged:false,state:{mode:'live',cities:[town],expeditions:[],voyages:[]}});
+   json(params.rev===revision?{revision,unchanged:true}:{revision,unchanged:false,state:{mode:'live',cities:[town],expeditions:[],voyages:[],development:[grownSite],streetBlocks:[plannedBlock],designRoads:[plannedRoad]}});
    return;
   }
   case '/api/object': {
@@ -111,10 +114,10 @@ const fixture = http.createServer(async (req,res) => {
    const {type,tab,page}=params;
    let data=overview,total=1;
    if(type==='nation')data={id:7,name:'松原',cities:[city]};
-   if(type==='building')data={...town.buildings[0],state:'ACTIVE',width:4,depth:4,busy:true};
+   if(type==='building')data={...town.buildings[0],state:'ACTIVE',width:4,depth:4,busy:true,development:grownSite};
    if(type==='chunk')data={chunk:{x:Number(params.x)>>4,z:Number(params.z)>>4,owner:1,loaded:true},land};
    if(type==='road')data={road:plannedRoad,section:{lanes:2,sidewalks:0,greenery:0,median:0,reserved:6},capacity:0,blocks:[61],trait:planningTrait};
-   if(type==='block')data={block:plannedBlock,surveyedLots:1,occupiedLots:0,trait:planningTrait};
+   if(type==='block')data={block:plannedBlock,surveyedLots:1,occupiedLots:0,trait:planningTrait,development:[grownSite]};
    if(type==='city'&&tab==='inventory'){
     total=54;data={...economy,
      items:[{slot:page==='0'?0:36,item:page==='0'?'minecraft:bread':'minecraft:diamond',count:8}]};
@@ -133,6 +136,8 @@ const fixture = http.createServer(async (req,res) => {
   case '/api/map/point':json({source:'saved',connectedWaterCells:0,ground:{y:64,biome:'plains',material:'grass_block'},land});return;
   case '/api/map/debug':
    seen.debug.push(params);json({
+    development:params.planningCity?{policy:'STANDARD',buildings:5,demandArea:400,reservedArea:720,usedArea:80,reason:'等待实景地基验收'}:undefined,
+    planning:params.planningCity?{city:Number(params.planningCity),roads:9,blocks:2,testMode:roadTestMode,result:'暂未提交',reason:'等待候选区块地形缓存'}:undefined,
     roads:[{id:1,points:[{x:10,y:65,z:3},{x:15,y:65,z:3}],width:2,state:'PLANNED'}],
     streets:[plannedRoad],blocks:[plannedBlock],
     ends:[{x:15,y:65,z:3,city:1}],spaces:[{id:5,role:'ROAD',x:10,z:2,width:5,depth:3}],
@@ -141,6 +146,7 @@ const fixture = http.createServer(async (req,res) => {
   case '/api/action': {
    let body='';for await(const chunk of req)body+=chunk;
    const action=JSON.parse(body);seen.actions.push(action);
+   if(action.action==='roadTestMode')roadTestMode=action.enabled;
    if(action.action==='window')leases.delete(action.id);
    if(action.action==='mapBatch'){
     const state={start:'running',pause:'paused',resume:'running',cancel:'cancelled'}[action.op];
@@ -197,6 +203,15 @@ async function run() {
  assert(await value("[...current.cells.values()].flatMap(cell=>cell.points).some(point=>point.type==='quarry' && point.label.includes('已投产'))"));
  assert(await value("document.querySelector('#cityListPanel').hidden && !document.querySelector('#cities').children.length"));
  assert.equal(seen.objects.length,0,'Object details must be lazy');
+ assert(await value(`(()=>{
+  const preview=mapData({data:{cities:{1:{townHall:0n,ledger:{buildings:[
+   {id:90,kind:'HOUSE',state:'ACTIVE',bedCount:4},{id:91,kind:'HOUSE',state:'ACTIVE',bedCount:4}
+  ]},virtualSites:{90:{x:40,z:40,width:7,depth:9}},buildingPlots:{91:{x:62,z:16,width:7,depth:9}}}}}});
+  const pins=[...preview.cells.values()].flatMap(cell=>cell.points).filter(pin=>pin.buildingId);
+  return pins.length===1&&pins[0].buildingId===91&&preview.plots.length===1&&preview.plots[0].id===91
+   &&preview.list[0].beds===8;
+ })()`),'Old map-only guesses must not render, and booked locations and ledger beds must remain');
+ assert(await value("geometryState.development[0].zone==='RESIDENTIAL' && geometryState.development[0].grade===64"));
  await value('window.stableMap=current');
  await until(()=>seen.renders.some(row=>row.rev),'conditional render refresh');
  assert(await value('window.stableMap===current'),'Unchanged render rebuilt the current map');
@@ -227,6 +242,7 @@ async function run() {
  assert(await value("[...document.querySelectorAll('.objectWindow button')].find(button=>button.textContent==='排入建设工程').disabled"));
  await click('[data-object="building"]');await rightClick(11,11);
  await until(()=>has('.objectWindow[data-type="building"]','住宅 #21'),'building plot hit test');
+ assert(await has('.objectWindow[data-type="building"]','已交付 · Y 64'));
  assert(await value("[...document.querySelectorAll('.objectWindow[data-type=building] button')].find(button=>button.textContent==='升级').disabled"));
  await click('[data-object="nation"]');await rightClick(9,9);
  await until(()=>has('.objectWindow[data-type="nation"]','松原'),'nation detail');
@@ -244,6 +260,19 @@ async function run() {
  assert(await value('cx===11.5&&cz===8.5'));
  await click('.objectWindow[data-type="world"] .inspectHead button');
  assert.equal(seen.debug.length,0,'Debug data is opt in');
+ await click('#debugLayers summary');
+ await until(()=>has('#planningSummary','规划路段 9'),'planning counts without overlays').catch(async error=>{
+  console.error('Planning debug',seen.debug,await value("({open:document.querySelector('#debugLayers').open, summary:document.querySelector('#planningSummary').textContent,status:document.querySelector('#debugStatus').textContent,city:document.querySelector('#planningCity').value})"));
+  throw error;
+ });
+ assert(await has('#planningSummary','等待候选区块地形缓存'));
+ assert(await has('#developmentSummary','待落实 5 栋'));
+ await click('#planningTest');
+ await until(()=>has('#planningTest','关闭首个街区试建'),'road-first test mode enabled');
+ assert(seen.actions.some(row=>row.action==='roadTestMode'&&row.city===1&&row.enabled));
+ await click('#planningTest');
+ await until(()=>has('#planningTest','开启首个街区试建'),'road-first test mode disabled');
+ await click('#debugLayers summary');
  for(const kind of ['roads','ends','spaces','regions'])await click('[data-debug="'+kind+'"]');
  await until(()=>seen.debug.length&&has('#debugStatus','48'),'debug data');
  assert(seen.debug.every(row=>Number(row.w)<=48&&Number(row.h)<=48));
@@ -256,6 +285,7 @@ async function run() {
  await until(()=>value('planningDebug?.blocks?.some(block=>block.id===61)'),'block layer redraw');
  await rightClick(22,13);
  await until(()=>has('.objectWindow[data-type="block"]','红线外净面积 · 90 格²'),'block interior by right click');
+ assert(await has('.objectWindow[data-type="block"]','居住 · 已交付'));
  assert(seen.objects.some(row=>row.type==='road'&&row.id==='45')&&seen.objects.some(row=>row.type==='block'&&row.id==='61'));
  await value("for(const win of [...objectWindows.values()])closeObject(win.key)");
  blocksRender=true;
