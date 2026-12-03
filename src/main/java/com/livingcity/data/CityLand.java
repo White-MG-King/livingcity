@@ -829,7 +829,8 @@ public final class CityLand {
                 development.reject(site, world.getTime(), "领地达到上限 · 重试城内地块");
                 return;
             }
-            reason = "地块待整备 · 等待领地扩张接通入口";
+            development.postpone(site, world.getTime(), "地块待整备 · 等待领地扩张接通入口");
+            reason = development.reason();
             return;
         }
         if (!exactTerritory && (!city.registry.claimPlot(city, plot)
@@ -840,7 +841,8 @@ public final class CityLand {
         }
         if (developmentChunks(site).stream().anyMatch(k -> world.getChunkManager()
                 .getWorldChunk(CityData.xOf(k), CityData.zOf(k)) == null)) {
-            reason = "地块待整备 · 等待预定区块加载";
+            development.postpone(site, world.getTime(), "地块待整备 · 等待预定区块加载");
+            reason = development.reason();
             return;
         }
         var design = CityBlueprint.design(site.blueprint(), site.rotation());
