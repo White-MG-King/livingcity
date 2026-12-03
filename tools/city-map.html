@@ -1233,6 +1233,12 @@ const clientSession=crypto.randomUUID();
 const objectNames={city:'城市',nation:'国家',building:'建筑',chunk:'区块',world:'世界',road:'道路',block:'街区'};
 const roadLevelNames={ALLEY:'巷道',LOCAL:'社区支路',COLLECTOR:'次干道',ARTERIAL:'主干道',STRATEGIC:'战略交通走廊',basic:'接入道路'};
 const roadColors={ALLEY:'#865991',LOCAL:'#62407b',COLLECTOR:'#4c3975',ARTERIAL:'#713d54',STRATEGIC:'#7f362a'};
+const roadPhases={PLANNED:'规划待投入',FUNDING:'工程投入中',AWAITING_CONSTRUCTION:'逻辑已交付 · 待实体施工',
+ BUILDING:'实体施工中',BUILT:'实体已验收',BLOCKED:'施工阻塞',UPGRADING:'断面升级中',CANCELLED:'已取消'};
+const roadPhaseColors={PLANNED:'#8d4e92',FUNDING:'#b58a32',AWAITING_CONSTRUCTION:'#4f7fa8',
+ BUILDING:'#c77a2e',BUILT:'#3f8a5b',BLOCKED:'#b5483b',UPGRADING:'#9b6a2f',CANCELLED:'#777777'};
+function roadPhaseColor(road){return roadPhaseColors[road.phase]||roadColors[road.level]||'#755695';}
+function roadUnderConstruction(road){return ['PLANNED','FUNDING','AWAITING_CONSTRUCTION'].includes(road.phase);}
 const objectTabs={overview:'概览',needs:'需求',inventory:'库存',industry:'产业',population:'人口',buildings:'建筑',war:'外交与战事',trade:'港口贸易'};
 const objectWindows=new Map();
 let offlineProtocolChecked=false,offlineWindows=false;
@@ -1424,6 +1430,12 @@ function drawDevelopment(x0,y0,unit){
   g.fillStyle=zoneColors.RESERVE+'32';
   for(const area of block.interior||[])g.fillRect(...drawing(area));
  }
+ for(const road of geometryState.designRoads||[]){
+  if(!road.paved)continue;
+  const color=roadPhaseColor(road);
+  g.fillStyle=color+(road.phase==='BUILT'?'aa':'70');
+  g.fillRect(...drawing(road.paved));
+ }
  if(!debugLayers.some(layer=>layer.checked&&layer.dataset.debug==='redlines')){
   for(const road of geometryState.designRoads||[]){
    if(!road.redline)continue;
@@ -1455,8 +1467,8 @@ function drawPlanningDebug(x0,y0,unit){
   g.setLineDash([]);
  }
  for(const item of planningDebug.streets||[]){
-  const color=roadColors[item.level]||'#755695';
-  const planned=item.state==='PLANNED';
+  const color=roadPhaseColor(item);
+  const planned=roadUnderConstruction(item);
   g.strokeStyle=color;g.lineWidth=1.25;g.setLineDash(planned?[4,3]:[]);
   if(active('redlines')&&item.redline){
    g.fillStyle=color+'2c';g.fillRect(...position(item.redline));g.strokeRect(...position(item.redline));
@@ -1686,21 +1698,33 @@ function renderObject(win,{data,total,pageSize=32}){
  }else if(win.type==='road'){
   const road=data.road, section=data.section;
   if(!road)return;
+  pair('所属城市','#'+road.city);
   pair('道路等级',roadLevelNames[road.level]||road.level);
-  pair('状态',road.state==='PLANNED'?'规划道路 · 尚未交付':'已交付道路');
+  pair('状态',road.state==='PLANNED'?'规划道路 · 尚未交付':'逻辑已交付道路');
+  if(road.points?.length)pair('设计高程','Y '+road.points[0].y);
+  pair('工程阶段',roadPhases[data.phase]||road.phase||'—');
+  if(data.phase!=='BUILT')pair('实体进度',(data.progress??0)+'%');
+  pair('同走廊升级',data.canUpgrade?'下一等级可容纳在现有红线内':'当前红线容不下更高断面');
   pair('红线宽度',road.reserveWidth+' 格');
   pair(road.state==='PLANNED'?'拟铺设宽度':'铺设宽度',road.width+' 格');
   pair('设计通行宽度',road.travelWidth+' 格');
   pair('横断面',section&&'车道 '+section.lanes+' · 人行道 '+section.sidewalks+' · 绿化 '+section.greenery+' · 隔离 '+section.median+' · 预留 '+section.reserved);
   pair('生效通行容量',data.capacity);
+  pair('当前工程工时',(data.paidHours??0).toFixed(1)+' / '+(data.requiredHours??0).toFixed(1));
+  pair('当前工程材料','木材 '+(data.timber??0)+' · 石材 '+(data.stone??0));
+  pair('结算状态',(data.requiredHours??0)<=0?'历史道路 · 无新订单'
+   :(data.paidHours>=(data.requiredHours??0)?'工时已结清':'工时投入中'));
+  if(data.blocked)pair('阻塞原因',data.blocked);
   pair('街区',data.blocks?.map(id=>'#'+id).join('、'));
-  if(road.state==='PLANNED'&&liveAccess){
+  if(liveAccess&&['PLANNED','AWAITING_CONSTRUCTION','BUILT'].includes(data.phase)){
    const levels=document.createElement('select');levels.setAttribute('aria-label','目标道路等级');
    for(const [key,label] of Object.entries(roadLevelNames))if(key!=='basic')levels.add(new Option(label,key));
    if(road.level in roadLevelNames&&road.level!=='basic')levels.value=road.level;
-   const upgrade=makeButton('升级断面',()=>{if(allowed())act({action:'roadUpgrade',city:road.city,segment:road.id,level:levels.value});});
+   const upgrade=makeButton(data.phase==='BUILT'?'升级断面（同红线）':'升级断面',()=>{if(allowed())act({action:'roadUpgrade',city:road.city,segment:road.id,level:levels.value});});
    const cancel=makeButton('取消路段',()=>{if(allowed())act({action:'roadCancel',city:road.city,segment:road.id});});
-   for(const button of [upgrade,cancel]){button.dataset.edit='';button.disabled=!allowed();}
+   upgrade.dataset.edit='';cancel.dataset.edit='';
+   upgrade.disabled=!allowed()||!data.canUpgrade;
+   cancel.disabled=!allowed()||!['PLANNED','AWAITING_CONSTRUCTION'].includes(data.phase);
    const row=document.createElement('div');row.className='row';row.append(levels,upgrade,cancel);body.append(row);
   }
  }else if(win.type==='block'){

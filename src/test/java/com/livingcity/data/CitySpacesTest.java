@@ -30,6 +30,7 @@ public final class CitySpacesTest {
         developmentDemandAndSharedBoundary();
         streetGrowthBuildsCompactMesh();
         streetGrowthFollowsDryCorridor();
+        roadDeliveryAndUpgradeBeforePaving();
         System.out.println("CITY SPACES PASS: runtime anchor updates, stable claims, persisted leases, road graph and legacy projections");
     }
 
@@ -395,6 +396,107 @@ public final class CitySpacesTest {
         var lines = CityRoadNetwork.legacyLines(List.copyOf(measured), measured, Set.of());
         require(lines.size() == 1 && lines.get(0).size() == 3,
                 "Surveyed L-shaped road was not compressed into one legacy line");
+    }
+
+    private static void roadDeliveryAndUpgradeBeforePaving() {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 64, 8));
+        require(city != null, "Road delivery fixture city was not founded");
+        var grid = registry.gridPlanning();
+        var trait = citysim.RoadGrid.Trait.standard();
+        var start = new citysim.RoadNetwork.Point(24, 64, 8);
+        var terrain = new CityGridPlanning.Terrain(64, 64, 0, 1, 0);
+        var view = new Rect(-140, -140, 280, 280);
+        var draft = citysim.RoadGridTest.historicPair(start, trait);
+        var added = grid.reserve(city.id, draft.edges(), List.of(), draft.lots(), ignored -> terrain, "验收街区");
+        require(added.accepted(), "Road delivery fixture streets were rejected");
+        long id = added.segmentId();
+        var ledger = city.harness().city;
+        ledger.economy.enabled = false;
+        ledger.timber = 200;
+        ledger.stone = 200;
+        var order = ledger.roadOrder(id);
+        require(order != null && !order.delivered, "Planned road has no one-time engineering order");
+        registry.roadWorks().settle(city);
+        require(registry.roadNetwork().graph().segment(id).state() == citysim.RoadNetwork.State.PLANNED,
+                "An unpaid road received logical delivery");
+        double timber = ledger.timber, stone = ledger.stone;
+        ledger.payRoads(1000);
+        registry.roadWorks().settle(city);
+        var delivered = registry.roadNetwork().graph().segment(id);
+        require(delivered.state() == citysim.RoadNetwork.State.DELIVERED
+                        && delivered.sync() == citysim.RoadNetwork.Sync.PENDING,
+                "Paid road did not enter logical delivery");
+        require(grid.road(id).capacity() > 0, "Logically delivered road has no traffic capacity");
+        require(ledger.timber < timber && ledger.stone < stone, "Road materials were not settled once");
+        var saved = registry.writeNbt(new NbtCompound());
+        var loaded = CityRegistry.read(saved);
+        var loadedSegment = loaded.roadNetwork().graph().segment(id);
+        require(loadedSegment.state() == citysim.RoadNetwork.State.DELIVERED
+                        && loadedSegment.sync() == citysim.RoadNetwork.Sync.PENDING,
+                "Logical delivery or physical waiting state was lost on reload");
+        var loadedLedger = loaded.byId(city.id).harness().city;
+        require(loadedLedger.roadOrder(id) != null && loadedLedger.roadOrder(id).delivered,
+                "Road order or payment was lost on reload");
+        double loadedTimber = loadedLedger.timber, loadedStone = loadedLedger.stone;
+        loadedLedger.payRoads(1000);
+        require(loadedLedger.timber == loadedTimber && loadedLedger.stone == loadedStone,
+                "Reload charged a delivered road again");
+        require(loaded.gridPlanning().road(id).capacity() > 0, "Reloaded road lost logical capacity");
+        require(grid.cancel(city.id, id, ignored -> terrain).accepted(),
+                "A delivered road that has not started paving cannot be cancelled");
+        require(registry.roadNetwork().graph().segment(id).state() == citysim.RoadNetwork.State.CANCELLED
+                        && ledger.roadOrder(id) == null,
+                "Cancelling an unstarted road left a live order or state");
+
+        var upgrade = new CityRegistry();
+        var upgradedCity = upgrade.found(new BlockPos(8, 64, 8));
+        require(upgradedCity != null, "Upgrade fixture city was not founded");
+        var upgradeGrid = upgrade.gridPlanning();
+        var wideTrait = new citysim.RoadGrid.Trait(trait.style(), trait.spacing(), trait.regularity(),
+                trait.enclosure(), trait.mainRatio(), 1, trait.compactness(), trait.terrainAdaptation(),
+                trait.expansionReserve());
+        var upgradeDraft = citysim.RoadGridTest.historicPair(new citysim.RoadNetwork.Point(24, 64, 8), wideTrait);
+        var upgraded = upgradeGrid.reserve(upgradedCity.id, upgradeDraft.edges(), List.of(), upgradeDraft.lots(),
+                ignored -> terrain, "升级街区");
+        require(upgraded.accepted(), "Upgrade fixture streets were rejected");
+        var upgradeLedger = upgradedCity.harness().city;
+        upgradeLedger.economy.enabled = false;
+        upgradeLedger.timber = 200;
+        upgradeLedger.stone = 200;
+        upgradeLedger.payRoads(1000);
+        upgrade.roadWorks().settle(upgradedCity);
+        long upgradeId = upgradeGrid.streets(view).stream()
+                .filter(street -> street.reserveWidth() >= citysim.RoadGrid.Level.LOCAL.redlineWidth())
+                .filter(street -> street.level().equals(citysim.RoadGrid.Level.ALLEY.name()))
+                .findFirst().orElseThrow().id();
+        var blocks = upgradeGrid.drawings(view);
+        var redline = upgradeGrid.road(upgradeId).road().redline();
+        int reserveWidth = upgradeGrid.road(upgradeId).road().reserveWidth();
+        var upgradeResult = upgradeGrid.upgrade(upgradedCity.id, upgradeId, citysim.RoadGrid.Level.LOCAL);
+        require(upgradeResult.accepted(), "Same-corridor upgrade was not queued: " + upgradeResult.reason()
+                + " / " + upgrade.roadNetwork().graph().segment(upgradeId).spec());
+        require(upgradeLedger.roadOrder(upgradeId).targetLevel == citysim.RoadGrid.Level.LOCAL.ordinal() + 1
+                        && !upgradeLedger.roadOrder(upgradeId).delivered,
+                "Upgrade order was not a separate unpaid investment");
+        require(!upgradeGrid.upgrade(upgradedCity.id, upgradeId, citysim.RoadGrid.Level.COLLECTOR).accepted(),
+                "Upgrade beyond the redline was not rejected");
+        upgradeLedger.payRoads(upgradeLedger.roadOrder(upgradeId).requiredHours);
+        upgrade.roadWorks().settle(upgradedCity);
+        var section = upgrade.roadNetwork().graph().segment(upgradeId);
+        require(section.spec().level() == citysim.RoadGrid.Level.LOCAL.ordinal() + 1
+                        && section.spec().paveWidth() == citysim.RoadGrid.Level.LOCAL.pavingWidth()
+                        && section.spec().reserveWidth() == reserveWidth,
+                "Same-corridor upgrade changed the wrong width fields");
+        require(section.state() == citysim.RoadNetwork.State.DELIVERED
+                        && section.sync() == citysim.RoadNetwork.Sync.PENDING
+                        && upgradeGrid.road(upgradeId).road().redline().equals(redline)
+                        && upgradeGrid.drawings(view).equals(blocks),
+                "Upgrade changed block boundaries or did not request repaving");
+        double paidTimber = upgradeLedger.timber, paidStone = upgradeLedger.stone;
+        upgradeLedger.payRoads(100);
+        require(upgradeLedger.timber == paidTimber && upgradeLedger.stone == paidStone,
+                "Upgrade cost was settled more than once");
     }
 
     private static void require(boolean ok, String message) {

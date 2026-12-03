@@ -138,6 +138,46 @@ public final class RoadGrid {
                 requested.maintenanceCost(), requested.era());
     }
 
+    /**
+     * Logical delivery cost in work hours. It grows with length, hierarchy and
+     * the reserved corridor, so a wide strategic corridor is never paid like a
+     * four-block alley. Physical block work is not charged a second time.
+     */
+    public static double buildHours(RoadNetwork.Spec spec, int length) {
+        Objects.requireNonNull(spec, "spec");
+        if (length < 1) throw new IllegalArgumentException("Road length must be positive");
+        return length * (0.35 * spec.buildCost() + 0.04 * spec.reserveWidth() + 0.01 * spec.paveWidth());
+    }
+
+    /** Minimal material claim paid once when a road's logical work completes. */
+    public static int buildTimber(RoadNetwork.Spec spec, int length) {
+        Objects.requireNonNull(spec, "spec");
+        return Math.max(1, (length + 7) / 8);
+    }
+
+    public static int buildStone(RoadNetwork.Spec spec, int length) {
+        Objects.requireNonNull(spec, "spec");
+        return Math.max(1, (length + 15) / 16);
+    }
+
+    /** Additional hours for widening a section inside the existing redline. */
+    public static double upgradeHours(RoadNetwork.Spec existing, RoadNetwork.Spec target, int length) {
+        Objects.requireNonNull(existing, "existing");
+        Objects.requireNonNull(target, "target");
+        if (length < 1) throw new IllegalArgumentException("Road length must be positive");
+        int widened = Math.max(0, target.paveWidth() - existing.paveWidth());
+        int stepped = Math.max(0, target.level() - existing.level());
+        return length * (0.4 + 0.15 * widened + 0.1 * stepped);
+    }
+
+    public static int upgradeTimber(RoadNetwork.Spec existing, RoadNetwork.Spec target, int length) {
+        return Math.max(1, (int) Math.ceil(length * Math.max(1, target.paveWidth() - existing.paveWidth()) / 16.0));
+    }
+
+    public static int upgradeStone(RoadNetwork.Spec existing, RoadNetwork.Spec target, int length) {
+        return Math.max(1, (int) Math.ceil(length * Math.max(1, target.paveWidth() - existing.paveWidth()) / 32.0));
+    }
+
     public static boolean allowedGround(LandSuitability.Evaluation value, Edge edge, int seaLevel,
                                         LandSuitability.Settings thresholds) {
         if (value == null || !value.ordinary() || value.profile() == null) return false;

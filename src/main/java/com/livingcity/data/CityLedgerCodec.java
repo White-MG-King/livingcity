@@ -33,8 +33,8 @@ import java.util.Random;
  */
 public final class CityLedgerCodec {
 
-    /** v3 增加木石库存与产业进度，v2 增加让位工程。 */
-    public static final int SCHEMA_VERSION = 5;
+    /** v6 增加道路工程订单；v3 增加木石库存与产业进度，v2 增加让位工程。 */
+    public static final int SCHEMA_VERSION = 6;
     private static final com.google.gson.Gson JSON = new com.google.gson.Gson();
 
     private static final String KEY = "ledger";
@@ -86,6 +86,11 @@ public final class CityLedgerCodec {
         if (city.activeProject != null) n.put("activeProject", writeProject(city.activeProject));
         if (city.deferredProject != null) n.put("deferredProject", writeProject(city.deferredProject));
         if (city.hardEvent != null) n.put("hardEvent", writeHardEvent(city.hardEvent));
+        if (!city.roadOrders.isEmpty()) {
+            NbtList roads = new NbtList();
+            for (var order : city.roadOrders.values()) roads.add(writeRoadOrder(order));
+            n.put("roadOrders", roads);
+        }
 
         n.put("chronicle", writeChronicle(city.chronicle));
         n.putIntArray("materializationPool", intArray(city.materializationPool));
@@ -151,6 +156,12 @@ public final class CityLedgerCodec {
         city.hardEvent = n.contains("hardEvent", NbtElement.COMPOUND_TYPE)
                 ? readHardEvent(n.getCompound("hardEvent")) : null;
 
+        city.roadOrders.clear();
+        for (NbtElement e : n.getList("roadOrders", NbtElement.COMPOUND_TYPE)) {
+            var order = readRoadOrder((NbtCompound) e);
+            if (order != null) city.roadOrders.put(order.id, order);
+        }
+
         // 编年史：只保留最近 200 条（任务单契约）
         List<Chronicle.Entry> old = city.chronicle.entries();
         old.clear();
@@ -190,8 +201,8 @@ public final class CityLedgerCodec {
             // v1 无让位工程，其余字段（含随机流）格式完全相同。
             n.remove("deferredProject");
             n.putInt("schemaVersion", SCHEMA_VERSION);
-        } else if (from == 2 || from == 3 || from == 4) {
-            n.putInt("schemaVersion", SCHEMA_VERSION); // Absent warehouse fields read as zero.
+        } else if (from == 2 || from == 3 || from == 4 || from == 5) {
+            n.putInt("schemaVersion", SCHEMA_VERSION); // Absent warehouse and road order fields read as zero.
         } else if (from < SCHEMA_VERSION) {
             throw new IllegalStateException("缺少账本 schema 迁移函数: v" + from + " -> v" + SCHEMA_VERSION);
         }
@@ -278,6 +289,30 @@ public final class CityLedgerCodec {
             return ctor.newInstance(kind, n, requiredHours);
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("核心 Project 恢复构造器不可用（核心接口缺口）", e);
+        }
+    }
+
+    private static NbtCompound writeRoadOrder(CityLedger.RoadOrder order) {
+        NbtCompound n = new NbtCompound();
+        n.putLong("id", order.id);
+        n.putInt("targetLevel", order.targetLevel);
+        n.putDouble("requiredHours", order.requiredHours);
+        n.putDouble("paidHours", order.paidHours);
+        n.putInt("timber", order.timber);
+        n.putInt("stone", order.stone);
+        n.putBoolean("delivered", order.delivered);
+        return n;
+    }
+
+    private static CityLedger.RoadOrder readRoadOrder(NbtCompound n) {
+        try {
+            var order = new CityLedger.RoadOrder(n.getLong("id"), n.getInt("targetLevel"),
+                    n.getDouble("requiredHours"), n.getInt("timber"), n.getInt("stone"));
+            order.paidHours = Math.max(0, n.getDouble("paidHours"));
+            order.delivered = n.getBoolean("delivered");
+            return order;
+        } catch (IllegalArgumentException invalid) {
+            return null;
         }
     }
 

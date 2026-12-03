@@ -22,6 +22,8 @@ public final class CityConstructionQueue {
             });
     private final Map<Integer, Job> jobs = new LinkedHashMap<>();
     private final Map<Long, Integer> tickets = new HashMap<>();
+    /** Non-building sites (roads, entrances) that reuse the same bounded chunk tickets. */
+    private final Map<String, Set<Long>> holds = new HashMap<>();
     private final Map<Integer, Integer> retry = new HashMap<>();
     private int cityCursor, readyCursor, waiting, blockedSince = -1;
     private long completed, expired;
@@ -66,10 +68,10 @@ public final class CityConstructionQueue {
         int tick = world.getServer().getTicks();
         paused = !running || !budget || !settings.enabled();
         if (!running || !settings.enabled()) {
-            releaseAll(world); blockedSince = -1;
+            releaseAll(world); releaseHolds(world); blockedSince = -1;
         } else if (!budget) {
             if (blockedSince < 0) blockedSince = tick;
-            if (tick - blockedSince >= 100) releaseAll(world);
+            if (tick - blockedSince >= 100) { releaseAll(world); releaseHolds(world); }
         } else {
             blockedSince = -1;
             for (var iterator = jobs.values().iterator(); iterator.hasNext();) {
@@ -118,6 +120,7 @@ public final class CityConstructionQueue {
                 }
             }
         }
+        if (tick % 40 == 0) for (var hold : holds.values()) for (long key : hold) addTicket(world, key);
         var cities = List.copyOf(registry.cities());
         if (tick % 20 == 0) waiting = (int) cities.stream().filter(c -> !jobs.containsKey(c.id) && c.land.needsRemoteChunks(world, c)).count();
         if (paused || jobs.size() >= settings.slots() || cities.isEmpty()) return;
@@ -137,6 +140,43 @@ public final class CityConstructionQueue {
             else acquire(world, job, new LinkedHashSet<>(request.fixed()));
             break;
         }
+    }
+
+    /**
+     * Bounded temporary ticket hold for a server-thread writer outside the
+     * building job. The caller reuses the shared ticket budget and must release
+     * the hold when its site stops. Returns true once every chunk is loaded.
+     */
+    public boolean holdChunks(ServerWorld world, String owner, Set<Long> chunks) {
+        if (closed || paused || chunks.size() > 64) return false;
+        var current = holds.get(owner);
+        if (!chunks.equals(current)) {
+            for (long key : chunks) {
+                var pos = new ChunkPos(CityData.xOf(key), CityData.zOf(key));
+                if (!world.getWorldBorder().contains(pos)) return false;
+            }
+            long added = chunks.stream().filter(key -> !tickets.containsKey(key)).count();
+            int released = current == null ? 0 : (int) current.stream()
+                    .filter(key -> !chunks.contains(key) && tickets.getOrDefault(key, 1) <= 1).count();
+            if (tickets.size() + added - released > CityRules.SurveySettings.CHUNK_LIMIT) return false;
+            if (current != null) for (long key : current) if (!chunks.contains(key)) removeTicket(world, key);
+            for (long key : chunks) if (current == null || !current.contains(key)) {
+                tickets.merge(key, 1, Integer::sum);
+                addTicket(world, key);
+            }
+            holds.put(owner, Set.copyOf(chunks));
+        }
+        return chunks.stream().allMatch(key -> loaded(world, key));
+    }
+
+    public void releaseHold(ServerWorld world, String owner) {
+        var current = holds.remove(owner);
+        if (current != null) for (long key : current) removeTicket(world, key);
+    }
+
+    private void releaseHolds(ServerWorld world) {
+        for (var hold : holds.values()) for (long key : hold) removeTicket(world, key);
+        holds.clear();
     }
 
     public CityData planningCity() {
@@ -212,5 +252,5 @@ public final class CityConstructionQueue {
                 tickets.size(), (int) tickets.keySet().stream().filter(key -> loaded(world, key)).count(), CityRules.SurveySettings.CHUNK_LIMIT,
                 completed, expired, activity);
     }
-    public void close(ServerWorld world) { releaseAll(world); closed = true; workers.shutdownNow(); }
+    public void close(ServerWorld world) { releaseAll(world); releaseHolds(world); closed = true; workers.shutdownNow(); }
 }

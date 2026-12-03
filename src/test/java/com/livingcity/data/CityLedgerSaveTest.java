@@ -71,6 +71,23 @@ public final class CityLedgerSaveTest {
         CityLedgerCodec.read(restoredTradeLedger, tradeTag);
         require(restoredTradeLedger.portLocated && restoredTradeLedger.portWork == 7 && restoredTradeLedger.incomingStone == 8,
                 "Port work or reserved shipment was lost on reload");
+        var roadLedger = new citysim.CityLedger(11, new citysim.CityConfig());
+        roadLedger.timber = 20;
+        roadLedger.stone = 20;
+        require(roadLedger.requestRoad(77, 0, 10, 2, 1), "Road order was not accepted");
+        roadLedger.payRoads(4);
+        var roadTag = new NbtCompound();
+        CityLedgerCodec.write(roadLedger, roadTag);
+        var restoredRoad = new citysim.CityLedger(11, new citysim.CityConfig());
+        CityLedgerCodec.read(restoredRoad, roadTag);
+        require(restoredRoad.roadOrder(77) != null && restoredRoad.roadOrder(77).paidHours == 4
+                        && !restoredRoad.roadOrder(77).delivered,
+                "Road payment progress was lost on reload");
+        restoredRoad.payRoads(6);
+        require(restoredRoad.roadOrder(77).delivered && restoredRoad.timber == 18 && restoredRoad.stone == 19,
+                "Road order paid twice after reload");
+        restoredRoad.payRoads(10);
+        require(restoredRoad.timber == 18 && restoredRoad.stone == 19, "Road materials were charged twice");
     }
 
     private static void testBlueprintFloor() {

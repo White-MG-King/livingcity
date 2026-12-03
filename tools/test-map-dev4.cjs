@@ -40,7 +40,8 @@ const hall = {x:8,z:8};
 const city = {id:1,nationId:7,nationName:'松原',capital:true,hall,pop:9,beds:12,cycle:30};
 const port = {land:{x:14,z:9},berth:{x:4,z:2}};
 const plannedRoad = {id:45,city:1,points:[{x:15,y:64,z:3},{x:25,y:64,z:3}],width:2,reserveWidth:8,
- travelWidth:2,level:'ALLEY',state:'PLANNED',paved:{x:15,z:3,width:12,depth:2},redline:{x:12,z:0,width:18,depth:8}};
+ travelWidth:2,level:'ALLEY',state:'PLANNED',phase:'PLANNED',progress:0,blocked:'',
+ paved:{x:15,z:3,width:12,depth:2},redline:{x:12,z:0,width:18,depth:8}};
 const plannedBlock = {id:61,city:1,ring:[{x:16,y:64,z:6},{x:31,y:64,z:6},{x:31,y:64,z:19},{x:16,y:64,z:19}],
  interior:[{x:18,z:9,width:10,depth:9}],area:90,state:'AWAITING_PREPARATION',roads:[45,46,47,48],
  terrain:{minY:63,maxY:64,meanCost:.2,observed:1,estimated:2}};
@@ -116,7 +117,8 @@ const fixture = http.createServer(async (req,res) => {
    if(type==='nation')data={id:7,name:'松原',cities:[city]};
    if(type==='building')data={...town.buildings[0],state:'ACTIVE',width:4,depth:4,busy:true,development:grownSite};
    if(type==='chunk')data={chunk:{x:Number(params.x)>>4,z:Number(params.z)>>4,owner:1,loaded:true},land};
-   if(type==='road')data={road:plannedRoad,section:{lanes:2,sidewalks:0,greenery:0,median:0,reserved:6},capacity:0,blocks:[61],trait:planningTrait};
+   if(type==='road')data={road:plannedRoad,section:{lanes:2,sidewalks:0,greenery:0,median:0,reserved:6},capacity:0,blocks:[61],trait:planningTrait,
+    phase:'PLANNED',progress:0,blocked:'',requiredHours:12.5,paidHours:0,timber:2,stone:1,canUpgrade:true};
    if(type==='block')data={block:plannedBlock,surveyedLots:1,occupiedLots:0,trait:planningTrait,development:[grownSite]};
    if(type==='city'&&tab==='inventory'){
     total=54;data={...economy,
@@ -281,6 +283,8 @@ async function run() {
  await click('[data-object="road"]');await rightClick(21,4);
  await until(()=>has('.objectWindow[data-type="road"]','红线宽度 · 8 格'),'road detail by right click');
  assert(await has('.objectWindow[data-type="road"]','生效通行容量 · 0'));
+ assert(await has('.objectWindow[data-type="road"]','工程阶段 · 规划待投入'));
+ assert(await has('.objectWindow[data-type="road"]','当前工程工时 · 0.0 / 12.5'));
  await click('[data-object="block"]');
  await until(()=>value('planningDebug?.blocks?.some(block=>block.id===61)'),'block layer redraw');
  await rightClick(22,13);

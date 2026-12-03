@@ -3,6 +3,7 @@ package citysim;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -29,6 +30,32 @@ public class CityLedger {
         Project(BuildingKind kind, int n, double requiredHours) {
             this.kind = kind; this.n = n; this.requiredHours = requiredHours;
         }
+        public double remaining() { return Math.max(0, requiredHours - paidHours); }
+    }
+
+    /**
+     * One funded road or in-corridor upgrade. The logical graph stays the
+     * authority for geometry; this order only records the single payment and
+     * whether the road may enter logical delivery.
+     */
+    public static class RoadOrder {
+        public final long id;
+        public final int targetLevel;
+        public final double requiredHours;
+        public final int timber, stone;
+        public double paidHours;
+        public boolean delivered;
+
+        public RoadOrder(long id, int targetLevel, double requiredHours, int timber, int stone) {
+            if (id <= 0 || targetLevel < 0 || !Double.isFinite(requiredHours) || requiredHours < 0
+                    || timber < 0 || stone < 0) throw new IllegalArgumentException("Invalid road order");
+            this.id = id;
+            this.targetLevel = targetLevel;
+            this.requiredHours = requiredHours;
+            this.timber = timber;
+            this.stone = stone;
+        }
+
         public double remaining() { return Math.max(0, requiredHours - paidHours); }
     }
 
@@ -96,6 +123,79 @@ public class CityLedger {
         }
         activeProject=p;chronicle.log(dayCount,kind.displayName+(target>=0?"升级":"建设")+"已入队");return true;
     }
+
+    /**
+     * Registers the one-time logical cost. Repeating the same order is ignored;
+     * a higher target level replaces a completed order so an upgrade cannot be
+     * paid twice by retries.
+     */
+    public boolean requestRoad(long id, int targetLevel, double requiredHours, int timber, int stone) {
+        var existing = roadOrders.get(id);
+        if (existing != null) {
+            if (!existing.delivered || targetLevel <= existing.targetLevel) return false;
+        }
+        roadOrders.put(id, new RoadOrder(id, targetLevel, requiredHours, timber, stone));
+        return true;
+    }
+
+    /** Reprices an unfinished order after a planned section changes, keeping paid hours. */
+    public boolean repriceRoad(long id, double requiredHours, int timber, int stone) {
+        var existing = roadOrders.get(id);
+        if (existing == null || existing.delivered) return false;
+        var replaced = new RoadOrder(id, existing.targetLevel, requiredHours, timber, stone);
+        replaced.paidHours = Math.min(existing.paidHours, requiredHours);
+        roadOrders.put(id, replaced);
+        return true;
+    }
+
+    public RoadOrder roadOrder(long id) { return roadOrders.get(id); }
+
+    public boolean cancelRoad(long id) {
+        return roadOrders.remove(id) != null;
+    }
+
+    /** Hours still needed by the next order in the sequential payment queue. */
+    public double pendingRoadHours() {
+        for (var order : roadOrders.values()) if (!order.delivered) return order.remaining();
+        return 0;
+    }
+
+    /**
+     * Pays road orders in their insertion order. Hours are spent first; the
+     * material claim is settled once when the hours are complete. A materials
+     * shortage holds the order instead of charging it repeatedly.
+     *
+     * @return hours actually spent
+     */
+    public double payRoads(double hours) {
+        double available = Math.max(0, hours), spent = 0;
+        for (var order : List.copyOf(roadOrders.values())) {
+            if (order.delivered) continue;
+            if (order.paidHours < order.requiredHours - 1e-9) {
+                if (available <= 1e-9) break;
+                double use = Math.min(available, order.requiredHours - order.paidHours);
+                order.paidHours += use;
+                available -= use;
+                spent += use;
+            }
+            if (order.paidHours < order.requiredHours - 1e-9) break;
+            if (!payRoadMaterials(order)) break;
+            order.delivered = true;
+            chronicle.log(dayCount, "道路 #" + order.id + (order.targetLevel > 0 ? " 段升级" : "") + "逻辑交付");
+        }
+        return spent;
+    }
+
+    private boolean payRoadMaterials(RoadOrder order) {
+        if (timber < order.timber || stone < order.stone) return false;
+        if (!takeTimber(order.timber)) return false;
+        if (!takeStone(order.stone)) {
+            addTimber(order.timber);
+            return false;
+        }
+        return true;
+    }
+
     public void addStone(double amount) {
         if(economy.enabled){economy.credit(Stockpile.stacks(CityEconomy.STONE,(long)Math.ceil(amount),64),0);economy.refresh(this);}
         else stone+=amount;
@@ -172,6 +272,8 @@ public class CityLedger {
     /** 住房应急工程和原工地交替施工；让位的一方保留已付款与逐栋交付进度。 */
     public Project deferredProject = null;
     public HardEvent hardEvent = null;
+    /** Order of first payment; roads use surplus labour only and never displace a building project. */
+    public final LinkedHashMap<Long, RoadOrder> roadOrders = new LinkedHashMap<>();
 
     public final Chronicle chronicle = new Chronicle();
 

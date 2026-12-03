@@ -80,8 +80,16 @@ public final class CitySimTicker {
             for (int checked = 0; checked < Math.max(4, cities.size()) && remaining > 0 && System.nanoTime() < deadline; checked++) {
                 var city = cities.get(work.nextWriter(cities.size()));
                 int slice = Math.min(192, remaining);
-                if (!city.land.tickDemolition(world, city, slice) && running && city.land.hasActiveConstruction()) {
-                    city.land.tickSites(world, city, slice, deadline);
+                if (!city.land.tickDemolition(world, city, slice) && running) {
+                    if (city.land.hasActiveConstruction()) {
+                        // Roads get a small share of the same writer turn so a long
+                        // building site cannot starve an entrance road indefinitely.
+                        int building = Math.max(1, slice * 3 / 4);
+                        city.land.tickSites(world, city, building, deadline);
+                        registry.roadWorks().tick(world, city, Math.max(1, slice - building), deadline);
+                    } else {
+                        registry.roadWorks().tick(world, city, slice, deadline);
+                    }
                 }
                 remaining -= slice;
             }

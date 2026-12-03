@@ -49,8 +49,10 @@ public final class CityGridPlanning {
     public record BlockDetail(Block block, int surveyedLots, int occupiedLots, RoadGrid.Trait trait,
                               List<CityDevelopment.Drawing> development) {}
     public record Street(long id, int city, List<Point> points, int width, int reserveWidth, int travelWidth,
-                         String level, String state, Rect paved, Rect redline) {}
-    public record RoadDetail(Street road, RoadGrid.Section section, int capacity, List<Long> blocks, RoadGrid.Trait trait) {}
+                         String level, String state, Rect paved, Rect redline, String phase) {}
+    public record RoadDetail(Street road, RoadGrid.Section section, int capacity, List<Long> blocks, RoadGrid.Trait trait,
+                             String phase, int progress, String blocked, double requiredHours, double paidHours,
+                             int timber, int stone, boolean canUpgrade) {}
     record Settings(int city, RoadGrid.Trait trait) {}
     record Save(long nextBlock, List<Long> roads, List<Block> blocks, List<Settings> settings, List<Integer> testCities) {}
     public record Status(int city, int roads, int blocks, boolean testMode, String result, String reason) {}
@@ -129,6 +131,9 @@ public final class CityGridPlanning {
     private SpatialIndex spaces() { return registry.spaces().index(); }
     private Set<Long> roads(int city) { return roadsByCity.getOrDefault(city, new LinkedHashSet<>()); }
     private Set<Long> blocks(int city) { return blocksByCity.getOrDefault(city, new LinkedHashSet<>()); }
+
+    /** Stable view for the road materialisation adapter. */
+    public Set<Long> roadIds(int city) { return Set.copyOf(roads(city)); }
 
     void tick(ServerWorld world, CityData city, long deadline) {
         var pending = pendingBlocks.peek();
@@ -597,17 +602,19 @@ public final class CityGridPlanning {
             }
         }
         var added = new ArrayList<Segment>();
+        var owner = registry.byId(city);
         for (var edge : edges) {
             var segment = graph().addOrthogonal(city, edge.a(), edge.b(), edge.spec());
             roadsByCity.computeIfAbsent(city, ignored -> new LinkedHashSet<>()).add(segment.id());
             roadByKey.put(roadKey(city, edge.a(), edge.b()), segment.id());
+            registry.roadWorks().register(owner, segment);
             added.add(segment);
         }
         var local = new ArrayList<>(added);
         local.addAll(reused);
         var faces = lots.isEmpty() ? List.<RoadFaces.Face>of() : RoadFaces.detect(local);
         if (faces.size() != lots.size()) {
-            for (var edge : added) withdraw(edge);
+            for (var edge : added) withdraw(edge, null);
             return reject("无法验证规划街区围合");
         }
         var verified = new ArrayList<RoadFaces.Face>();
@@ -616,7 +623,7 @@ public final class CityGridPlanning {
                     .map(lot -> intersection(rect, lot)).filter(java.util.Objects::nonNull)).toList();
             int area = land.stream().mapToInt(rect -> rect.width() * rect.depth()).sum();
             if (area < RoadFaces.MIN_AREA) {
-                for (var edge : added) withdraw(edge);
+                for (var edge : added) withdraw(edge, null);
                 return reject("经过地形验收的街区面积不足");
             }
             verified.add(new RoadFaces.Face(face.ring(), face.roads(), land, area));
@@ -654,9 +661,12 @@ public final class CityGridPlanning {
                 .add(block, new Point(hall.getX(), hall.getY(), hall.getZ()), graph());
     }
 
-    private void withdraw(Segment edge) {
-        graph().removePlanned(edge.owner(), edge.id());
-        roadsByCity.get(edge.owner()).remove(edge.id());
+    private void withdraw(Segment edge, ServerWorld world) {
+        if (edge.state() == RoadNetwork.State.DELIVERED) graph().withdrawUnbuilt(edge.owner(), edge.id());
+        else graph().removePlanned(edge.owner(), edge.id());
+        registry.roadWorks().cancel(world, registry.byId(edge.owner()), edge.id());
+        var roads = roadsByCity.get(edge.owner());
+        if (roads != null) roads.remove(edge.id());
         var key = roadKey(edge.owner(), edge.points().get(0), edge.points().get(1));
         roadByKey.remove(key);
         registry.spaces().release(key);
@@ -665,22 +675,26 @@ public final class CityGridPlanning {
     public CityRoadNetwork.Result cancel(ServerWorld world, int city, long id) {
         return cancel(city, id, lots -> surveyBlock(world, city, lots), changed -> {
             if (pendingBlocks.size() < 32) pendingBlocks.add(new PendingBlocks(city, changed, world.getTime() + 80, 1));
-        });
+        }, world);
     }
 
     CityRoadNetwork.Result cancel(int city, long id, java.util.function.Function<List<Rect>, Terrain> survey) {
-        return cancel(city, id, survey, ignored -> {});
+        return cancel(city, id, survey, ignored -> {}, null);
     }
 
     private CityRoadNetwork.Result cancel(int city, long id, java.util.function.Function<List<Rect>, Terrain> survey,
-                                         java.util.function.Consumer<Rect> retry) {
+                                         java.util.function.Consumer<Rect> retry, ServerWorld world) {
         if (!roads(city).contains(id)) return reject("未找到该城市的规划道路");
         var edge = graph().segment(id);
+        if (edge == null || edge.state() == RoadNetwork.State.CANCELLED) return reject("未找到该城市的规划道路");
+        if (edge.state() == RoadNetwork.State.DELIVERED
+                && registry.roadWorks().builtOrStarted(registry.byId(city), id))
+            return reject("道路已开始或完成实体施工，不能直接取消");
         Rect changed = redline(edge, edge.spec().reserveWidth());
         var affected = localBlocks(city, changed);
         if (affected.stream().anyMatch(b -> registry.byId(city).land.development.used(b.id()) > 0))
             return reject("道路服务于已预约地块，须先取消地块或保留现有通道");
-        withdraw(edge);
+        withdraw(edge, world);
         for (var block : affected) {
             frontiers.get(city).remove(block, id);
             blocks.remove(block.id());
@@ -741,7 +755,18 @@ public final class CityGridPlanning {
                     return reject("既有路口的设计高程或通行空间不足");
             }
         }
+        var owner = registry.byId(city);
+        if (edge.state() == RoadNetwork.State.DELIVERED) {
+            if (!registry.roadWorks().requestUpgrade(owner, edge, target))
+                return reject("升级工程已在进行或目标等级无效");
+            registry.markDirty();
+            return new CityRoadNetwork.Result(true, id, "升级工程已入队，红线、街区与既有实体保持原样");
+        }
+        if (edge.state() != RoadNetwork.State.PLANNED) return reject("该道路状态不能升级");
+        var order = owner == null ? null : owner.harness().city.roadOrder(id);
+        if (order != null && order.delivered) return reject("道路已投入，等待逻辑交付后再升级断面");
         if (!graph().upgradePlanned(city, id, next)) return reject("无法升级道路");
+        registry.roadWorks().reprice(owner, graph().segment(id));
         registry.markDirty();
         return new CityRoadNetwork.Result(true, id, "内部断面已升级，红线和街区边界保持原样");
     }
@@ -778,10 +803,16 @@ public final class CityGridPlanning {
         return result;
     }
 
+    /** Redlines of physically completed grid roads, used to keep their pavement out of legacy scans. */
+    public List<Rect> builtRedlines(int city, Rect bounds) {
+        return gridIn(city, bounds).stream().filter(segment -> segment.sync() == RoadNetwork.Sync.BUILT)
+                .map(segment -> redline(segment, segment.spec().reserveWidth())).toList();
+    }
+
     public List<Street> streets(Rect view) {
         return spaces().query(view).stream().map(h -> roadByKey.get(h.claim().key()))
                 .filter(java.util.Objects::nonNull).limit(MAX_ROADS_IN_VIEW).map(graph()::segment)
-                .map(CityGridPlanning::street).toList();
+                .filter(java.util.Objects::nonNull).map(this::street).toList();
     }
 
     public List<BlockDrawing> drawings(Rect view) {
@@ -813,8 +844,14 @@ public final class CityGridPlanning {
         if (edge == null || edge.state() == RoadNetwork.State.CANCELLED) return null;
         var related = edge.legacy() ? List.<Long>of() : localBlocks(edge.owner(), redline(edge, edge.spec().reserveWidth()))
                 .stream().filter(b -> b.roads().contains(id)).map(Block::id).toList();
+        var city = registry.byId(edge.owner());
+        var order = city == null ? null : city.harness().city.roadOrder(id);
+        var works = registry.roadWorks();
         return new RoadDetail(street(edge), RoadGrid.section(edge.spec()),
-                edge.state() == RoadNetwork.State.DELIVERED ? edge.spec().capacity() : 0, related, trait(edge.owner()));
+                edge.state() == RoadNetwork.State.DELIVERED ? edge.spec().capacity() : 0, related, trait(edge.owner()),
+                works.phase(city, edge), works.progress(city, edge), works.blocked(id),
+                order == null ? 0 : order.requiredHours, order == null ? 0 : order.paidHours,
+                order == null ? 0 : order.timber, order == null ? 0 : order.stone, works.canUpgrade(id));
     }
 
     public BlockDetail block(long id) {
@@ -871,7 +908,7 @@ public final class CityGridPlanning {
 
     List<Street> frontage(Block block) {
         return block.roads().stream().map(graph()::segment).filter(java.util.Objects::nonNull)
-                .map(CityGridPlanning::street).toList();
+                .map(this::street).toList();
     }
 
     private int freeLots(List<Rect> rects, int limit) {
@@ -904,11 +941,13 @@ public final class CityGridPlanning {
                 rect.width() + width - 1, rect.depth() + width - 1);
     }
 
-    private static Street street(Segment edge) {
+    private Street street(Segment edge) {
         boolean straight = edge.points().size() == 2;
+        var city = registry.byId(edge.owner());
         return new Street(edge.id(), edge.owner(), edge.points(), edge.spec().paveWidth(), edge.spec().reserveWidth(),
                 RoadGrid.section(edge.spec()).lanes(), edge.spec().id(), edge.state().name(),
-                straight ? redline(edge, edge.spec().paveWidth()) : null, straight ? redline(edge, edge.spec().reserveWidth()) : null);
+                straight ? redline(edge, edge.spec().paveWidth()) : null, straight ? redline(edge, edge.spec().reserveWidth()) : null,
+                registry.roadWorks().phase(city, edge));
     }
 
     private final Map<SpatialIndex.Key, Long> roadByKey = new HashMap<>();

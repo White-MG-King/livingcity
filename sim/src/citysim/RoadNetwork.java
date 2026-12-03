@@ -157,6 +157,50 @@ public final class RoadNetwork {
         return true;
     }
 
+    /** Logical delivery: the road may now carry its designed capacity. */
+    public boolean deliver(int owner, long id) {
+        var edge = segments.get(id);
+        if (edge == null || edge.owner() != owner || edge.state() != State.PLANNED || edge.legacy()) return false;
+        segments.put(id, new Segment(id, owner, edge.from(), edge.to(), edge.spec(), edge.points(),
+                State.DELIVERED, Sync.PENDING, edge.legacy(), edge.legacyGroup()));
+        revision++;
+        return true;
+    }
+
+    /** Physical acceptance. Logical delivery is never revoked by a later physical delay. */
+    public boolean markBuilt(int owner, long id) {
+        var edge = segments.get(id);
+        if (edge == null || edge.owner() != owner || edge.state() != State.DELIVERED
+                || edge.sync() == Sync.BUILT || edge.legacy()) return false;
+        segments.put(id, new Segment(id, owner, edge.from(), edge.to(), edge.spec(), edge.points(),
+                edge.state(), Sync.BUILT, edge.legacy(), edge.legacyGroup()));
+        revision++;
+        return true;
+    }
+
+    /** A funded section that has not started physical work may be withdrawn; built pavement may not. */
+    public boolean withdrawUnbuilt(int owner, long id) {
+        var edge = segments.get(id);
+        if (edge == null || edge.owner() != owner || edge.state() != State.DELIVERED
+                || edge.sync() != Sync.PENDING || edge.legacy()) return false;
+        segments.put(id, new Segment(id, owner, edge.from(), edge.to(), edge.spec(), edge.points(),
+                State.CANCELLED, Sync.WITHDRAWN, edge.legacy(), edge.legacyGroup()));
+        updateTypes(Set.of(edge.from(), edge.to()));
+        revision++;
+        return true;
+    }
+
+    /** Same-corridor widening after logical delivery. Paving is rebuilt by the staging layer. */
+    public boolean upgradeDelivered(int owner, long id, Spec upgrade) {
+        var edge = segments.get(id);
+        if (edge == null || edge.owner() != owner || edge.state() != State.DELIVERED
+                || edge.spec().reserveWidth() != upgrade.reserveWidth() || edge.spec().level() >= upgrade.level()) return false;
+        segments.put(id, new Segment(id, owner, edge.from(), edge.to(), upgrade, edge.points(),
+                State.DELIVERED, Sync.PENDING, edge.legacy(), edge.legacyGroup()));
+        revision++;
+        return true;
+    }
+
     public List<Node> extensionEnds(int owner) {
         return nodes.values().stream().filter(n -> n.owner() == owner && extensible(n)).toList();
     }

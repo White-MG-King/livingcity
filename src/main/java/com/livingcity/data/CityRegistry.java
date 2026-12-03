@@ -33,6 +33,7 @@ public final class CityRegistry extends PersistentState {
     private final CitySpaces spaces = new CitySpaces(this);
     private final CityRoadNetwork roadNetwork = new CityRoadNetwork(this);
     private final CityGridPlanning gridPlanning = new CityGridPlanning(this);
+    private final CityRoadWorks roadWorks = new CityRoadWorks(this);
     private long landRevision;
     private final CityAdmissions admissions = new CityAdmissions();
     private final CityNations nations = new CityNations();
@@ -47,6 +48,7 @@ public final class CityRegistry extends PersistentState {
     public CitySpaces spaces() { return spaces; }
     public CityRoadNetwork roadNetwork() { return roadNetwork; }
     public CityGridPlanning gridPlanning() { return gridPlanning; }
+    public CityRoadWorks roadWorks() { return roadWorks; }
 
     public Map<String, Object> developmentStatus(int id) {
         var city = byId(id);
@@ -362,6 +364,7 @@ public final class CityRegistry extends PersistentState {
         nbt.put("spaces", spaces.write());
         nbt.put("roadNetwork", roadNetwork.write());
         nbt.put("gridPlanning", CityGridSave.write(gridPlanning.snapshot()));
+        nbt.put("roadWorks", roadWorks.write());
         nbt.put("nations", nations.write());
         WarSave.write(nbt, war);
         trade.write(nbt);
@@ -401,6 +404,7 @@ public final class CityRegistry extends PersistentState {
         registry.spaces.restore(registry.cities(), nbt.getCompound("spaces"));
         registry.roadNetwork.read(nbt.getCompound("roadNetwork"));
         registry.gridPlanning.restore(CityGridSave.read(nbt.getCompound("gridPlanning")));
+        registry.roadWorks.read(nbt.getCompound("roadWorks"));
         return registry;
     }
 }

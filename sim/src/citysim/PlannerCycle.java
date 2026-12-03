@@ -16,6 +16,7 @@ public class PlannerCycle {
         public double farmHours;    // a 保底口粮（+最低光照）
         public double opsHours;     // b 既有运营实际拨付 O实际
         public double buildHours;   // c 竞价胜者本期切片
+        public double roadHours;    // 道路工程只使用工程后的闲置工时
         public double industryHours;
         public double surplusHours; // c 剩余转储备粮生产
     }
@@ -70,6 +71,7 @@ public class PlannerCycle {
 
         // ---- 7 验收与解锁：分期验收→交付；≥0.8 入队 ----
         payConstruction(city, b.buildHours);
+        payRoad(city, b.roadHours);
         checkUnlocks(city);
         city.economy.resize(city,0);
 
@@ -78,9 +80,9 @@ public class PlannerCycle {
         city.totalFarmHours += b.farmHours + b.surplusHours;
         city.totalIndustryHours += b.industryHours;
         city.totalOpsHours += b.opsHours;
-        city.totalBuildHours += b.buildHours;
+        city.totalBuildHours += b.buildHours + b.roadHours;
         city.totalIdleHours += Math.max(0,
-                b.labor - b.farmHours - b.opsHours - b.buildHours - b.surplusHours - b.industryHours);
+                b.labor - b.farmHours - b.opsHours - b.buildHours - b.roadHours - b.surplusHours - b.industryHours);
 
         // ---- 日终结算（饱食度制：一天结束统一结算） ----
         if (city.cycleCount % c.cyclesPerDay == 0) dailySettlement(city);
@@ -233,7 +235,16 @@ public class PlannerCycle {
         if (p != null && !p.paused) {
             b.buildHours = Math.min(Math.min(c.sliceCap, s), p.remaining());
         }
-        b.surplusHours = s - b.buildHours; // 剩余转储备粮（物资预留思想的 V1 简化）
+        double spare = Math.max(0, s - b.buildHours);
+        // Roads are public works: they may only consume labour left after the
+        // current building slice, and never delay a funded house or project.
+        double roads = city.pendingRoadHours();
+        if (roads > 1e-9 && spare > 1e-9) {
+            double cap = p == null ? c.sliceCap * 3 : c.sliceCap;
+            b.roadHours = Math.min(Math.min(cap, spare), roads);
+            spare -= b.roadHours;
+        }
+        b.surplusHours = spare; // 剩余转储备粮（物资预留思想的 V1 简化）
         return b;
     }
 
@@ -284,6 +295,12 @@ public class PlannerCycle {
             city.chronicle.log(city.dayCount, p.kind.displayName + " ×" + p.n + status);
             city.activeProject = null;
         }
+    }
+
+    /** Road work is settled separately from the building project, once per order. */
+    static void payRoad(CityLedger city, double budget) {
+        if (budget > 1e-9) city.payRoads(budget);
+        else if (!city.roadOrders.isEmpty()) city.payRoads(0); // Retry material settlement for fully paid orders.
     }
 
     static void deliver(CityLedger city, BuildingKind kind) {

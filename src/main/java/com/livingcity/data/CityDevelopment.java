@@ -50,6 +50,7 @@ public final class CityDevelopment {
     void policy(DevelopmentPolicy value) { policy = value; }
     String reason() { return reason; }
     Site site(int id) { return sites.get(id); }
+    java.util.Collection<Site> sites() { return List.copyOf(sites.values()); }
     Site waiting() { return sites.get(waiting); }
     int used(long block) { return used.getOrDefault(block, 0); }
     int plannedCount() { return sites.size(); }

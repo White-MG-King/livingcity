@@ -674,6 +674,12 @@ public final class CityLand {
             }
             legacyBedCandidates.remove(id);
         }
+        // Grid-materialised pavement is authoritative in the road graph. Never import
+        // it again as a legacy player path (the test alley surface may use dirt path).
+        var gridRedlines = city.registry.gridPlanning().builtRedlines(city.id,
+                new citysim.SpatialIndex.Rect(cx * 16, cz * 16, 16, 16));
+        if (!gridRedlines.isEmpty()) paths.removeIf(p -> gridRedlines.stream()
+                .anyMatch(redline -> redline.contains(p.getX(), p.getZ())));
         List<BlockPos> previous = paths.isEmpty() ? roads.remove(key) : roads.put(key, paths);
         if (!Objects.equals(previous, paths.isEmpty() ? null : paths)) {
             connectedRoads = null;
