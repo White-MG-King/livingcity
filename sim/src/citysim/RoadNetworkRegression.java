@@ -139,7 +139,7 @@ public final class RoadNetworkRegression {
         var basic = Spec.basic();
         require(basic.paveWidth() == 1 && basic.reserveWidth() == 1 && basic.capacity() == 12,
                 "Basic road specification drifted");
-        reject(() -> new Spec("bad", 1, 2, 2, 0.5, 0, 10, true, 1, 0.1, "founding"));
+        reject(() -> new Spec("bad", 1, 2, 65, 0.5, 0, 10, true, 1, 0.1, "founding"));
         reject(() -> new Spec("bad", 1, 4, 3, 0.5, 0, 10, true, 1, 0.1, "founding"));
         reject(() -> new Spec("bad", 1, 1, 3, -0.1, 0, 10, true, 1, 0.1, "founding"));
         reject(() -> new Spec("bad", 0, 1, 1, 0.5, 0, 10, true, 1, 0.1, "founding"));

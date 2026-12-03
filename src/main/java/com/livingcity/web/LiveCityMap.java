@@ -168,6 +168,13 @@ public final class LiveCityMap {
                         requireMethod(exchange, "GET");
                         var fields = parameters(exchange);
                         response = onServer(() -> {
+                            String type = fields.getOrDefault("type", "city");
+                            if (type.equals("road") || type.equals("block")) {
+                                long id = Long.parseLong(fields.getOrDefault("id", "0"));
+                                var detail = CityMapApi.planningObject(CityRegistry.get(game), type, id, fields.getOrDefault("rev", ""));
+                                holdWindow(fields.get("session"), fields.get("window"));
+                                return detail;
+                            }
                             var detail = CityMapApi.object(game, fields.getOrDefault("type", "city"), number(fields, "id", 0),
                                     number(fields, "city", 0), fields.getOrDefault("tab", "overview"), number(fields, "page", 0),
                                     fields.getOrDefault("type", "city").equals("chunk") ? "" : fields.getOrDefault("rev", ""), number(fields, "x", 0), number(fields, "z", 0));
@@ -235,8 +242,14 @@ public final class LiveCityMap {
                             var registry = CityRegistry.get(game);
                             var spaces = com.livingcity.data.CityMapDebug.spaces(registry, x, z, width, depth);
                             var roads = registry.roadNetwork().view(x, z, width, depth);
+                            var grid = registry.gridPlanning();
+                            var viewport = new citysim.SpatialIndex.Rect(x * 16, z * 16, width * 16, depth * 16);
+                            var streets = grid.streets(viewport);
+                            var ends = new java.util.LinkedHashSet<>(roads.ends());
+                            ends.addAll(grid.ends(viewport, streets));
                             return Map.of("regions", mapTerrain.cachedRegions(x, z, width, depth), "roads", roads.roads(),
-                                    "ends", roads.ends(), "spaces", spaces.items(), "spacesTruncated", spaces.truncated());
+                                    "streets", streets, "blocks", grid.drawings(viewport),
+                                    "ends", ends, "spaces", spaces.items(), "spacesTruncated", spaces.truncated());
                         });
                     }
                     case "/api/map/tile" -> {
@@ -339,7 +352,11 @@ public final class LiveCityMap {
         } catch (RuntimeException invalid) {
             throw new HttpProblem(400, "时钟命令无效。");
         }
-        if (gamePaused.getAsBoolean() && !action.equals("window")) throw new HttpProblem(409, "Minecraft 已在菜单中暂停。请返回游戏后再推进时钟。");
+        // A paused game cannot tick, but the player may still choose the speed they want to
+        // resume with. Only actions that would advance or mutate the world are refused.
+        if (gamePaused.getAsBoolean() && !action.equals("window") && !action.equals("speed")) {
+            throw new HttpProblem(409, "Minecraft 已在菜单中暂停。请返回游戏后再推进时钟。");
+        }
         CityData root = CityData.get(game);
         switch (action) {
             case "window" -> {
@@ -358,12 +375,31 @@ public final class LiveCityMap {
                 if(!ok)throw new HttpProblem(409,"已有工程进行中、建筑不存在或已到最高等级");
                 city.markDirty();
             }
-            case "roadPlan", "roadCancel" -> {
+            case "roadPlan", "roadCancel", "roadUpgrade", "roadTrait" -> {
                 var registry = CityRegistry.get(game);
                 var city = registry.byId(integer(command, "city"));
                 if (city == null || !city.isFounded()) throw new HttpProblem(400, "城市不存在");
-                var result = action.equals("roadPlan") ? registry.roadNetwork().plan(game.getOverworld(), city)
-                        : registry.roadNetwork().cancel(city.id, command.get("segment").getAsLong());
+                var planning = registry.gridPlanning();
+                var world = game.getOverworld();
+                if (action.equals("roadTrait")) {
+                    planning.configure(city.id, new citysim.RoadGrid.Trait(
+                            citysim.RoadGrid.Style.valueOf(command.get("style").getAsString()), integer(command, "spacing"),
+                            integer(command, "regularity"), integer(command, "enclosure"), integer(command, "mainRatio"),
+                            integer(command, "reserveBias"), integer(command, "compactness"), integer(command, "terrainAdaptation"),
+                            integer(command, "expansionReserve")));
+                    break;
+                }
+                com.livingcity.data.CityRoadNetwork.Result result;
+                if (action.equals("roadPlan")) result = planning.plan(world, city, CityMapTerrain.workDeadline(game, 4));
+                else {
+                    long id = command.get("segment").getAsLong();
+                    if (action.equals("roadUpgrade")) result = planning.upgrade(city.id, id,
+                            citysim.RoadGrid.Level.valueOf(command.get("level").getAsString()));
+                    else {
+                        result = planning.cancel(world, city.id, id);
+                        if (!result.accepted()) result = registry.roadNetwork().cancel(city.id, id);
+                    }
+                }
                 if (!result.accepted()) throw new HttpProblem(409, result.reason());
             }
             case "surveySettings" -> {

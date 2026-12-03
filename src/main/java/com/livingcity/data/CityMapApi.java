@@ -36,8 +36,19 @@ public final class CityMapApi {
                                CityMapSnapshot.Point quarry, PortDrawing port) {}
     public record RenderState(String mode, List<Geometry> cities, Object war, List<CityMapSnapshot.Expedition> expeditions,
                               List<CityTrade.Sailing> voyages, boolean tradeSupported, boolean unlimited, String layer) {}
-    public record Page(String type, int id, int city, String tab, int page, int pageSize, int total,
+    public record Page(String type, long id, int city, String tab, int page, int pageSize, int total,
                        String revision, boolean unchanged, Object data) {}
+
+    public static Page planningObject(CityRegistry registry, String type, long id, String previous) {
+        var planner = registry.gridPlanning();
+        Object data = type.equals("road") ? planner.road(id) : planner.block(id);
+        if (data == null) throw new IllegalArgumentException("道路或街区不存在");
+        int city = data instanceof CityGridPlanning.RoadDetail detail ? detail.road().city()
+                : ((CityGridPlanning.BlockDetail) data).block().city();
+        String revision = Integer.toUnsignedString(JSON.toJson(data).hashCode());
+        boolean unchanged = revision.equals(previous);
+        return new Page(type, id, city, "overview", 0, 32, 1, revision, unchanged, unchanged ? null : data);
+    }
 
     static Head head(CityData city) {
         var ledger = city.harness().city;

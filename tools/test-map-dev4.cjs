@@ -39,6 +39,12 @@ async function until(check, description) {
 const hall = {x:8,z:8};
 const city = {id:1,nationId:7,nationName:'松原',capital:true,hall,pop:9,beds:12,cycle:30};
 const port = {land:{x:14,z:9},berth:{x:4,z:2}};
+const plannedRoad = {id:45,city:1,points:[{x:15,y:64,z:3},{x:25,y:64,z:3}],width:2,reserveWidth:8,
+ travelWidth:2,level:'ALLEY',state:'PLANNED',paved:{x:15,z:3,width:12,depth:2},redline:{x:12,z:0,width:18,depth:8}};
+const plannedBlock = {id:61,city:1,ring:[{x:16,y:64,z:6},{x:31,y:64,z:6},{x:31,y:64,z:19},{x:16,y:64,z:19}],
+ interior:[{x:18,z:9,width:10,depth:9}],area:90,state:'AWAITING_PREPARATION',roads:[45,46,47,48],
+ terrain:{minY:63,maxY:64,meanCost:.2,observed:1,estimated:2}};
+const planningTrait={style:'ORTHOGONAL',spacing:32,regularity:90,enclosure:80,mainRatio:25,reserveBias:1,compactness:70,terrainAdaptation:70,expansionReserve:50};
 const town = {...city, chunks:[{x:0,z:0},{x:1,z:0}],roads:[{x:13,z:8}],
  buildings:[{id:21,kind:'HOUSE',x:10,z:10,level:1,sync:'synced',beds:3}],
  plots:[{id:21,x:10,z:10,width:4,depth:4}],quarrySite:{x:4,z:3},quarry:8,trade:{port,operating:false}};
@@ -107,6 +113,8 @@ const fixture = http.createServer(async (req,res) => {
    if(type==='nation')data={id:7,name:'松原',cities:[city]};
    if(type==='building')data={...town.buildings[0],state:'ACTIVE',width:4,depth:4,busy:true};
    if(type==='chunk')data={chunk:{x:Number(params.x)>>4,z:Number(params.z)>>4,owner:1,loaded:true},land};
+   if(type==='road')data={road:plannedRoad,section:{lanes:2,sidewalks:0,greenery:0,median:0,reserved:6},capacity:0,blocks:[61],trait:planningTrait};
+   if(type==='block')data={block:plannedBlock,surveyedLots:1,occupiedLots:0,trait:planningTrait};
    if(type==='city'&&tab==='inventory'){
     total=54;data={...economy,
      items:[{slot:page==='0'?0:36,item:page==='0'?'minecraft:bread':'minecraft:diamond',count:8}]};
@@ -126,6 +134,7 @@ const fixture = http.createServer(async (req,res) => {
   case '/api/map/debug':
    seen.debug.push(params);json({
     roads:[{id:1,points:[{x:10,y:65,z:3},{x:15,y:65,z:3}],width:2,state:'PLANNED'}],
+    streets:[plannedRoad],blocks:[plannedBlock],
     ends:[{x:15,y:65,z:3,city:1}],spaces:[{id:5,role:'ROAD',x:10,z:2,width:5,depth:3}],
     regions:[{cells:[{x:0,z:0}],boundary:[{x:0,z:0}]}]});
    return;
@@ -156,7 +165,11 @@ async function run() {
  let serial=0;
  socket.onmessage=event=>{
   const message=JSON.parse(event.data);
-  if(message.method==='Runtime.exceptionThrown')errors.push(message.params.exceptionDetails);
+  if(message.method==='Runtime.exceptionThrown'){
+   const detail=message.params.exceptionDetails;
+   errors.push(detail);
+   console.error(detail.exception?.description||detail.text);
+  }
   const waiter=pending.get(message.id);
   if(waiter){pending.delete(message.id);message.error?waiter.reject(Error(JSON.stringify(message.error))):waiter.resolve(message.result);}
  };
@@ -234,6 +247,17 @@ async function run() {
  for(const kind of ['roads','ends','spaces','regions'])await click('[data-debug="'+kind+'"]');
  await until(()=>seen.debug.length&&has('#debugStatus','48'),'debug data');
  assert(seen.debug.every(row=>Number(row.w)<=48&&Number(row.h)<=48));
+ await value("for(const win of [...objectWindows.values()])closeObject(win.key)");
+ assert(!seen.objects.some(row=>row.type==='road'||row.type==='block'),'Planning details must be lazy');
+ await click('[data-object="road"]');await rightClick(21,4);
+ await until(()=>has('.objectWindow[data-type="road"]','红线宽度 · 8 格'),'road detail by right click');
+ assert(await has('.objectWindow[data-type="road"]','生效通行容量 · 0'));
+ await click('[data-object="block"]');
+ await until(()=>value('planningDebug?.blocks?.some(block=>block.id===61)'),'block layer redraw');
+ await rightClick(22,13);
+ await until(()=>has('.objectWindow[data-type="block"]','红线外净面积 · 90 格²'),'block interior by right click');
+ assert(seen.objects.some(row=>row.type==='road'&&row.id==='45')&&seen.objects.some(row=>row.type==='block'&&row.id==='61'));
+ await value("for(const win of [...objectWindows.values()])closeObject(win.key)");
  blocksRender=true;
  await value('cx+=60;draw()');
  const before=seen.renders.length;

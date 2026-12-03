@@ -27,9 +27,13 @@ public final class SpatialIndexRegression {
     public static void run() {
         footprintsAndRestore();
         corridorsAndJunctions();
+        corridorWidthsAndBounds();
+        fullHeightRoadConflicts();
+        wideNarrowJunctionCoverage();
         reservationLifecycle();
         concurrentReservation();
-        System.out.println("SPATIAL INDEX PASS: exact geometry, bounds, road junctions, legacy restore, atomic leases and concurrency");
+        System.out.println("SPATIAL INDEX PASS: exact geometry, bounds, road junctions, asymmetric widths, "
+                + "full-height redlines, legacy restore, atomic leases and concurrency");
     }
 
     private static void footprintsAndRestore() {
@@ -77,6 +81,139 @@ public final class SpatialIndexRegression {
         var saved = new Columns(List.of(new Column(new Waypoint(35, 64, -1)), new Column(new Waypoint(35, 64, 3))));
         require(index.occupy(road("surveyed", saved, List.of())) && index.query(new Rect(35, 1, 1, 1)).isEmpty(),
                 "Unordered surveyed road columns invented a connection");
+    }
+
+    private static void corridorWidthsAndBounds() {
+        var legacy = new Corridor(List.of(new Waypoint(0, 64, 0), new Waypoint(8, 64, 0)), 2);
+        require(legacy.halfWidth() == 2 && legacy.positiveWidth() == 2 && !legacy.fullHeight(),
+                "Legacy 2-arg corridor no longer expands equally on both sides");
+        require(legacy.bounds().equals(new Rect(-2, -2, 13, 5)), "Legacy corridor bounds changed");
+
+        var graded = new Corridor(List.of(new Waypoint(-4, 70, 6), new Waypoint(4, 78, 6)), 1, 2, 3);
+        require(graded.halfWidth() == 1 && graded.positiveWidth() == 1 && !graded.fullHeight()
+                        && graded.below() == 2 && graded.above() == 3,
+                "Legacy 4-arg corridor lost its graded legacy semantics");
+
+        for (int width : new int[]{4, 8, 16, 32, 64}) {
+            var profile = Corridor.redline(List.of(new Waypoint(0, 64, 0), new Waypoint(8, 64, 0)), width);
+            int negative = (width - 1) / 2;
+            int positive = width / 2;
+            require(profile.halfWidth() == negative && profile.positiveWidth() == positive
+                            && profile.bounds().equals(new Rect(-negative, -negative, width + 8, width)),
+                    "Redline width " + width + " has wrong asymmetric profile or bounds");
+        }
+
+        var point4 = new Corridor(List.of(new Waypoint(0, 64, 0)), 1, 2, 0, 0, false);
+        require(point4.halfWidth() == 1 && point4.positiveWidth() == 2 && !point4.fullHeight(),
+                "A point is not a full-height logical segment");
+        require(point4.bounds().equals(new Rect(-1, -1, 4, 4)), "Width 4 bounds are not exact");
+        var point64 = new Corridor(List.of(new Waypoint(0, 64, 0)), 31, 32, 0, 0, false);
+        require(point64.halfWidth() == 31 && point64.positiveWidth() == 32 && !point64.fullHeight(),
+                "A point is not a full-height logical segment");
+        require(point64.bounds().equals(new Rect(-31, -31, 64, 64)), "Width 64 bounds are not exact");
+
+        var narrowIndex = new SpatialIndex();
+        require(narrowIndex.occupy(road("width4", point4, List.of())), "Width 4 profile was rejected");
+        require(narrowIndex.query(new Rect(-1, 0, 1, 1)).size() == 1
+                        && narrowIndex.query(new Rect(2, 0, 1, 1)).size() == 1
+                        && narrowIndex.query(new Rect(-2, 0, 1, 1)).isEmpty()
+                        && narrowIndex.query(new Rect(3, 0, 1, 1)).isEmpty()
+                        && narrowIndex.query(new Rect(0, -1, 1, 1)).size() == 1
+                        && narrowIndex.query(new Rect(0, 2, 1, 1)).size() == 1
+                        && narrowIndex.query(new Rect(0, -2, 1, 1)).isEmpty()
+                        && narrowIndex.query(new Rect(0, 3, 1, 1)).isEmpty(),
+                "Width 4 did not cover -1/+2 around its center");
+
+        var wideIndex = new SpatialIndex();
+        require(wideIndex.occupy(road("width64", point64, List.of())), "Width 64 profile was rejected");
+        require(wideIndex.query(new Rect(-31, 0, 1, 1)).size() == 1
+                        && wideIndex.query(new Rect(32, 0, 1, 1)).size() == 1
+                        && wideIndex.query(new Rect(-32, 0, 1, 1)).isEmpty()
+                        && wideIndex.query(new Rect(33, 0, 1, 1)).isEmpty()
+                        && wideIndex.query(new Rect(0, -31, 1, 1)).size() == 1
+                        && wideIndex.query(new Rect(0, 32, 1, 1)).size() == 1
+                        && wideIndex.query(new Rect(0, -32, 1, 1)).isEmpty()
+                        && wideIndex.query(new Rect(0, 33, 1, 1)).isEmpty(),
+                "Width 64 did not cover -31/+32 around its center");
+
+        var segment4 = Corridor.redline(List.of(new Waypoint(0, 64, 0), new Waypoint(8, 64, 0)), 4);
+        require(segment4.fullHeight() && segment4.bounds().equals(new Rect(-1, -1, 12, 4)),
+                "Width 4 logical segment did not compile its exact endpoint-expanded bounds");
+        var segment64 = Corridor.redline(List.of(new Waypoint(0, 64, 0), new Waypoint(8, 64, 0)), 64);
+        require(segment64.fullHeight() && segment64.bounds().equals(new Rect(-31, -31, 72, 64)),
+                "Width 64 logical segment did not compile its exact endpoint-expanded bounds");
+
+        for (List<Waypoint> invalid : List.of(
+                List.of(new Waypoint(0, 64, 0), new Waypoint(4, 68, 0)),
+                List.of(new Waypoint(0, 64, 0), new Waypoint(4, 64, 4)),
+                List.of(new Waypoint(0, 64, 0), new Waypoint(4, 64, 0), new Waypoint(8, 64, 0)))) {
+            try {
+                Corridor.redline(invalid, 4);
+                throw new AssertionError("Invalid redline silently changed its spatial semantics");
+            } catch (IllegalArgumentException expected) {
+                // New claims must never degrade to a thin legacy road on invalid input.
+            }
+        }
+    }
+
+    private static void fullHeightRoadConflicts() {
+        var index = new SpatialIndex();
+        var redline = Corridor.redline(List.of(new Waypoint(-8, 64, 0), new Waypoint(8, 64, 0)), 4);
+        var redlineClaim = new Claim(new Key(1, "redline", "road"), Role.ROAD, redline, new Vertical(0, 320), List.of());
+        require(index.occupy(redlineClaim), "Full-height redline was rejected");
+        require(index.query(new Rect(0, 0, 1, 1), new Vertical(200, 200)).size() == 1,
+                "Full-height redline did not occupy the whole claim height");
+        require(index.query(new Rect(-9, 0, 1, 1), new Vertical(200, 200)).size() == 1
+                        && index.query(new Rect(10, 0, 1, 1), new Vertical(200, 200)).size() == 1
+                        && index.query(new Rect(-10, 0, 1, 1), new Vertical(200, 200)).isEmpty()
+                        && index.query(new Rect(11, 0, 1, 1), new Vertical(200, 200)).isEmpty(),
+                "Full-height redline did not expand both endpoints exactly");
+
+        var building = new Claim(new Key(2, "tower", "building"), Role.BUILDING,
+                new Rect(0, 0, 1, 1), new Vertical(200, 210), List.of());
+        require(!index.check(building).available(), "A cross-Y building escaped a full-height redline");
+        var player = new Claim(new Key(3, "player", "protected"), Role.PLAYER_PROTECTED,
+                new Rect(0, 0, 1, 1), new Vertical(300, 310), List.of());
+        require(!index.check(player).available(), "A cross-Y player protection escaped a full-height redline");
+
+        var crossing = Corridor.redline(List.of(new Waypoint(0, 64, -8), new Waypoint(0, 64, 8)), 8);
+        var crossingClaim = new Claim(new Key(1, "crossing", "road"), Role.ROAD,
+                crossing, new Vertical(0, 320), List.of());
+        require(!index.check(crossingClaim).available(), "Crossing redlines merged without a shared junction");
+        var remote = new Claim(new Key(2, "remote", "building"), Role.BUILDING,
+                new Rect(64, 0, 1, 1), new Vertical(200, 210), List.of());
+        require(index.check(remote).available(), "A full-height redline blocked unrelated ground");
+
+        var legacyIndex = new SpatialIndex();
+        var legacy = new Corridor(List.of(new Waypoint(-8, 64, 0), new Waypoint(8, 64, 0)), 2);
+        require(legacyIndex.occupy(new Claim(new Key(1, "legacy", "road"), Role.ROAD,
+                legacy, new Vertical(0, 320), List.of())), "Legacy corridor was rejected");
+        require(legacyIndex.check(building).available() && legacyIndex.check(player).available(),
+                "A legacy corridor acquired full-height semantics");
+    }
+
+    private static void wideNarrowJunctionCoverage() {
+        var wide = Corridor.redline(List.of(new Waypoint(-16, 64, 0), new Waypoint(0, 64, 0)), 64);
+        var narrow = Corridor.redline(List.of(new Waypoint(0, 64, 0), new Waypoint(0, 64, 16)), 4);
+        // The controller uses one fixed node square: a width-64 endpoint square covers every
+        // orthogonal overlap from x=-1..2 and z=-1..18 in this wide/narrow T junction.
+        var fixed = new Rect(-31, -31, 64, 64);
+        var narrowOnly = new Rect(-1, -1, 4, 4);
+
+        var footprintIntersection = new SpatialIndex();
+        require(footprintIntersection.occupy(road("wide", wide, List.of(new Junction("node", fixed, 64)))),
+                "Wide road with a fixed junction was rejected");
+        require(!footprintIntersection.occupy(road("narrow", narrow,
+                        List.of(new Junction("node", narrowOnly, 64)))),
+                "Intersected per-road footprints unexpectedly covered a wide/narrow endpoint");
+
+        var unified = new SpatialIndex();
+        require(unified.occupy(road("wide", wide, List.of(new Junction("node", fixed, 64)))),
+                "Wide road with the unified junction was rejected");
+        require(unified.occupy(road("narrow", narrow, List.of(new Junction("node", fixed, 64)))),
+                "The shared fixed junction square did not cover the orthogonal wide/narrow endpoint");
+        require(unified.query(new Rect(0, 0, 1, 1), new Vertical(64, 64)).size() == 2,
+                "The accepted junction lost one of the wide/narrow road footprints");
     }
 
     private static void reservationLifecycle() {

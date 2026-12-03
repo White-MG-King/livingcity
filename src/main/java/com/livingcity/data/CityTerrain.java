@@ -21,7 +21,7 @@ import java.util.function.Predicate;
 /** Surveys a local surface and prepares a resumable, guarded set of world edits. */
 final class CityTerrain {
     static final int MAX_GRADE = 3;
-    private static final int RADIUS = 4;
+    static final int RADIUS = 4;
     private static final int MAX_BLEND_CHANGE = 2;
 
     /** Older in-progress plans have only the combined terrain and structure slice. */

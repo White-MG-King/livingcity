@@ -25,7 +25,70 @@ public final class CitySpacesTest {
         rebuildPhysicalRecords();
         constructionProjectionIsNotDuplicated();
         roadNetworkSurvivesReload();
+        gridPlansSurviveReload();
         System.out.println("CITY SPACES PASS: runtime anchor updates, stable claims, persisted leases, road graph and legacy projections");
+    }
+
+    private static void gridPlansSurviveReload() {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 64, 8));
+        var grid = registry.gridPlanning();
+        var trait = new citysim.RoadGrid.Trait(citysim.RoadGrid.Style.ORTHOGONAL, 32, 90, 80, 25, 1, 70, 70, 50);
+        grid.configure(city.id, trait);
+        var draft = citysim.RoadGrid.draft(new citysim.RoadNetwork.Point(24, 64, 8), citysim.RoadNetwork.Direction.EAST, trait, 32, true);
+        var summary = new CityGridPlanning.Terrain(64, 64, 0, 14, 1);
+        var sampleEdge = draft.edges().get(0);
+        int x = (sampleEdge.a().x() + sampleEdge.b().x()) / 2, z = (sampleEdge.a().z() + sampleEdge.b().z()) / 2;
+        var build = new CityPlot(x, z, 1, 1);
+        var obstacle = new Key(0, "grid-obstacle", "player-protection");
+        var oldSave = registry.writeNbt(new NbtCompound());
+        oldSave.remove("gridPlanning");
+        require(CityRegistry.read(oldSave).gridPlanning().snapshot().blocks().isEmpty(), "Optional planning NBT has no legacy default");
+        require(registry.spaces().occupy(new Claim(obstacle, Role.PLAYER_PROTECTED, new Rect(x, z, 1, 1), new Vertical(90, 95), List.of())),
+                "Could not place player protection fixture");
+        require(!grid.reserveDistrict(city.id, draft, summary).accepted() && grid.snapshot().roads().isEmpty(),
+                "Conflicting redline created a partial district");
+        registry.spaces().release(obstacle);
+        var house = new Key(city.id, "existing-plot", "test-existing-building");
+        require(registry.spaces().occupy(new Claim(house, Role.BUILDING, new Rect(x, z, 1, 1)))
+                        && !grid.reserveDistrict(city.id, draft, summary).accepted(),
+                "A new road could occupy a building already on its redline");
+        registry.spaces().release(house);
+
+        var view = new Rect(-64, -64, 200, 200);
+        var added = grid.reserveDistrict(city.id, draft, summary);
+        require(added.accepted() && grid.streets(view).size() == 9 && grid.drawings(view).size() == 2,
+                "Grid transaction did not establish exactly two adjacent blocks");
+        require(grid.ends(view, grid.streets(view)).stream().anyMatch(end -> end.x() == draft.outlet().x() && end.z() == draft.outlet().z()),
+                "Expansion end was not projected");
+        require(!registry.spaces().buildingAvailable(city, 100, build), "Old site selector missed redline");
+        var blocks = grid.drawings(view);
+        var first = grid.road(added.segmentId());
+        require(first.capacity() == 0 && first.road().width() == 2 && first.road().reserveWidth() == 8,
+                "Paving, redline or traffic contract is incorrect");
+        require(grid.upgrade(city.id, added.segmentId(), citysim.RoadGrid.Level.LOCAL).accepted()
+                        && !grid.upgrade(city.id, added.segmentId(), citysim.RoadGrid.Level.COLLECTOR).accepted()
+                        && grid.drawings(view).equals(blocks) && grid.road(added.segmentId()).road().redline().equals(first.road().redline()),
+                "Same-corridor upgrade changed geometry or accepted an oversize section");
+        var saved = registry.writeNbt(new NbtCompound());
+        var loaded = CityRegistry.read(saved);
+        var restored = loaded.gridPlanning();
+        require(restored.snapshot().equals(grid.snapshot()) && restored.streets(view).equals(grid.streets(view))
+                        && restored.block(blocks.get(0).id()).equals(grid.block(blocks.get(0).id())),
+                "Roads, traits or blocks changed on reload");
+        require(!loaded.spaces().buildingAvailable(loaded.byId(city.id), 100, build), "Reload lost the exclusive redline");
+        require(restored.cancel(city.id, added.segmentId(), ignored -> summary).accepted()
+                        && restored.drawings(view).size() == 1 && blocks.contains(restored.drawings(view).get(0))
+                        && restored.road(added.segmentId()) == null && loaded.spaces().buildingAvailable(loaded.byId(city.id), 100, build),
+                "Local cancellation left an obsolete block or reservation");
+
+        var merged = CityRegistry.read(saved).gridPlanning();
+        long divider = grid.getBlock(blocks.get(0).id()).roads().stream()
+                .filter(grid.getBlock(blocks.get(1).id()).roads()::contains).findFirst().orElseThrow();
+        require(merged.cancel(city.id, divider, ignored -> summary).accepted() && merged.drawings(view).size() == 1
+                        && merged.drawings(view).get(0).area() > blocks.stream().mapToInt(CityGridPlanning.BlockDrawing::area).sum(),
+                "Removing a common divider did not merge two blocks into one elementary face");
+        System.out.println("CITY GRID PASS: atomic redlines, old building veto, upgrade validation, two blocks, save/reload and local cancellation/merge");
     }
 
     private static void manuallyBoundWarehouseAndMovedHall() {

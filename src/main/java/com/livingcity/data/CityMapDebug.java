@@ -32,15 +32,9 @@ public final class CityMapDebug {
 
     private static SpatialIndex.Rect bounds(SpatialIndex.Shape shape) {
         if (shape instanceof SpatialIndex.Rect rect) return rect;
+        if (shape instanceof SpatialIndex.Corridor corridor) return corridor.bounds();
         int minX = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
-        if (shape instanceof SpatialIndex.Corridor corridor) {
-            for (var point : corridor.points()) {
-                minX = Math.min(minX, point.x() - corridor.halfWidth());
-                minZ = Math.min(minZ, point.z() - corridor.halfWidth());
-                maxX = Math.max(maxX, point.x() + corridor.halfWidth());
-                maxZ = Math.max(maxZ, point.z() + corridor.halfWidth());
-            }
-        } else if (shape instanceof SpatialIndex.Columns columns) {
+        if (shape instanceof SpatialIndex.Columns columns) {
             for (var cell : columns.cells()) {
                 minX = Math.min(minX, cell.x()); minZ = Math.min(minZ, cell.z());
                 maxX = Math.max(maxX, cell.x()); maxZ = Math.max(maxZ, cell.z());

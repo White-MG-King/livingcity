@@ -145,7 +145,7 @@ public final class DevelopmentRegion {
     }
 
     /** Compare facing bare-ground columns at matched offsets, never averaging away a cliff. */
-    private static boolean edgesConnect(Edge first, Edge second, int maximumDifference) {
+    public static boolean edgesConnect(Edge first, Edge second, int maximumDifference) {
         if (first == null || second == null) return false;
         int left = 0, right = 0, matched = 0;
         while (left < first.samples() && right < second.samples()) {

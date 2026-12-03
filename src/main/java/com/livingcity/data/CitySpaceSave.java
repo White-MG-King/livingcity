@@ -109,8 +109,10 @@ final class CitySpaceSave {
         } else if (shape instanceof Corridor corridor) {
             tag.putString("shape", "corridor");
             tag.putInt("halfWidth", corridor.halfWidth());
+            tag.putInt("positiveWidth", corridor.positiveWidth());
             tag.putInt("below", corridor.below());
             tag.putInt("above", corridor.above());
+            tag.putBoolean("fullHeight", corridor.fullHeight());
             int[] values = new int[corridor.points().size() * 3];
             int at = 0;
             for (var point : corridor.points()) {
@@ -141,7 +143,12 @@ final class CitySpaceSave {
                 if (values.length % 3 != 0) throw new IllegalArgumentException("Invalid saved corridor");
                 var points = new ArrayList<Waypoint>(values.length / 3);
                 for (int i = 0; i < values.length; i += 3) points.add(new Waypoint(values[i], values[i + 1], values[i + 2]));
-                yield new Corridor(points, tag.getInt("halfWidth"), tag.getInt("below"), tag.getInt("above"));
+                int halfWidth = tag.getInt("halfWidth");
+                // Older saves had one symmetric width and no full-height flag.
+                int positiveWidth = tag.contains("positiveWidth", NbtElement.INT_TYPE)
+                        ? tag.getInt("positiveWidth") : halfWidth;
+                yield new Corridor(points, halfWidth, positiveWidth, tag.getInt("below"), tag.getInt("above"),
+                        tag.getBoolean("fullHeight"));
             }
             case "columns" -> {
                 int[] values = tag.getIntArray("columns");

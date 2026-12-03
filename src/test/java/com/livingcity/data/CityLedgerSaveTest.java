@@ -166,6 +166,30 @@ public final class CityLedgerSaveTest {
         require(paused.clock().requestStep() && !paused.clock().requestStep(), "Queued more than one step");
         require(paused.clock().tick() && !paused.clock().tick() && paused.clock().remainder() == 1,
                 "Single-step changed the fractional clock or advanced twice");
-        System.out.println("CLOCK PASS: four speeds, budget, persisted pause and single-step");
+
+        CityClock manual = new CityClock();
+        manual.setSpeed(1000);
+        manual.tick();
+        manual.recordCycleCost(21_000_000L);
+        manual.setSpeed(0);
+        manual.setSpeed(1000);
+        require(manual.tick(), "Manual pause/resume retained a stale cost cooldown");
+
+        CityClock heldWindow = new CityClock();
+        heldWindow.setSpeed(1000);
+        heldWindow.tick();
+        heldWindow.recordCycleCost(21_000_000L);
+        heldWindow.pauses().acquire("test", "window", System.nanoTime(), 15_000_000_000L);
+        require(!heldWindow.tick(), "A detail-window hold advanced the clock");
+        heldWindow.pauses().release("test", "window");
+        require(heldWindow.tick(), "Closing a detail window retained a stale cost cooldown");
+
+        CityClock unbounded = new CityClock();
+        unbounded.setSpeed(1000);
+        unbounded.recordCycleCost(10_000_000_000L);
+        int waited = 0;
+        while (!unbounded.tick() && waited < 5000) waited++;
+        require(waited < CityClock.TICKS_PER_CYCLE + 2, "Cost cooldown could stall the clock for multiple cycles");
+        System.out.println("CLOCK PASS: four speeds, budget, persisted pause, single-step and resume without stale cooldown");
     }
 }

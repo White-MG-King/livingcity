@@ -42,6 +42,8 @@ public class RegressionTests {
         MapBatchRegression.run();
         SpatialIndexRegression.run();
         RoadNetworkRegression.run();
+        RoadFacesTest.main(new String[0]);
+        RoadGridTest.run();
         System.out.println("==================================");
         System.out.println("通过 " + passed + " 项 / 失败 " + failed + " 项");
         if (failed > 0) {

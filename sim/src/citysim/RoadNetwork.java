@@ -32,7 +32,7 @@ public final class RoadNetwork {
             Objects.requireNonNull(id);
             Objects.requireNonNull(era);
             if (id.isBlank() || era.isBlank() || level < 1 || paveWidth < 1 || reserveWidth < paveWidth
-                    || reserveWidth > 33 || (reserveWidth & 1) == 0 || minRadius < 0 || capacity < 1
+                    || reserveWidth > 64 || minRadius < 0 || capacity < 1
                     || !nonnegative(maxGrade) || !nonnegative(buildCost) || !nonnegative(maintenanceCost)) {
                 throw new IllegalArgumentException("Invalid road specification");
             }
@@ -110,6 +110,52 @@ public final class RoadNetwork {
     public Segment segment(long id) { return segments.get(id); }
     public Collection<Segment> segments() { return List.copyOf(segments.values()); }
     public long nextId() { return nextId; }
+
+    public Node nodeAt(int owner, Point point) {
+        Long id = positions.get(new Position(owner, point));
+        return id == null ? null : nodes.get(id);
+    }
+
+    public List<Segment> atNode(long node) {
+        return incident.getOrDefault(node, Set.of()).stream().sorted().map(segments::get)
+                .filter(segment -> usable(segment, true)).toList();
+    }
+
+    public List<Segment> legacyGroup(int owner, long key) {
+        return legacyGroups.getOrDefault(new Group(owner, key), Set.of()).stream().sorted().map(segments::get).toList();
+    }
+
+    /** Inserts a corridor already accepted as part of an atomic spatial reservation. */
+    public Segment addOrthogonal(int owner, Point a, Point b, Spec spec) {
+        if (a.y() != b.y() || (a.x() == b.x()) == (a.z() == b.z())) {
+            throw new IllegalArgumentException("Expected one level orthogonal road segment");
+        }
+        long from = endpoint(owner, a), to = endpoint(owner, b);
+        var result = new Segment(nextId++, owner, from, to, spec, List.of(a, b), State.PLANNED, Sync.PENDING, false, 0);
+        insert(result);
+        updateTypes(Set.of(from, to));
+        revision++;
+        return result;
+    }
+
+    public boolean removePlanned(int owner, long id) {
+        var edge = segments.get(id);
+        if (edge == null || edge.owner() != owner || edge.state() != State.PLANNED || edge.legacy()) return false;
+        remove(edge);
+        updateTypes(Set.of(edge.from(), edge.to()));
+        revision++;
+        return true;
+    }
+
+    public boolean upgradePlanned(int owner, long id, Spec upgrade) {
+        var edge = segments.get(id);
+        if (edge == null || edge.owner() != owner || edge.state() != State.PLANNED
+                || edge.spec().reserveWidth() != upgrade.reserveWidth() || edge.spec().level() >= upgrade.level()) return false;
+        segments.put(id, new Segment(id, owner, edge.from(), edge.to(), upgrade, edge.points(),
+                edge.state(), edge.sync(), edge.legacy(), edge.legacyGroup()));
+        revision++;
+        return true;
+    }
 
     public List<Node> extensionEnds(int owner) {
         return nodes.values().stream().filter(n -> n.owner() == owner && extensible(n)).toList();

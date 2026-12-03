@@ -4,6 +4,7 @@ import citysim.SpatialIndex;
 import citysim.SpatialIndex.Claim;
 import citysim.SpatialIndex.Column;
 import citysim.SpatialIndex.Columns;
+import citysim.SpatialIndex.Corridor;
 import citysim.SpatialIndex.Conflict;
 import citysim.SpatialIndex.Junction;
 import citysim.SpatialIndex.Key;
@@ -41,6 +42,11 @@ public final class CitySpaces {
     }
 
     public SpatialIndex index() { return index; }
+    List<Rect> gridRedlines(Rect bounds) {
+        return index.query(bounds).stream().map(SpatialIndex.Hit::claim)
+                .filter(claim -> claim.key().purpose().equals(CityGridPlanning.ROAD))
+                .map(claim -> ((Corridor) claim.shape()).bounds()).toList();
+    }
     public List<Conflict> loadConflicts() { return List.copyOf(loadConflicts); }
 
     public Reservation reserve(List<Claim> claims, long expiresAt) {

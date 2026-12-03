@@ -17,6 +17,7 @@ public final class SpatialIndex {
     private static final int CHUNK_SIDE = 16;
     private static final int MAX_COLUMNS = 131_072;
     private static final int MAX_BUCKETS_PER_CLAIM = 65_536;
+    private static final int MAX_CORRIDOR_WIDTH = 64;
 
     public enum Role { TERRITORY, ZONE, BUILDING, ROAD, PLAYER_PROTECTED }
 
@@ -86,24 +87,78 @@ public final class SpatialIndex {
 
     public record Waypoint(int x, int y, int z) {}
 
-    /** Block raster of a graded centerline, expanded in each horizontal axis by halfWidth. */
-    public record Corridor(List<Waypoint> points, int halfWidth, int below, int above) implements Shape {
+    /**
+     * Block raster of a graded centerline. {@code halfWidth} expands toward negative coordinates and
+     * {@code positiveWidth} toward positive coordinates. Legacy corridors expand equally on both sides.
+     * A full-height corridor is a single orthogonal segment at one design elevation whose whole claim
+     * height is occupied.
+     */
+    public record Corridor(List<Waypoint> points, int halfWidth, int positiveWidth,
+                           int below, int above, boolean fullHeight) implements Shape {
         public Corridor(List<Waypoint> points, int halfWidth) {
-            this(points, halfWidth, 0, 0);
+            this(points, halfWidth, halfWidth, 0, 0, false);
+        }
+
+        public Corridor(List<Waypoint> points, int halfWidth, int below, int above) {
+            this(points, halfWidth, halfWidth, below, above, false);
+        }
+
+        /** A logical road of width 4/8/16/32/64 that occupies the full height of its claim. */
+        public static Corridor redline(List<Waypoint> points, int width) {
+            if (width < 1 || width > MAX_CORRIDOR_WIDTH) {
+                throw new IllegalArgumentException("Invalid redline width");
+            }
+            return new Corridor(points, (width - 1) / 2, width / 2, 0, 0, true);
         }
 
         public Corridor {
             points = List.copyOf(points);
-            if (points.isEmpty() || points.size() > MAX_COLUMNS || halfWidth < 0 || halfWidth > 16
+            if (points.isEmpty() || points.size() > MAX_COLUMNS || halfWidth < 0 || halfWidth > MAX_CORRIDOR_WIDTH
+                    || positiveWidth < 0 || positiveWidth > MAX_CORRIDOR_WIDTH
                     || below < 0 || above < 0) throw new IllegalArgumentException("Invalid corridor");
+            int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+            int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
             for (Waypoint p : points) {
                 Math.subtractExact(p.x(), halfWidth);
-                Math.addExact(p.x(), halfWidth);
+                Math.addExact(p.x(), positiveWidth);
                 Math.subtractExact(p.z(), halfWidth);
-                Math.addExact(p.z(), halfWidth);
+                Math.addExact(p.z(), positiveWidth);
                 Math.subtractExact(p.y(), below);
                 Math.addExact(p.y(), above);
+                minX = Math.min(minX, p.x());
+                maxX = Math.max(maxX, p.x());
+                minZ = Math.min(minZ, p.z());
+                maxZ = Math.max(maxZ, p.z());
             }
+            long width = (long) maxX + positiveWidth - ((long) minX - halfWidth) + 1;
+            long depth = (long) maxZ + positiveWidth - ((long) minZ - halfWidth) + 1;
+            if (width > Integer.MAX_VALUE || depth > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Corridor bounds overflow");
+            }
+            if (fullHeight && !logicalSegment(points)) throw new IllegalArgumentException("Redline requires one level orthogonal segment");
+        }
+
+        /** Exact axis-aligned envelope of the expanded centerline. */
+        public Rect bounds() {
+            int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+            int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
+            for (Waypoint p : points) {
+                minX = Math.min(minX, p.x());
+                maxX = Math.max(maxX, p.x());
+                minZ = Math.min(minZ, p.z());
+                maxZ = Math.max(maxZ, p.z());
+            }
+            int x = minX - halfWidth;
+            int z = minZ - halfWidth;
+            return new Rect(x, z, maxX + positiveWidth - x + 1, maxZ + positiveWidth - z + 1);
+        }
+
+        private static boolean logicalSegment(List<Waypoint> points) {
+            if (points.size() != 2) return false;
+            Waypoint from = points.get(0);
+            Waypoint to = points.get(1);
+            if (from.y() != to.y()) return false;
+            return (from.x() == to.x()) != (from.z() == to.z());
         }
     }
 
@@ -468,12 +523,17 @@ public final class SpatialIndex {
                 add(geometry, new Rect(point.x(), point.z(), 1, 1), height, deck);
             }
         } else if (claim.shape() instanceof Corridor corridor) {
-            for (var point : raster(corridor.points())) {
-                var height = new Vertical(point.y() - corridor.below(), point.y() + corridor.above()).intersect(claim.height());
-                if (height == null) continue;
+            if (corridor.fullHeight()) {
+                int deck = corridor.points().get(0).y();
+                add(geometry, corridor.bounds(), claim.height(), deck);
+            } else {
                 int radius = corridor.halfWidth();
-                int size = radius * 2 + 1;
-                add(geometry, new Rect(point.x() - radius, point.z() - radius, size, size), height, point.y());
+                int size = radius + corridor.positiveWidth() + 1;
+                for (var point : raster(corridor.points())) {
+                    var height = new Vertical(point.y() - corridor.below(), point.y() + corridor.above()).intersect(claim.height());
+                    if (height == null) continue;
+                    add(geometry, new Rect(point.x() - radius, point.z() - radius, size, size), height, point.y());
+                }
             }
         }
         if (geometry.isEmpty()) throw new IllegalArgumentException("Claim has no occupied columns at its height");

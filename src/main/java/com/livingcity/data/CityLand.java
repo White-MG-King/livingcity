@@ -188,6 +188,12 @@ public final class CityLand {
     }
 
     public boolean hasActiveConstruction() { return buildId >= 0; }
+    boolean activeGradingOverlaps(citysim.SpatialIndex.Rect corridor) {
+        var plot = parcels.get(buildId);
+        if (plot == null || terrainPlan == null) return false;
+        return corridor.intersects(new citysim.SpatialIndex.Rect(plot.x() - CityTerrain.RADIUS, plot.z() - CityTerrain.RADIUS,
+                plot.width() + CityTerrain.RADIUS * 2, plot.depth() + CityTerrain.RADIUS * 2));
+    }
     CityPort.Site portSite() { return portSite; }
     boolean portOperating(CityData city) {
         return portSite != null && city.harness().city.buildings.stream().anyMatch(b -> b.kind == BuildingKind.PORT
@@ -846,10 +852,14 @@ public final class CityLand {
                 continue;
             }
             surveys++;
+            int margin = CityTerrain.RADIUS;
+            var redlines = city.registry.spaces().gridRedlines(new citysim.SpatialIndex.Rect(footprint.x() - margin,
+                    footprint.z() - margin, footprint.width() + margin * 2, footprint.depth() + margin * 2));
             var terrain = CityTerrain.survey(world, footprint, pos -> {
                 long part = CityData.xzKey(pos.getX() >> 4, pos.getZ() >> 4);
                 return (part == key || chunks.contains(part)) && !legacyOccupied.contains(part)
-                        && world.getWorldBorder().contains(pos) && !hallReserved(pos, city) && !reservedGround(pos);
+                        && world.getWorldBorder().contains(pos) && !hallReserved(pos, city) && !reservedGround(pos)
+                        && redlines.stream().noneMatch(redline -> redline.contains(pos.getX(), pos.getZ()));
             });
             if (terrain == null) {
                 rejectedGround.add(footprint);

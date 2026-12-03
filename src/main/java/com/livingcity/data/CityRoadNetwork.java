@@ -79,8 +79,14 @@ public final class CityRoadNetwork {
             for (long neighbour : citysim.CityFrontier.neighbors(job.chunk())) {
                 for (BlockPos pos : city.land.roadPoints(neighbour)) around.add(point(pos));
             }
-            if (graph.replaceLegacy(city.id, job.chunk(), legacyLines(points, around,
-                    new HashSet<>(graph.plannedContacts(city.id))))) registry.markDirty();
+            var contacts = new HashSet<Point>();
+            for (var point : around) {
+                var node = graph.nodeAt(city.id, point);
+                if (node != null && graph.atNode(node.id()).stream().anyMatch(s -> s.state() == RoadNetwork.State.PLANNED)) {
+                    contacts.add(point);
+                }
+            }
+            if (graph.replaceLegacy(city.id, job.chunk(), legacyLines(points, around, contacts))) registry.markDirty();
         }
     }
 
@@ -92,12 +98,10 @@ public final class CityRoadNetwork {
                 cancel(plan.city(), plan.segment());
             }
         }
-        if (world.getTime() % 20 != 0) return;
         var cities = List.copyOf(registry.cities());
         if (cities.isEmpty()) return;
         CityData city = cities.get(Math.floorMod(cursor++, cities.size()));
-        if (city.land.roadDemand(city) >= 0) plan(world, city);
-        else attempts.remove(city.id);
+        registry.gridPlanning().tick(world, city, CityMapTerrain.workDeadline(world.getServer(), 4));
     }
 
     public Result plan(ServerWorld world, CityData city) {
@@ -228,14 +232,25 @@ public final class CityRoadNetwork {
     public View view(int x, int z, int width, int depth) {
         if (width < 1 || depth < 1 || width > 64 || depth > 64) throw new IllegalArgumentException("道路视野范围无效");
         var roads = new ArrayList<Drawing>();
-        var ends = new ArrayList<End>();
-        for (var segment : graph.segments()) {
-            if (segment.state() == RoadNetwork.State.CANCELLED || !inView(segment.points(), x, z, width, depth)) continue;
-            roads.add(new Drawing(segment.id(), segment.owner(), segment.points(), segment.spec().paveWidth(), segment.state().name()));
+        var ends = new LinkedHashSet<End>();
+        var nearby = new SpatialIndex.Rect((x - 1) * 16, (z - 1) * 16, (width + 2) * 16, (depth + 2) * 16);
+        for (var hit : registry.spaces().index().query(nearby)) {
+            var key = hit.claim().key();
+            if (!key.purpose().equals("road-chunk")) continue;
+            for (var segment : graph.legacyGroup(key.city(), Long.parseLong(key.ref()))) {
+                if (!inView(segment.points(), x, z, width, depth)) continue;
+                roads.add(new Drawing(segment.id(), segment.owner(), segment.points(), segment.spec().paveWidth(), segment.state().name()));
+                for (long id : new long[]{segment.from(), segment.to()}) {
+                    Point p = graph.node(id).point();
+                    if (inView(List.of(p), x, z, width, depth) && graph.atNode(id).size() == 1) ends.add(new End(p.x(), p.y(), p.z(), key.city()));
+                }
+                if (roads.size() == 2048) return new View(List.copyOf(roads), List.copyOf(ends));
+            }
         }
-        for (CityData city : registry.cities()) for (var node : graph.extensionEnds(city.id)) {
-            Point p = node.point();
-            if (inView(List.of(p), x, z, width, depth)) ends.add(new End(p.x(), p.y(), p.z(), city.id));
+        for (var lease : held.values()) {
+            var segment = graph.segment(lease.segment());
+            if (segment != null && inView(segment.points(), x, z, width, depth))
+                roads.add(new Drawing(segment.id(), segment.owner(), segment.points(), segment.spec().paveWidth(), segment.state().name()));
         }
         return new View(List.copyOf(roads), List.copyOf(ends));
     }
