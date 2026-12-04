@@ -88,6 +88,15 @@ public final class CityLedgerSaveTest {
                 "Road order paid twice after reload");
         restoredRoad.payRoads(10);
         require(restoredRoad.timber == 18 && restoredRoad.stone == 19, "Road materials were charged twice");
+
+        var mapCity = new CityData();
+        mapCity.foundCity(new net.minecraft.util.math.BlockPos(3, 64, 3));
+        var virtualHouse = mapCity.harness().city.placeExisting(citysim.BuildingKind.HOUSE, 4);
+        require(mapCity.land.mapBuilding(mapCity, virtualHouse) == null,
+                "An unplaced building must not claim a real map position");
+        var marker = mapCity.land.pendingMapMarker(mapCity, virtualHouse);
+        require(marker != null && Math.abs(marker.getX() - 3) <= 7 && Math.abs(marker.getZ() - 3) <= 7,
+                "A delivered but unplaced building must have a pending queue marker");
     }
 
     private static void testBlueprintFloor() {

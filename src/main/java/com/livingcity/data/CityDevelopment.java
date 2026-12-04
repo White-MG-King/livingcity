@@ -2,6 +2,7 @@ package com.livingcity.data;
 
 import citysim.BuildingDefinitions;
 import citysim.BuildingEntry;
+import citysim.CityFrontier;
 import citysim.DevelopmentPolicy;
 import citysim.SpatialIndex.Rect;
 import com.livingcity.stage.CityBlueprint;
@@ -154,6 +155,7 @@ public final class CityDevelopment {
                         var edge = entrance.offset(frontage);
                         if (!road.contains(edge.getX(), edge.getZ())) continue;
                         if (borrowed(world, city, plot, entrance)) continue;
+                        if (!siteReachable(city, plot, entrance, edge)) continue;
                         if (!city.land.reserveDevelopment(city, id, plot, entrance)) continue;
                         var site = new Site(id, block.id(), street.id(), plot, y, blueprint, turn, entrance, edge,
                                 DevelopmentPolicy.zone(entry.kind), "LOGICAL_DEVELOPED", 0, 0, "等待实景地基验收");
@@ -178,6 +180,23 @@ public final class CityDevelopment {
         return !world.getWorldBorder().contains(entrance)
                 || !city.registry.canClaimPlot(city, plot)
                 || city.registry.owner(entrance) != null && city.registry.owner(entrance) != city;
+    }
+
+    /**
+     * The plot and its entrance must be attachable to existing territory now.
+     * Otherwise one far block would pin the whole housing backlog outside the
+     * city. A site may use its own planned plot chunks as the bridge.
+     */
+    private static boolean siteReachable(CityData city, CityPlot plot, BlockPos entrance, BlockPos edge) {
+        var cells = new java.util.HashSet<Long>(city.land.chunks);
+        cells.addAll(plot.chunkKeys());
+        if (!plot.chunkKeys().stream().allMatch(city.land.chunks::contains)
+                && !city.registry.canClaimPlot(city, plot)) return false;
+        return attachable(cells, CityData.xzKey(entrance)) && attachable(cells, CityData.xzKey(edge));
+    }
+
+    private static boolean attachable(java.util.Set<Long> cells, long key) {
+        return cells.contains(key) || CityFrontier.adjoining(cells, key) > 0;
     }
 
     static Direction adjacent(Rect lot, Rect road) {
@@ -218,6 +237,7 @@ public final class CityDevelopment {
         if (state.equals("TERRAIN_VALIDATED")) { waiting = -1; blockedAttempts = 0; }
     }
 
+    /** Waiting for a loaded chunk is expected to be temporary; do not count it as a land failure. */
     void postpone(Site site, long tick, String message) {
         update(site, "BLOCKED", 0, 0, message);
         retryAt = tick + 80;

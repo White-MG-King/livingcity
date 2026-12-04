@@ -70,6 +70,18 @@ public final class CityLand {
         return plot == null ? null : new BlockPos(plot.x() + plot.width() / 2, city.townHallPos().getY(),
                 plot.z() + plot.depth() / 2);
     }
+
+    /**
+     * Map-only queue marker for a delivered but still unplaced building. It does
+     * not reserve space and is not reported as a building plot; the UI labels it
+     * as waiting for a street lot.
+     */
+    BlockPos pendingMapMarker(CityData city, BuildingEntry entry) {
+        var hall = city.townHallPos();
+        if (hall == null) return null;
+        int index = Math.floorMod(entry.id, 196);
+        return hall.add(index % 14 - 7, 0, index / 14 - 7);
+    }
     String syncStatus(CityData city, BuildingEntry entry) {
         var site = development.site(entry.id);
         if (site != null) {
@@ -829,21 +841,24 @@ public final class CityLand {
     private void startDevelopment(ServerWorld world, CityData city, CityDevelopment.Site site, int budget) {
         var plot = site.plot();
         boolean exactTerritory = developmentTerritoryReady(city, site);
-        if (!exactTerritory && city.registry.rules().timedExpansion()) {
+        if (!exactTerritory) {
+            // A paid site may claim its own adjacent plot and entrance chunks even
+            // while timed expansion is enabled. Otherwise one out-of-territory
+            // site can pin the whole housing backlog forever.
             if (!city.registry.rules().mayExpand(chunks.size())) {
                 releaseDevelopment(city, site);
                 development.reject(site, world.getTime(), "领地达到上限 · 重试城内地块");
                 return;
             }
-            development.postpone(site, world.getTime(), "地块待整备 · 等待领地扩张接通入口");
-            reason = development.reason();
-            return;
-        }
-        if (!exactTerritory && (!city.registry.claimPlot(city, plot)
-                || !city.registry.claimForBuilding(city, CityData.xzKey(site.approach()), null)
-                || !city.registry.claimForBuilding(city, CityData.xzKey(site.streetEdge()), null))) {
-            development.postpone(site, world.getTime(), "预定地块暂未接通领地");
-            return;
+            if (!city.registry.claimPlot(city, plot)
+                    || !city.registry.claimForBuilding(city, CityData.xzKey(site.approach()), null, true)
+                    || !city.registry.claimForBuilding(city, CityData.xzKey(site.streetEdge()), null, true)) {
+                // A failed adjacent claim cannot be fixed by waiting on the same
+                // pinned site; release it and let the planner offer another block.
+                development.reject(site, world.getTime(), "地块入口无法接通领地 · 重新选址");
+                reason = development.reason();
+                return;
+            }
         }
         if (developmentChunks(site).stream().anyMatch(k -> world.getChunkManager()
                 .getWorldChunk(CityData.xOf(k), CityData.zOf(k)) == null)) {

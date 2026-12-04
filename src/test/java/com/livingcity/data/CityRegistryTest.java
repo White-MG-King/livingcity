@@ -127,6 +127,7 @@ final class CityRegistryTest {
         check(CityTerrain.constrain(new int[]{65, 65}, new int[]{67, 65}, new int[]{67, 65}, new int[]{67, 65}, 2) == null,
                 "a protected neighbor must never move to fit a new foundation");
         timedExpansion();
+        siteDrivenClaim();
         nationsAndColonization();
         var recruitment = new CityRegistry();
         check(!recruitment.rules().automaticAdmissions(), "automatic admissions must be opt-in");
@@ -288,5 +289,17 @@ final class CityRegistryTest {
         check(!disabled.rules().timedExpansion()
                         && disabled.tryTimedExpansion(disabled.byId(1), key -> true).isEmpty(),
                 "explicitly disabled growth must stay off across reloads");
+    }
+
+    private static void siteDrivenClaim() {
+        var registry = new CityRegistry();
+        var town = registry.found(new BlockPos(8, 64, 8));
+        long north = CityFrontier.key(0, -1);
+        check(registry.rules().timedExpansion()
+                        && !registry.claimForBuilding(town, north, null),
+                "timed growth must still gate idle claims");
+        check(registry.claimForBuilding(town, north, null, true) && registry.owner(0, -1) == town,
+                "a paid building site must claim its adjacent entrance while timed growth is on");
+        System.out.println("SITE CLAIM PASS: paid sites can connect their entrance without waiting for the timed-expansion cadence");
     }
 }

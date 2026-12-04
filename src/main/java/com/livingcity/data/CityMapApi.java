@@ -89,6 +89,7 @@ public final class CityMapApi {
             for (var entry : city.harness().city.buildings) {
                 if (entry.state == BuildingEntry.State.RUIN) continue;
                 var anchor = city.land.mapBuilding(city, entry);
+                if (anchor == null) anchor = city.land.pendingMapMarker(city, entry);
                 if (anchor == null || !inside(anchor.getX() >> 4, anchor.getZ() >> 4, x, z, width, depth)) continue;
                 var definition = BuildingDefinitions.get(entry.kind);
                 buildings.add(new CityMapSnapshot.Building(entry.id, entry.kind.name(), anchor.getX(), anchor.getZ(),

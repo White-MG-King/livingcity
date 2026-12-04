@@ -30,6 +30,11 @@ final class CityVirtualBuildingsTest {
         check(reloaded.spaces().index().query(CitySpaces.rect(futurePlot)).stream()
                         .noneMatch(row -> row.claim().key().purpose().equals("virtual-site")),
                 "A legacy virtual footprint took up space");
+        var geometry = CityMapApi.render(reloaded, 0, 0, 2, 2).cities().stream()
+                .filter(row -> row.id() == changedLand.id).findFirst().orElse(null);
+        check(geometry != null && geometry.buildings().stream().anyMatch(row -> row.id() == home.id
+                        && "unlocated".equals(row.sync())),
+                "A delivered but unplaced building must remain visible as a pending map marker");
         check(cityWithoutForecast.harness().city.totalBeds() == changedLand.harness().city.totalBeds(),
                 "Removing preview locations changed ledger capacity");
         var registry = new CityRegistry();

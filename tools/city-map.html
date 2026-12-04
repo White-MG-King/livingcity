@@ -564,15 +564,15 @@ function drawBuildingMarkers(markers){
   for(const bucket of buckets)bucket.push(box);
   return true;
  }
- const priority=m=>m.type==='hall'?0:m.kind==='HOUSE'?2:1;
+ const priority=m=>m.type==='hall'?0:m.type==='pending'?1:m.kind==='HOUSE'?2:1;
  markers.sort((a,b)=>priority(a)-priority(b));
  g.save();
  g.font='600 12px "Microsoft YaHei", system-ui, sans-serif';
  g.textAlign='center';g.textBaseline='top';g.lineJoin='round';g.lineWidth=3;
  for(const m of markers){
   const {px,py,kind,type}=m;
-  if(scale>=30||type==='hall'||kind==='PORT'){
-   const name=(buildingNames[kind]||kind||'建筑')+(m.level>1?' Lv.'+m.level:'')+(m.sync&&m.sync!=='synced'?' · '+syncNames[m.sync]:'');
+  if(scale>=30||type==='hall'||type==='pending'||kind==='PORT'){
+   const name=m.label||(buildingNames[kind]||kind||'建筑')+(m.level>1?' Lv.'+m.level:'')+(m.sync&&m.sync!=='synced'?' · '+syncNames[m.sync]:'');
    if(!widths.has(name))widths.set(name,Math.max(10,g.measureText(name).width/2+3));
    const half=widths.get(name);
    const offsets=kind==='PORT'||m.sync&&m.sync!=='synced'?[[0,0],[0,-28],[-34,12],[34,12],[0,28]]:[[0,0]];
@@ -1848,6 +1848,8 @@ function offlineMap(state) {
   const {x,z}=town.hall||{x:town.x*16+8,z:town.z*16+8};
   const hallKind=town.missing?'HALL_MISSING':'HALL';
   cell(x>>4,z>>4).points.push({id,x,z,type:'hall',kind:hallKind,label:buildingNames[hallKind]});
+  if((town.pendingBuildings||0)>0)cell((x+3)>>4,(z+3)>>4).points.push({id,x:x+3,z:z+3,type:'pending',kind:'HOUSE',
+   label:'待选址 '+town.pendingBuildings+' 栋'});
   if(town.quarrySite||town.quarry>0){
    const {x:qx,z:qz}=town.quarrySite||{x:x+3,z:z+3};
    cell(qx>>4,qz>>4).points.push({id,x:qx,z:qz,type:'quarry',kind:'QUARRY',label:town.quarry>=8?'采石场 · 已投产':'采石场 · 建设中'});

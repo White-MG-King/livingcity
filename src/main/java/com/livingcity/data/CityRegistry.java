@@ -247,9 +247,19 @@ public final class CityRegistry extends PersistentState {
     }
 
     boolean claimForBuilding(CityData city, long key, Long approach) {
+        return claimForBuilding(city, key, approach, false);
+    }
+
+    /**
+     * A funded building site may claim its own adjacent entrance chunks even
+     * when timed expansion is on. Timed expansion remains the idle-growth
+     * cadence; it must not leave paid housing pinned forever outside the
+     * territory.
+     */
+    boolean claimForBuilding(CityData city, long key, Long approach, boolean siteDriven) {
         CityData current = owners.get(key);
         if (current == city) return true;
-        if (current != null || nations.reserves(key) || rules.timedExpansion()
+        if (current != null || nations.reserves(key) || !siteDriven && rules.timedExpansion()
                 || !rules.mayExpand(city.land.chunks.size())) return false;
         if (approach == null) {
             if (CityFrontier.adjoining(city.land.chunks, key) == 0) return false;
