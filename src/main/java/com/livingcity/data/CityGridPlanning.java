@@ -193,7 +193,8 @@ public final class CityGridPlanning {
         int previous = 0;
         for (var block : demand.buildings() > 0 ? List.<Block>of() : blockBatch(city.id, 0)) {
             previous += freeLots(block.interior(), needed - previous);
-            if (previous >= needed) return defer(ground, city, 100, "已有足够待整备街区");
+            if (previous >= needed && !city.land.development.needsAlternativeLand())
+                return defer(ground, city, 100, "已有足够待整备街区");
         }
         if (System.nanoTime() >= deadline) return defer(ground, city, 20, "本轮共享计算预算已用完");
 
@@ -253,9 +254,18 @@ public final class CityGridPlanning {
                 var road = graph().segment(side.road());
                 if (road == null) continue;
                 for (var point : road.points()) {
-                    if (unusedDirection(city.id, point, RoadGrowth.move(point, side.outward(), 1))) {
-                        result.add(new StartIntent(point, side.outward(), trait.spacing(), 16, false, false, false, false));
+                    if (!unusedDirection(city.id, point, RoadGrowth.move(point, side.outward(), 1))) continue;
+                    // A fixed width and turning hand is not enough: the wider span puts the far
+                    // redline straight through the town hall, and the town hall is not something
+                    // a city can relocate. Offer both hands and a narrower span so the caller can
+                    // clear a protected structure without leaving the block ring.
+                    int compact = Math.max(RoadGrowth.MIN_SIDE, trait.spacing() - 8);
+                    for (int span : new int[]{trait.spacing(), compact}) {
+                        for (boolean left : new boolean[]{false, true}) {
+                            result.add(new StartIntent(point, side.outward(), span, 16, false, false, false, left));
+                        }
                     }
+                    result.add(new StartIntent(point, side.outward(), compact, 8, false, false, false, false));
                 }
             }
             if (!result.isEmpty()) return result;
@@ -296,7 +306,10 @@ public final class CityGridPlanning {
                 }
                 point = new Point(point.x(), (int) Math.round(value.profile().meanDryHeight()), point.z());
             }
-            var stem = start.legacy() ? RoadNetwork.Spec.basic() : RoadGrid.growthStreet(trait, true);
+            // The connector must not be wider than the street it branches from. A backbone-width
+            // stem reaching from a block corner cuts the block it is supposed to expand.
+            var stem = start.legacy() ? RoadNetwork.Spec.basic()
+                    : narrower(RoadGrid.growthStreet(trait, true), street);
             var patch = RoadGrowth.seed(point, start.direction(), start.span(), start.span(), start.approach(),
                     start.first(), start.left(), street, stem);
             return patch == null ? List.of() : List.of(patch);
@@ -425,7 +438,8 @@ public final class CityGridPlanning {
             footprints.add(bounds);
             claims.add(claim(city.id, edge));
         }
-        if (!spaces().check(claims).available()) return new Review("红线与建筑、保护区或既有道路冲突");
+        var overlap = spaces().check(claims);
+        if (!overlap.available()) return new Review(conflictReason(overlap));
 
         var grades = new LinkedHashMap<Long, LandSuitability.Evaluation>();
         String blocked = null;
@@ -438,11 +452,15 @@ public final class CityGridPlanning {
                 var owner = registry.owner(x, z);
                 if (owner != null && owner != city) return new Review("候选范围进入其他城市领地");
                 var value = sample(ground, x, z, cache);
-                var reason = terrainRejection(value);
-                if (value == null || value.profile() == null || value.profile().unknownSamples() != 0) {
+                // A missing evaluation is genuinely unknown. Partial coverage is the classifier's
+                // concern and must not be re-tested as "zero unknowns" here: the city's own paving
+                // and roofs are excluded from the fit, so demanding a perfect chunk deadlocks
+                // expansion on any chunk a city has already touched.
+                if (value == null || value.profile() == null) {
                     waiting = true;
                     continue;
                 }
+                var reason = terrainRejection(value);
                 if (reason != null) blocked = reason;
                 else if (!RoadGrid.allowedGround(value, edge, ground.seaLevel(), registry.rules().land()))
                     blocked = "道路纵坡、局部高差或设计高程不符";
@@ -488,9 +506,45 @@ public final class CityGridPlanning {
         return new Review(null, grades, score);
     }
 
+    /**
+     * Names the structure a redline actually hits. The town hall cannot be removed, so reporting
+     * it separately from generic occupancy tells the player which side of the city is blocked by a
+     * permanent landmark instead of by a competing reservation that could still be cancelled.
+     */
+    /**
+     * Connector redline capped at the branch street's own redline. A wider connector would clip
+     * the corner of the block it is branching from, which reads as "redline invades a block" and
+     * silently blocks every edge extension.
+     */
+    private static RoadNetwork.Spec narrower(RoadNetwork.Spec connector, RoadNetwork.Spec street) {
+        if (connector.reserveWidth() <= street.reserveWidth()) return connector;
+        return new RoadNetwork.Spec(connector.id(), connector.level(), connector.paveWidth(),
+                street.reserveWidth(), connector.maxGrade(), connector.minRadius(), connector.capacity(),
+                connector.frontage(), connector.buildCost(), connector.maintenanceCost(), connector.era());
+    }
+
+    private static String conflictReason(SpatialIndex.Check check) {
+        boolean hall = false, player = false, building = false, road = false;
+        for (var conflict : check.conflicts()) {
+            switch (conflict.existing().purpose()) {
+                case "hall" -> hall = true;
+                case "building" -> building = true;
+                case "grid-road", "road-chunk", "network-road" -> road = true;
+                default -> { }
+            }
+        }
+        if (hall) return "红线穿过市政厅保留区";
+        if (player) return "红线占用玩家保护区";
+        if (building) return "红线与既有建筑冲突";
+        if (road) return "红线与既有道路冲突";
+        return "红线与建筑、保护区或既有道路冲突";
+    }
+
     private static String terrainRejection(LandSuitability.Evaluation value) {
-        if (value == null || value.profile() == null || value.profile().unknownSamples() != 0)
-            return "等待候选区块地形缓存";
+        // A missing evaluation means the chunk has not been analysed yet. Partial coverage is
+        // judged by LandSuitability's own minCompleteness; repeating a zero-unknown rule here
+        // would reject any chunk that carries the city's own roads and buildings.
+        if (value == null || value.profile() == null) return "等待候选区块地形缓存";
         if (value.profile().waterSamples() != 0 || value.profile().lavaSamples() != 0) return "候选地形含水域或岩浆";
         if (!value.ordinary()) return "候选地形禁止普通开发（" + value.reason() + "）";
         return null;
@@ -875,7 +929,7 @@ public final class CityGridPlanning {
             var city = registry.byId(key.city());
             if (city == null) continue;
             var site = city.land.development.site(Integer.parseInt(key.ref()));
-            if (site == null || block > 0 && site.block() != block) continue;
+            if (site == null || CityDevelopment.PREPARED.equals(site.state()) || block > 0 && site.block() != block) continue;
             var row = city.land.development.drawing(city.id, site);
             if (!row.state().equals("DELIVERED") && city.land.hasActiveConstruction() && city.land.development.site(site.id()) != null
                     && city.land.constructionMatches(site.id()) && city.land.siteStatus().contains("暂停")) {

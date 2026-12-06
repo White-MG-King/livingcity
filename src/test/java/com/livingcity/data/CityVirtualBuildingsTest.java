@@ -32,9 +32,9 @@ final class CityVirtualBuildingsTest {
                 "A legacy virtual footprint took up space");
         var geometry = CityMapApi.render(reloaded, 0, 0, 2, 2).cities().stream()
                 .filter(row -> row.id() == changedLand.id).findFirst().orElse(null);
-        check(geometry != null && geometry.buildings().stream().anyMatch(row -> row.id() == home.id
-                        && "unlocated".equals(row.sync())),
-                "A delivered but unplaced building must remain visible as a pending map marker");
+        check(geometry != null && geometry.unlocatedBuildings() >= 1
+                        && geometry.buildings().stream().noneMatch(row -> row.id() == home.id),
+                "A delivered but unplaced building must be counted without a fabricated map position");
         check(cityWithoutForecast.harness().city.totalBeds() == changedLand.harness().city.totalBeds(),
                 "Removing preview locations changed ledger capacity");
         var registry = new CityRegistry();

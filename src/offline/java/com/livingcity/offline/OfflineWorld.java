@@ -6,6 +6,8 @@ import citysim.CityConfig;
 import citysim.CityFrontier;
 import citysim.CityLedger;
 import citysim.CityNeedsReport;
+import citysim.DevelopmentPolicy;
+import citysim.PlannerCycle;
 import citysim.SeaLanes;
 import citysim.SeaLanes.Cell;
 import citysim.SimHarness;
@@ -465,7 +467,9 @@ final class OfflineWorld implements WarSimulation.World {
                     || ledger.activeProject != null && ledger.stone < CityLedger.BUILD_STONE && ledger.incomingStone == 0)) {
                 ledger.quarryLocated = true;
             }
-            town.sim.run(1);
+            prepareSite(town);
+            PlannerCycle.step(ledger, town.preparedPlots::containsKey);
+            publishSites(town);
             if (timedExpansion && CityRules.isExpansionCycle(ledger.cycleCount) && ledger.population > 0) expand(town);
             project(town);
         }
@@ -488,16 +492,51 @@ final class OfflineWorld implements WarSimulation.World {
             if (entry.kind == BuildingKind.HOUSE) break;
         }
         if (waiting == null) return;
-        while (!town.lots.isEmpty() && (samples.get(town.lots.peek()).water()
-                || waiting.kind != BuildingKind.MINE
-                && !developable(town.lots.peek()))) town.lots.remove();
+        var plot = nextPlot(town, waiting.kind);
+        if (plot != null) publish(town, waiting, plot);
+    }
+
+    private Long nextPlot(Town town, BuildingKind kind) {
+        for (int examined = 0; examined < 32 && !town.lots.isEmpty(); examined++) {
+            long plot = town.lots.remove();
+            var sample = samples.get(plot);
+            if (sample != null && !sample.water() && (kind == BuildingKind.MINE || developable(plot))) return plot;
+        }
         if (town.lots.isEmpty() && !timedExpansion) expand(town);
-        if (town.lots.isEmpty()) return;
-        long plot = town.lots.remove();
+        return null;
+    }
+
+    private void prepareSite(Town town) {
+        var ledger = town.sim.city;
+        var project = ledger.activeProject;
+        if (project == null || project.paused || project.targetId >= 0 || !DevelopmentPolicy.ordinary(project.kind)
+                || town.preparedPlots.containsKey(project.reservedBuildingId)) return;
+        project.reservedBuildingId = -1;
+        var plot = nextPlot(town, project.kind);
+        if (plot != null) {
+            project.reservedBuildingId = ledger.nextBuildingId++;
+            town.preparedPlots.put(project.reservedBuildingId, plot);
+        }
+    }
+
+    private void publishSites(Town town) {
+        var ledger = town.sim.city;
+        for (var iterator = town.preparedPlots.entrySet().iterator(); iterator.hasNext();) {
+            var prepared = iterator.next();
+            int id = prepared.getKey();
+            if (ledger.activeProject != null && ledger.activeProject.reservedBuildingId == id
+                    || ledger.deferredProject != null && ledger.deferredProject.reservedBuildingId == id) continue;
+            var row = ledger.buildings.stream().filter(b -> b.id == id).findFirst();
+            if (row.isPresent()) publish(town, row.get(), prepared.getValue());
+            else town.lots.add(prepared.getValue());
+            iterator.remove();
+        }
+    }
+
+    private void publish(Town town, BuildingEntry building, long plot) {
         Site marker = drySite(plot);
-        town.buildings.put(waiting.id, new Building(waiting.id, waiting.kind.name(), marker.x(), marker.z()));
+        town.buildings.put(building.id, new Building(building.id, building.kind.name(), marker.x(), marker.z()));
         connectBuilding(town, plot);
-        // Core delivery already activated capacity; this is only a map position.
     }
 
     private void expand(Town town) {
@@ -874,6 +913,7 @@ final class OfflineWorld implements WarSimulation.World {
         final Set<Site> roads = new java.util.LinkedHashSet<>();
         final Map<Long, Site> streetAccess = new HashMap<>();
         final Map<Integer, Building> buildings = new LinkedHashMap<>();
+        final Map<Integer, Long> preparedPlots = new LinkedHashMap<>();
         int[] forest;
         boolean mapFull;
 
@@ -948,6 +988,7 @@ final class OfflineWorld implements WarSimulation.World {
             }
             var footprints = city.getCompound("buildingPlots");
             for (String key : footprints.getKeys()) {
+                if (city.getCompound("developmentSites").getCompound(key).getString("state").equals("PREPARED")) continue;
                 var lot = footprints.getCompound(key);
                 int x = lot.getInt("x"), z = lot.getInt("z");
                 int width = lot.getInt("width"), depth = lot.getInt("depth");

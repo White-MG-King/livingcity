@@ -26,6 +26,8 @@ public class CityLedger {
         public boolean paused = false;     // 硬事件暂停（进度保留）
         public boolean atCheckpoint = false; // 刚到达分期验收点（换档只在此刻允许，Kimi #18）
         public int targetId = -1, targetLevel = 1;
+        /** Identity of the next new building and its prepared logical plot, if required by the adapter. */
+        public int reservedBuildingId = -1;
 
         Project(BuildingKind kind, int n, double requiredHours) {
             this.kind = kind; this.n = n; this.requiredHours = requiredHours;

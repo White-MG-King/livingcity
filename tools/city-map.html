@@ -347,7 +347,9 @@ function parseNBT(bytes){
 function pos(n){return [Number(n>>38n),Number(BigInt.asIntN(26,n>>12n))]}
 function chunk(n){return [Number(n>>32n),Number(BigInt.asIntN(32,n))]}
 const buildingNames={HOUSE:'住宅',PLAZA:'广场',WELL:'水井',QUARRY:'采石场',PORT:'港口',HALL:'市政厅',HALL_MISSING:'市政厅缺失',COLONY:'拓殖目标',WAREHOUSE:'仓库',TRADE_POST:'商栈',CASTLE:'城堡',WALL:'城墙',SAWMILL:'锯木场',MINE:'矿场',SMELTER:'冶炼工坊',SMITHY:'铁匠铺'};
-const syncNames={pending:'等待同步',syncing:'同步中',unlocated:'等待街区选址',synced:'已同步',asset_pending:'外观待补充',core_only:'功能方块已接入'};
+// logical_delivered: 逻辑已交付、等待进入表演队列（兼容状态，按“等待施工”显示）
+const syncNames={logical_delivered:'逻辑已交付 · 待施工',pending:'逻辑已交付 · 待物化',syncing:'物化中',unlocated:'未定址',synced:'已同步',
+ asset_pending:'缺素材 · 待物化',materialization_blocked:'实景施工受阻',core_only:'功能方块已接入'};
 function buildingLabel(kind,id,sync){return (buildingNames[kind]||kind||'建筑')+' #'+id+(sync?' · '+(syncNames[sync]||sync):'')}
 const needNames=['温饱','住房','安全','卫生','社交','精神','秩序'];
 const needUnits=['饱食点','床','人','人','人','人','人'];
@@ -369,18 +371,21 @@ function mapData(root){
  for(const [id,c] of Object.entries(d.cities||{1:d})){
   if(c.townHall===undefined && !Object.keys(c.anchors||{}).length && !c.chunks?.length)continue;
   const ledger=c.ledger||{}, buildings=ledger.buildings||[];
-  let beds=0,pendingBeds=0,pendingBuildings=0;
+  let beds=0,pendingBeds=0,pendingBuildings=0,unlocatedBuildings=0;
+  const placedState=b=>['UNDER_CONSTRUCTION','ACTIVE','STOPPED'].includes(b.state);
   for(const b of buildings){
    const placed=c.anchors?.[b.id]!==undefined;
    if(b.state==='ACTIVE'&&b.kind==='HOUSE')beds+=b.bedCount;
-   if(!placed&&(b.state==='UNDER_CONSTRUCTION'||b.state==='ACTIVE'||b.state==='STOPPED')){
+   if(!placed&&placedState(b)){
     pendingBuildings++;
     if(b.kind==='HOUSE'&&b.state==='ACTIVE')pendingBeds+=b.bedCount;
+    // 旧存档中已交付但没有选址的普通建筑只计入数量，不在大厅附近画假坐标。
+    if(!['PORT','MINE','WALL','ROAD'].includes(b.kind)&&!c.buildingPlots?.[b.id])unlocatedBuildings++;
    }
   }
   const nationId=c.nationId||Number(id), nation=d.nations?.catalog?.[nationId];
   list.push({
-   id,beds,pendingBeds,pendingBuildings,project:ledger.activeProject,nationId,economy:snapshotEconomy(ledger.economy),
+   id,beds,pendingBeds,pendingBuildings,unlocatedBuildings,project:ledger.activeProject,nationId,economy:snapshotEconomy(ledger.economy),
    hall:c.townHall!==undefined?pos(c.townHall):null,
    nationName:nation?.name,capital:Number(id)===(nation?.capital??nationId),foundedFrom:c.foundedFrom,
    satisfaction:ledger.satisfaction,pop:ledger.population??0,cycle:String(ledger.cycleCount??0),
@@ -405,7 +410,7 @@ function mapData(root){
    const p=c.buildingPlots?.[b.id]||(b.kind==='PORT'&&c.portSite?c.virtualSites?.[b.id]:null);
    if(!p)continue;
    const x=p.x+Math.floor(p.width/2),z=p.z+Math.floor(p.depth/2);
-   const sync=c.buildId===b.id?'syncing':'pending';
+   const sync=c.buildId===b.id?'syncing':c.developmentSites?.[b.id]?.state==='MATERIALIZATION_BLOCKED'?'materialization_blocked':'pending';
    cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind:b.kind,buildingId:b.id,sync,label:buildingLabel(b.kind,b.id,sync)});
   }
   for(const [bid,n] of Object.entries(c.entrances||{}))point(n,id,'entrance',name(bid,'工程')+'入口 #'+bid);
@@ -421,7 +426,9 @@ function mapData(root){
    const [x,z]=chunk(n);
    plot(bid,{x:x*16,z:z*16,width:16,depth:16});
   }
-  for(const [bid,p] of Object.entries(c.buildingPlots||{}))plot(bid,p);
+  for(const [bid,p] of Object.entries(c.buildingPlots||{})){
+   if(c.developmentSites?.[bid]?.state!=='PREPARED')plot(bid,p);
+  }
   if(c.portSite)for(const [bid,p] of Object.entries(c.virtualSites||{})){
    if(kinds.get(bid)==='PORT'&&!c.buildingPlots?.[bid])plot(bid,p);
   }
@@ -945,7 +952,9 @@ function cityCard(c){
   }
  }
  if(c.claimed!==undefined)line('领地 '+c.claimed+' 区块'+(c.limit===0?' · 无限扩张':c.limit?' / '+c.limit:''));
- if(c.pendingBuildings>0)line('等待实景同步 '+c.pendingBuildings+' 栋 · 含 '+c.pendingBeds+' 床（已计入账本能力）');
+ if(c.pendingBuildings>0)line('已记录未选址 '+c.pendingBuildings+' 栋 · 含 '+c.pendingBeds+' 床（已计入账本能力，地图不显示坐标）'
+  +(c.unlocatedBuildings>0?' · 旧无址 '+c.unlocatedBuildings+' 栋':''));
+ else if(c.unlocatedBuildings>0)line('旧无址建筑 '+c.unlocatedBuildings+' 栋（只计入统计，地图不显示坐标）');
  if(c.importedSiteStatus)line('游戏存档中的施工状态 · '+c.importedSiteStatus);
  if(c.siteStatus)line('工地 · '+c.siteStatus);
 
@@ -1421,8 +1430,8 @@ async function pollPlanningDebug(){
 
 const zoneNames={RESIDENTIAL:'居住',COMMERCIAL:'商业',PRODUCTION:'生产',CIVIC:'公共服务',RESERVE:'储备'};
 const zoneColors={RESIDENTIAL:'#63a878',COMMERCIAL:'#ce9c47',PRODUCTION:'#7a88ac',CIVIC:'#ba759d',RESERVE:'#94a37a'};
-const developmentStates={LOGICAL_DEVELOPED:'逻辑土地已开发 · 待验收',TERRAIN_VALIDATED:'地块已授权',
- GRADING:'实体土地整备中',BUILDING:'地基已验收 · 建筑施工中',DELIVERED:'已交付',BLOCKED:'暂停'};
+const developmentStates={LOGICAL_DEVELOPED:'逻辑已交付 · 待实景验收',TERRAIN_VALIDATED:'实景地基已获准',
+ GRADING:'实体土地整备中',BUILDING:'地基已验收 · 建筑施工中',DELIVERED:'实体已完成',BLOCKED:'暂停',MATERIALIZATION_BLOCKED:'实景施工受阻'};
 function drawDevelopment(x0,y0,unit){
  if(!geometryState)return;
  const drawing=(r)=>[x0+r.x*unit,y0+r.z*unit,r.width*unit,r.depth*unit];
@@ -1646,7 +1655,8 @@ function renderObject(win,{data,total,pageSize=32}){
    }
   }
  }else if(win.type==='city'&&win.tab==='population'){
-  pair('人口',data.population);pair('床位',data.beds);pair('待同步床位',data.pendingBeds);pair('待同步建筑',data.pendingBuildings);
+  pair('人口',data.population);pair('床位',data.beds);pair('未选址床位',data.pendingBeds);pair('已记录未选址建筑',data.pendingBuildings);
+  if(data.unlocatedBuildings)pair('旧无址建筑（仅统计）',data.unlocatedBuildings);
  }else if(win.type==='city'&&win.tab==='needs'){
   if(data.priority>=0)pair('当前优先',needNames[data.priority]);
   if(data.candidateKind)pair('候选工程',(buildingNames[data.candidateKind]||data.candidateKind)+' ×'+data.candidateCount);
@@ -1758,8 +1768,10 @@ function renderObject(win,{data,total,pageSize=32}){
   const geometry=city?.buildings?.find(entry=>Number(entry.id)===Number(data.id));
   data={...geometry,...data};
   line(buildingLabel(data.kind,data.id,data.sync)+' · Lv.'+(data.level||1));
-  pair('床位',data.beds??data.bedCount);pair('状态',data.state);
-  if(data.x!=null)pair('位置',data.x+', '+data.z);
+  pair('床位',data.beds??data.bedCount);pair('账本状态',data.state);
+  if(data.located===false)pair('空间位置','尚未选址 · 不计入地图坐标');
+  else if(data.sync==='unlocated')pair('空间位置','未定址 · 不计入地图坐标');
+  if(data.x!=null)pair(data.development?'逻辑位置':'地图位置',data.x+', '+data.z);
   if(data.width)pair('占地',data.width+' × '+data.depth+' 方块');
   if(data.standardHoursPerArea!=null)pair('参考工时', Number(data.standardHoursPerArea.toFixed(2))+' 工时 / 格²');
   if(data.development){
@@ -1768,7 +1780,7 @@ function renderObject(win,{data,total,pageSize=32}){
    pair('空间交付',developmentStates[plot.state]+' · Y '+plot.grade);
    pair('地块工程',plot.reason+' · 挖 '+plot.cut+' / 填 '+plot.fill+' 方块');
    pair('素材 / 朝向',plot.blueprint+' · '+plot.rotation);
-   if(['LOGICAL_DEVELOPED','BLOCKED'].includes(plot.state)&&liveAccess){
+   if(['LOGICAL_DEVELOPED','BLOCKED','MATERIALIZATION_BLOCKED'].includes(plot.state)&&liveAccess){
     const cancel=makeButton('取消地块预约',()=>{if(allowed())act({action:'cancelDevelopment',city:Number(win.city),id:data.id});});
     cancel.dataset.edit='';cancel.disabled=!allowed();body.append(cancel);
    }
@@ -1848,8 +1860,9 @@ function offlineMap(state) {
   const {x,z}=town.hall||{x:town.x*16+8,z:town.z*16+8};
   const hallKind=town.missing?'HALL_MISSING':'HALL';
   cell(x>>4,z>>4).points.push({id,x,z,type:'hall',kind:hallKind,label:buildingNames[hallKind]});
+  // 未选址建筑只给一个“数量”提示，标市政厅旁仅作指示，不代表建筑坐标；无址只会并入数量，不画假坐标。
   if((town.pendingBuildings||0)>0)cell((x+3)>>4,(z+3)>>4).points.push({id,x:x+3,z:z+3,type:'pending',kind:'HOUSE',
-   label:'待选址 '+town.pendingBuildings+' 栋'});
+   label:'未选址 '+town.pendingBuildings+' 栋（仅数量）'});
   if(town.quarrySite||town.quarry>0){
    const {x:qx,z:qz}=town.quarrySite||{x:x+3,z:z+3};
    cell(qx>>4,qz>>4).points.push({id,x:qx,z:qz,type:'quarry',kind:'QUARRY',label:town.quarry>=8?'采石场 · 已投产':'采石场 · 建设中'});
@@ -1864,7 +1877,10 @@ function offlineMap(state) {
   for(const road of town.roads||[])cell(road.x>>4,road.z>>4).roads.push([road.x,road.z]);
   for(const {x,z,kind,id:bid,sync,level} of town.buildings||[]){
    if(kind==='PORT'&&town.trade?.port)continue;
-   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind,sync,level,buildingId:bid,label:buildingLabel(kind,bid,sync)+(level>1?' · Lv.'+level:'')});
+   // 兼容旧后端字段顺序：kind=sync 时回退到真实建筑类型，避免标签显示成状态名。
+   const type=pinStyles[kind]?kind:pinStyles[sync]?sync:kind, state=type===sync?undefined:sync;
+   cell(x>>4,z>>4).points.push({id,x,z,type:'anchor',kind:type,sync:state,level,buildingId:bid,
+    label:buildingLabel(type,bid,state)+(level>1?' · Lv.'+level:'')});
   }
   if(town.plots?.length){
    const kinds=new Map(town.buildings.map(building=>[building.id,building.kind]));

@@ -27,6 +27,25 @@ public final class CityBlueprint {
         return TYPES.getOrDefault(kind, "development_" + kind.name());
     }
 
+    public static boolean hasFormalAsset(String name) {
+        return CityBlueprint.class.getResource("/data/livingcity/blueprints/" + name + ".bp") != null;
+    }
+
+    public static boolean canMaterialize(String name) {
+        return name.startsWith("development_") || hasFormalAsset(name);
+    }
+
+    /** Reservation geometry stays available when a blueprint is absent. */
+    public static Design logicalDesign(citysim.BuildingKind kind, BlockRotation rotation) {
+        var definition = citysim.BuildingDefinitions.get(kind);
+        int width = definition.width(), depth = definition.depth();
+        var facing = kind == citysim.BuildingKind.PLAZA ? Direction.EAST : Direction.SOUTH;
+        var entrance = facing == Direction.EAST ? new BlockPos(width - 1, 0, depth / 2)
+                : new BlockPos(width / 2, 0, depth - 1);
+        var base = new Design(List.of(), entrance, facing, width, depth, 0, 0);
+        return rotation == BlockRotation.NONE ? base : rotate(base, rotation);
+    }
+
     public static List<Cell> cells(String name) {
         return design(name, BlockRotation.NONE).cells();
     }

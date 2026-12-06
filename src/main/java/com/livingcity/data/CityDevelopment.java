@@ -2,12 +2,12 @@ package com.livingcity.data;
 
 import citysim.BuildingDefinitions;
 import citysim.BuildingEntry;
-import citysim.CityFrontier;
+import citysim.BuildingKind;
+import citysim.CityLedger;
 import citysim.DevelopmentPolicy;
 import citysim.SpatialIndex.Rect;
 import com.livingcity.stage.CityBlueprint;
 import net.minecraft.nbt.NbtCompound;
-import net.minecraft.server.world.ServerWorld;
 import net.minecraft.util.BlockRotation;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
@@ -15,11 +15,17 @@ import net.minecraft.util.math.Direction;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.EnumMap;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.Set;
+import java.util.LinkedHashSet;
+import java.util.function.Predicate;
 
 /** One persisted, street-facing site per ledger building. World writes belong to CityLand. */
 public final class CityDevelopment {
     static final int BLOCK_BATCH = 12;
-    private static final int MAX_SITE_TRIALS = 160;
+    private static final int MAX_SITE_TRIALS = 96;
     private static final int BACKLOG_BATCH = 128;
 
     record Site(int id, long block, long street, CityPlot plot, int grade, String blueprint, BlockRotation rotation,
@@ -35,24 +41,47 @@ public final class CityDevelopment {
     public record Drawing(int id, int city, long block, Rect rect, int grade, String zone, String state, int cut,
                           int fill, int earthwork, String reason, String blueprint, String rotation) {}
 
+    static final String PREPARED = "PREPARED";
+    static final String LOGICAL_DELIVERED = "LOGICAL_DEVELOPED"; // dev.6/7 save spelling
+    static final String DELIVERED = "DELIVERED"; // entity projection complete
+    static final String BLOCKED = "MATERIALIZATION_BLOCKED";
+
+    enum Preparation { SUCCEEDED, BLOCKED, IN_PROGRESS, NOT_REQUIRED }
+
     private final Map<Integer, Site> sites = new LinkedHashMap<>();
     private final Map<Rect, Long> denied = new LinkedHashMap<>();
-    private final java.util.TreeMap<Integer, citysim.BuildingKind> backlog = new java.util.TreeMap<>();
-    private final Map<citysim.BuildingKind, Integer> pendingByKind = new java.util.EnumMap<>(citysim.BuildingKind.class);
-    private final LinkedHashMap<Long, Integer> used = new LinkedHashMap<>();
+    private final TreeMap<Integer, BuildingEntry> backlog = new TreeMap<>();
+    private final Map<BuildingKind, Integer> pendingByKind = new EnumMap<>(BuildingKind.class);
+    private final Map<Long, Integer> used = new LinkedHashMap<>();
+    private final Set<Integer> prepared = new LinkedHashSet<>();
+    // First pending work and retry ordering are reconstructed from site rows on reload.
+    private final TreeSet<Integer> materialization = new TreeSet<>();
+    private final Map<Integer, Long> retry = new LinkedHashMap<>();
+    private final TreeMap<Long, Set<Integer>> postponed = new TreeMap<>();
     private int scan, blockCursor, demandCursor, blockedAttempts;
     private long usedArea;
-    private long nextScan = Long.MIN_VALUE, retryAt;
-    private int waiting = -1;
+    private long nextScan = Long.MIN_VALUE, nextProjectSearch, nextBackfill;
+    private SiteSearch projectSearch, legacySearch;
+    private CityLedger.Project searchingProject;
     private DevelopmentPolicy policy = DevelopmentPolicy.STANDARD;
     private String reason = "等待空间需求";
+    private String projectReason;
 
     DevelopmentPolicy policy() { return policy; }
     void policy(DevelopmentPolicy value) { policy = value; }
     String reason() { return reason; }
+    String decisionReason(CityData city) {
+        return city.harness().city.activeProject != null && projectReason != null ? projectReason : reason;
+    }
     Site site(int id) { return sites.get(id); }
     java.util.Collection<Site> sites() { return List.copyOf(sites.values()); }
-    Site waiting() { return sites.get(waiting); }
+    Site waiting() {
+        if (!materialization.isEmpty()) return sites.get(materialization.first());
+        return postponed.isEmpty() ? null : sites.get(postponed.firstEntry().getValue().iterator().next());
+    }
+    boolean prepared(int id) { return prepared.contains(id); }
+    int materializationCount() { return materialization.size() + retry.size(); }
+
     int used(long block) { return used.getOrDefault(block, 0); }
     int plannedCount() { return sites.size(); }
     long usedArea() { return usedArea; }
@@ -66,7 +95,7 @@ public final class CityDevelopment {
             for (int i = 0; i < count; i++) {
                 var row = buildings.get(Math.floorMod(scan++, buildings.size()));
                 if (requestsSpace(city, row)) {
-                    if (backlog.putIfAbsent(row.id, row.kind) == null) pendingByKind.merge(row.kind, 1, Integer::sum);
+                    if (backlog.putIfAbsent(row.id, row) == null) pendingByKind.merge(row.kind, 1, Integer::sum);
                 } else removeDemand(row.id);
             }
         }
@@ -91,112 +120,184 @@ public final class CityDevelopment {
     }
 
     private void removeDemand(int id) {
-        var kind = backlog.remove(id);
-        if (kind != null) pendingByKind.computeIfPresent(kind, (key, count) -> count - 1);
+        var row = backlog.remove(id);
+        if (row != null) pendingByKind.computeIfPresent(row.kind, (key, count) -> count > 1 ? count - 1 : null);
     }
 
     private boolean requestsSpace(CityData city, BuildingEntry entry) {
         return entry.state != BuildingEntry.State.RUIN && DevelopmentPolicy.ordinary(entry.kind)
-                && city.buildingAnchor(entry.id) == null && !city.land.mapPlots().containsKey(entry.id)
+                && city.buildingAnchor(entry.id) == null && !city.land.hasParcel(entry.id)
                 && !sites.containsKey(entry.id);
     }
 
-    Site allocate(ServerWorld world, CityData city, long deadline) {
-        long tick = world.getTime();
-        var waitingSite = waiting();
-        if (waitingSite != null) return tick >= retryAt ? waitingSite : null;
-        if (tick < retryAt || System.nanoTime() >= deadline) return null;
-        if (tick >= nextScan) demand(city, tick);
-        if (backlog.isEmpty()) {
-            reason = "等待账本交付新增建筑";
-            return null;
+    /** Prepare the next unit without spending labour/materials or publishing a building. */
+    Preparation prepareProject(CityData city, long tick, long deadline, Predicate<BlockPos> inside) {
+        var ledger = city.harness().city;
+        var project = ledger.activeProject;
+        if (!city.isFounded() || city.land.hallMissing || project == null || project.paused
+                || project.targetId >= 0 || !DevelopmentPolicy.ordinary(project.kind)) return Preparation.NOT_REQUIRED;
+        if (prepared(project.reservedBuildingId)) return Preparation.SUCCEEDED;
+        project.reservedBuildingId = -1;
+        if (searchingProject != project) {
+            searchingProject = project;
+            projectSearch = null;
+            nextProjectSearch = tick;
         }
+        if (tick < nextProjectSearch) return Preparation.BLOCKED;
+        if (projectSearch == null) projectSearch = new SiteSearch(city, ledger.nextBuildingId, project.kind, blockCursor++);
+        // The ID is allocated at reservation time. A sensor may add existing buildings between slices.
+        int id = ledger.nextBuildingId;
+        var site = search(city, projectSearch, id, tick, deadline, inside, PREPARED);
+        projectReason = reason;
+        if (site == null && !projectSearch.exhausted()) return Preparation.IN_PROGRESS;
+        projectSearch = null;
+        if (site == null) {
+            nextProjectSearch = tick + 20;
+            return Preparation.BLOCKED;
+        }
+        ledger.nextBuildingId++;
+        project.reservedBuildingId = id;
+        return Preparation.SUCCEEDED;
+    }
 
-        var next = backlog.higherKey(demandCursor);
-        int id = next == null ? backlog.firstKey() : next;
-        demandCursor = id;
-        var entry = city.harness().city.buildings.stream().filter(b -> b.id == id).findFirst().orElse(null);
-        if (entry == null || !requestsSpace(city, entry)) {
-            removeDemand(id);
-            return null;
-        }
-        var grid = city.registry.gridPlanning();
-        var blocks = grid.blockBatch(city.id, blockCursor++);
-        final String blueprint = CityBlueprint.developmentName(entry.kind);
-        int checked = 0;
-        for (var block : blocks) {
-            if (System.nanoTime() >= deadline) break;
-            var frontageStreets = grid.frontage(block);
-            for (int i = 0; i < frontageStreets.size(); i++) {
-                var street = frontageStreets.get(Math.floorMod(i + blockCursor, frontageStreets.size()));
-                var road = street.redline();
-                if (road == null) continue;
-                for (var interior : block.interior()) {
-                    Direction frontage = adjacent(interior, road);
-                    if (frontage == null) continue;
-                    var turn = rotation(blueprint, frontage);
-                    var design = CityBlueprint.design(blueprint, turn);
-                    if (design.width() > interior.width() || design.depth() > interior.depth()) continue;
-                    boolean northSouth = frontage.getAxis() == Direction.Axis.Z;
-                    int length = northSouth ? interior.width() - design.width() : interior.depth() - design.depth();
-                    for (int offset = 0; offset <= length; offset++) {
-                        if (++checked > MAX_SITE_TRIALS) {
-                            retryAt = tick + 10;
-                            return null;
-                        }
-                        var plot = footprint(interior, frontage, design, offset);
-                        if (plot == null) continue;
-                        var rect = CitySpaces.rect(plot);
-                        if (denied.getOrDefault(rect, 0L) > tick) continue;
-                        int y = street.points().get(0).y();
-                        var floor = new BlockPos(plot.x(), y, plot.z());
-                        var entrance = design.originAtFloor(floor).add(design.entrance()).offset(frontage);
-                        entrance = new BlockPos(entrance.getX(), y, entrance.getZ());
-                        var edge = entrance.offset(frontage);
-                        if (!road.contains(edge.getX(), edge.getZ())) continue;
-                        if (borrowed(world, city, plot, entrance)) continue;
-                        if (!siteReachable(city, plot, entrance, edge)) continue;
-                        if (!city.land.reserveDevelopment(city, id, plot, entrance)) continue;
-                        var site = new Site(id, block.id(), street.id(), plot, y, blueprint, turn, entrance, edge,
-                                DevelopmentPolicy.zone(entry.kind), "LOGICAL_DEVELOPED", 0, 0, "等待实景地基验收");
-                        sites.put(id, site);
-                        used.merge(site.block(), plot.width() * plot.depth(), Integer::sum);
-                        usedArea += (long) plot.width() * plot.depth();
-                        waiting = id;
-                        removeDemand(id);
-                        city.markDirty();
-                        return site;
-                    }
-                }
+    /** Separate queue for old economic supply that predates the logical space contract. */
+    int backfill(CityData city, long tick, long deadline, Predicate<BlockPos> inside) {
+        if (!city.isFounded() || city.land.hallMissing || tick < nextBackfill) return 0;
+        demand(city, tick);
+        int placed = 0;
+        for (int slots = 0; slots < 4 && System.nanoTime() < deadline; slots++) {
+            if (legacySearch == null) {
+                if (backlog.isEmpty()) break;
+                var next = backlog.higherEntry(demandCursor);
+                if (next == null) next = backlog.firstEntry();
+                demandCursor = next.getKey();
+                legacySearch = new SiteSearch(city, demandCursor, next.getValue().kind, blockCursor++);
             }
+            int id = legacySearch.id;
+            // A demolition or a sensor can invalidate the historical request between ticks.
+            var row = backlog.get(id);
+            if (row == null || !requestsSpace(city, row)) {
+                removeDemand(id);
+                legacySearch = null;
+                continue;
+            }
+            if (search(city, legacySearch, id, tick, deadline, inside, LOGICAL_DELIVERED) != null) {
+                removeDemand(id);
+                legacySearch = null;
+                placed++;
+            } else if (legacySearch.exhausted()) {
+                legacySearch = null;
+                nextBackfill = tick + 4;
+                break;
+            } else break;
         }
-        reason = blocks.isEmpty() ? "等待道路围合产生街区" : "等待有临街入口的空地或领地连通";
-        if (!blocks.isEmpty()) blockedAttempts++;
-        retryAt = tick + 20;
+        return placed;
+    }
+
+    /** Complete the space side of the same server-thread commit which added the ledger row. */
+    void afterCycle(CityData city) {
+        var ledger = city.harness().city;
+        for (int id : List.copyOf(prepared)) {
+            if (ownsReservation(ledger.activeProject, id) || ownsReservation(ledger.deferredProject, id)) continue;
+            var site = sites.get(id);
+            if (ledger.buildings.stream().anyMatch(b -> b.id == id && b.state != BuildingEntry.State.RUIN)) {
+                update(site, LOGICAL_DELIVERED, 0, 0, "逻辑已交付 · 等待实体同步");
+                city.markDirty();
+            } else city.land.releaseDevelopment(city, site);
+        }
+    }
+
+    private static boolean ownsReservation(CityLedger.Project project, int id) {
+        return project != null && project.reservedBuildingId == id;
+    }
+
+    void deferProject() {
+        projectReason = "本回合选址暂缓 · 继续其他经济结算";
+    }
+
+    private static final class SiteSearch {
+        final int id;
+        final BuildingKind kind;
+        final String blueprint;
+        final List<CityGridPlanning.Block> blocks;
+        final Map<BlockRotation, CityBlueprint.Design> designs = new EnumMap<>(BlockRotation.class);
+        int blockIndex, streetIndex, lotIndex, offset;
+        List<CityGridPlanning.Street> streets;
+
+        SiteSearch(CityData city, int id, BuildingKind kind, int cursor) {
+            this.id = id;
+            this.kind = kind;
+            blueprint = CityBlueprint.developmentName(kind);
+            blocks = city.registry.gridPlanning().blockBatch(city.id, cursor);
+            for (var turn : BlockRotation.values()) designs.put(turn, CityBlueprint.logicalDesign(kind, turn));
+        }
+
+        boolean exhausted() { return blockIndex >= blocks.size(); }
+    }
+
+    private Site search(CityData city, SiteSearch work, int id, long tick, long deadline,
+                        Predicate<BlockPos> inside, String state) {
+        var grid = city.registry.gridPlanning();
+        for (int checked = 0; checked < MAX_SITE_TRIALS && !work.exhausted() && System.nanoTime() < deadline; checked++) {
+            var block = work.blocks.get(work.blockIndex);
+            // The old topology may be edited while the search is yielded. Never commit a stale face.
+            if (work.streets == null) work.streets = grid.frontage(block);
+            if (grid.getBlock(block.id()) != block || block.terrain() == null || work.streetIndex >= work.streets.size()) {
+                work.streets = null;
+                work.blockIndex++;
+                work.streetIndex = work.lotIndex = work.offset = 0;
+                continue;
+            }
+            if (work.lotIndex >= block.interior().size()) {
+                work.streetIndex++;
+                work.lotIndex = work.offset = 0;
+                continue;
+            }
+            var street = work.streets.get(work.streetIndex);
+            var lot = block.interior().get(work.lotIndex);
+            Direction side = street.redline() == null || street.points().get(0).y() != street.points().get(1).y()
+                    ? null : adjacent(lot, street.redline());
+            var turn = work.designs.entrySet().stream().filter(e -> e.getValue().facing() == side)
+                    .findFirst().orElse(null);
+            if (turn == null) {
+                work.lotIndex++;
+                work.offset = 0;
+                continue;
+            }
+            var design = turn.getValue();
+            int length = side.getAxis() == Direction.Axis.Z ? lot.width() - design.width() : lot.depth() - design.depth();
+            if (work.offset > length || design.width() > lot.width() || design.depth() > lot.depth()) {
+                work.lotIndex++;
+                work.offset = 0;
+                continue;
+            }
+            var plot = footprint(lot, side, design, work.offset++);
+            if (plot == null || denied.getOrDefault(CitySpaces.rect(plot), 0L) > tick) continue;
+            int y = street.points().get(0).y();
+            var floor = new BlockPos(plot.x(), y, plot.z());
+            var entrance = floor.add(design.entrance()).offset(side);
+            var edge = entrance.offset(side);
+            if (!street.redline().contains(edge.getX(), edge.getZ()) || !inside.test(entrance) || !inside.test(edge)
+                    || !inside.test(floor) || !inside.test(floor.add(plot.width() - 1, 0, plot.depth() - 1))) continue;
+            if (!city.land.reserveDevelopment(city, id, plot, entrance, edge)) continue;
+            var site = new Site(id, block.id(), street.id(), plot, y, work.blueprint, turn.getKey(), entrance, edge,
+                    DevelopmentPolicy.zone(work.kind), state, 0, 0, state.equals(PREPARED)
+                    ? "地块已预约 · 等待逻辑交付" : "逻辑已交付 · 等待实体同步");
+            sites.put(id, site);
+            used.merge(site.block(), plot.width() * plot.depth(), Integer::sum);
+            usedArea += (long) plot.width() * plot.depth();
+            index(site);
+            blockedAttempts = 0;
+            reason = site.reason();
+            city.markDirty();
+            return site;
+        }
+        if (work.exhausted()) {
+            reason = work.blocks.isEmpty() ? "建设受阻 · 等待道路围合产生街区"
+                    : "建设受阻 · 本批候选没有合法临街地块";
+            if (!work.blocks.isEmpty()) blockedAttempts++;
+        } else reason = "正在分片检查临街地块";
         return null;
-    }
-
-    private static boolean borrowed(ServerWorld world, CityData city, CityPlot plot, BlockPos entrance) {
-        return !world.getWorldBorder().contains(entrance)
-                || !city.registry.canClaimPlot(city, plot)
-                || city.registry.owner(entrance) != null && city.registry.owner(entrance) != city;
-    }
-
-    /**
-     * The plot and its entrance must be attachable to existing territory now.
-     * Otherwise one far block would pin the whole housing backlog outside the
-     * city. A site may use its own planned plot chunks as the bridge.
-     */
-    private static boolean siteReachable(CityData city, CityPlot plot, BlockPos entrance, BlockPos edge) {
-        var cells = new java.util.HashSet<Long>(city.land.chunks);
-        cells.addAll(plot.chunkKeys());
-        if (!plot.chunkKeys().stream().allMatch(city.land.chunks::contains)
-                && !city.registry.canClaimPlot(city, plot)) return false;
-        return attachable(cells, CityData.xzKey(entrance)) && attachable(cells, CityData.xzKey(edge));
-    }
-
-    private static boolean attachable(java.util.Set<Long> cells, long key) {
-        return cells.contains(key) || CityFrontier.adjoining(cells, key) > 0;
     }
 
     static Direction adjacent(Rect lot, Rect road) {
@@ -224,31 +325,53 @@ public final class CityDevelopment {
         return new CityPlot(x, z, design.width(), design.depth());
     }
 
-    private static BlockRotation rotation(String blueprint, Direction frontage) {
-        for (var turn : BlockRotation.values()) {
-            if (CityBlueprint.design(blueprint, turn).facing() == frontage) return turn;
+    private void index(Site site) {
+        if (site.state().equals(PREPARED)) prepared.add(site.id());
+        else if (site.state().equals(LOGICAL_DELIVERED) || site.state().equals("BLOCKED")) materialization.add(site.id());
+    }
+
+    private void unindex(int id) {
+        prepared.remove(id);
+        materialization.remove(id);
+        var time = retry.remove(id);
+        if (time != null) postponed.computeIfPresent(time, (key, ids) -> {
+            ids.remove(id);
+            return ids.isEmpty() ? null : ids;
+        });
+    }
+
+    Site readyToMaterialize(long tick) {
+        for (int promoted = 0; promoted < 16 && !postponed.isEmpty() && postponed.firstKey() <= tick; promoted++) {
+            int id = postponed.firstEntry().getValue().iterator().next();
+            unindex(id);
+            materialization.add(id);
         }
-        throw new IllegalArgumentException("Development building needs a horizontal entrance");
+        return materialization.isEmpty() ? null : sites.get(materialization.first());
     }
 
     void update(Site site, String state, int cut, int fill, String message) {
-        sites.put(site.id(), site.progress(state, cut, fill, message));
-        reason = message;
-        if (state.equals("TERRAIN_VALIDATED")) { waiting = -1; blockedAttempts = 0; }
+        unindex(site.id());
+        var updated = site.progress(state, cut, fill, message);
+        sites.put(site.id(), updated);
+        index(updated);
     }
 
-    /** Waiting for a loaded chunk is expected to be temporary; do not count it as a land failure. */
     void postpone(Site site, long tick, String message) {
-        update(site, "BLOCKED", 0, 0, message);
-        retryAt = tick + 80;
+        update(site, LOGICAL_DELIVERED, site.cut(), site.fill(), message);
+        materialization.remove(site.id());
+        long time = tick + 80;
+        retry.put(site.id(), time);
+        postponed.computeIfAbsent(time, ignored -> new TreeSet<>()).add(site.id());
+    }
+
+    void siteBlocked(Site site, String message) {
+        update(site, BLOCKED, site.cut(), site.fill(), message);
     }
 
     void reject(Site site, long tick, String message) {
         denied.put(CitySpaces.rect(site.plot()), tick + 1200);
         if (denied.size() > 128) denied.remove(denied.keySet().iterator().next());
         remove(site.id());
-        blockedAttempts++;
-        retryAt = tick + 20;
         reason = message;
     }
 
@@ -259,7 +382,7 @@ public final class CityDevelopment {
             used.computeIfPresent(site.block(), (key, old) -> old > area ? old - area : null);
             usedArea -= area;
         }
-        if (waiting == id) waiting = -1;
+        unindex(id);
         nextScan = Long.MIN_VALUE;
     }
 
@@ -285,10 +408,12 @@ public final class CityDevelopment {
             row.putInt("cut", site.cut());
             row.putInt("fill", site.fill());
             row.putString("reason", site.reason());
+            var time = retry.get(site.id());
+            if (time != null) row.putLong("retryAt", time);
             saved.put(Integer.toString(site.id()), row);
         }
         if (!saved.isEmpty()) tag.put("developmentSites", saved);
-        if (waiting >= 0) tag.putInt("developmentWaiting", waiting);
+
     }
 
     void read(NbtCompound tag) {
@@ -306,8 +431,13 @@ public final class CityDevelopment {
             sites.put(id, site);
             used.merge(site.block(), plot.width() * plot.depth(), Integer::sum);
             usedArea += (long) plot.width() * plot.depth();
+            index(site);
+            if (row.contains("retryAt")) {
+                long time = row.getLong("retryAt");
+                materialization.remove(id);
+                retry.put(id, time);
+                postponed.computeIfAbsent(time, ignored -> new TreeSet<>()).add(id);
+            }
         }
-        if (tag.contains("developmentWaiting") && sites.containsKey(tag.getInt("developmentWaiting")))
-            waiting = tag.getInt("developmentWaiting");
     }
 }

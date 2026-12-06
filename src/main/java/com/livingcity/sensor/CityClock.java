@@ -10,6 +10,7 @@ public final class CityClock {
     private static final long RESUME_GAP_NANOS = 1_000_000_000L;
     private int speed = 1;
     private boolean stepRequested;
+    private boolean pendingDecision, manualDecision;
     private int remainder;
     private long cooldownTicks;
     private int sampleTicks;
@@ -26,6 +27,8 @@ public final class CityClock {
 
     public int speed() { return speed; }
     public int remainder() { return remainder; }
+    public boolean pendingDecision() { return pendingDecision; }
+    public boolean manualDecision() { return manualDecision; }
     public double effectiveSpeed() { return effectiveSpeed; }
     public boolean sampled() { return sampled; }
 
@@ -38,6 +41,7 @@ public final class CityClock {
         if (requested == 0) {
             speed = 0;
             stepRequested = false;
+            manualDecision = false;
             cooldownTicks = 0;
             sampleTicks = sampleUnits = 0;
             effectiveSpeed = 0;
@@ -70,6 +74,31 @@ public final class CityClock {
         if (speed != 0 || stepRequested || suspended()) return false;
         stepRequested = true;
         return true;
+    }
+
+    public void restoreDecision(boolean pending, boolean manual) {
+        pendingDecision = pending;
+        manualDecision = pending && manual;
+    }
+
+    /** Keep one due slot open while the bounded logical decision is still being prepared. */
+    public boolean decisionDue() {
+        if (!pendingDecision) {
+            pendingDecision = tick();
+            manualDecision = pendingDecision && speed == 0;
+            return pendingDecision;
+        }
+        if (suspended()) return false;
+        if (stepRequested) {
+            stepRequested = false;
+            manualDecision = true;
+        }
+        return speed != 0 || manualDecision;
+    }
+
+    public void finishDecision() {
+        pendingDecision = false;
+        manualDecision = false;
     }
 
     public boolean tick() {

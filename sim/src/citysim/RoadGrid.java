@@ -182,7 +182,9 @@ public final class RoadGrid {
                                         LandSuitability.Settings thresholds) {
         if (value == null || !value.ordinary() || value.profile() == null) return false;
         var profile = value.profile();
-        if (profile.unknownSamples() != 0 || profile.waterSamples() != 0 || profile.lavaSamples() != 0) return false;
+        // Coverage is the classifier's business; liquids are not. Requiring zero unknown columns
+        // here would reject every chunk that already carries the city's own roads and buildings.
+        if (profile.waterSamples() != 0 || profile.lavaSamples() != 0) return false;
         if (edge == null) return true;
         var road = LandSuitability.evaluate(profile, value.source(), value.biome(), value.revision(), seaLevel,
                 LandSuitability.Usage.ROAD, thresholds);

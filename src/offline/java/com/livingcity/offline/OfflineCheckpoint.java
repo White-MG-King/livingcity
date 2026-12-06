@@ -65,6 +65,9 @@ final class OfflineCheckpoint {
         if (town.forest != null) record.putLong("forestChunk", CityFrontier.key(town.forest[0], town.forest[1]));
         record.putLongArray("chunks", town.chunks.stream().mapToLong(Long::longValue).toArray());
         record.putLongArray("lots", town.lots.stream().mapToLong(Long::longValue).toArray());
+        var prepared = new NbtCompound();
+        town.preparedPlots.forEach((id, chunk) -> prepared.putLong(Integer.toString(id), chunk));
+        if (!prepared.isEmpty()) record.put("preparedPlots", prepared);
         record.putLongArray("offlineRoads", town.roads.stream().mapToLong(OfflineCheckpoint::packed).toArray());
         var streets = new NbtList();
         town.streetAccess.forEach((chunk, site) -> {
@@ -147,6 +150,15 @@ final class OfflineCheckpoint {
                 require(town.chunks.contains(lot));
                 town.lots.add(lot);
             }
+            var prepared = record.getCompound("preparedPlots");
+            var ledger = town.sim.city;
+            for (var key : prepared.getKeys()) {
+                int building = Integer.parseInt(key);
+                long plot = prepared.getLong(key);
+                require(town.chunks.contains(plot) && !town.lots.contains(plot) && !town.preparedPlots.containsValue(plot)
+                        && (ownsPlot(ledger.activeProject, building) || ownsPlot(ledger.deferredProject, building)));
+                town.preparedPlots.put(building, plot);
+            }
             for (long path : record.getLongArray("offlineRoads")) town.roads.add(Town.position(path));
             var streets = record.getList("streets", NbtElement.COMPOUND_TYPE);
             town.streetAccess.clear();
@@ -160,7 +172,6 @@ final class OfflineCheckpoint {
                 Site land = Town.position(record.getLong("port"));
                 Cell berth = cell(record.getLong("berth"));
                 town.port = new Port(land, berth);
-                var ledger = town.sim.city;
                 ledger.portLocated = true;
                 ledger.portWork = record.getDouble("portWork");
                 require(ledger.portWork >= 0 && ledger.portWork <= CityLedger.PORT_HOURS
@@ -176,6 +187,10 @@ final class OfflineCheckpoint {
         require(layer == null || !world.demo && layer >= VanillaSeedSampler.MIN_Y && layer <= VanillaSeedSampler.MAX_Y);
         world.changeLayer(layer);
         return world;
+    }
+
+    private static boolean ownsPlot(CityLedger.Project project, int id) {
+        return project != null && project.reservedBuildingId == id;
     }
 
     private static void restoreVoyages(NbtCompound root, OfflineWorld world) {

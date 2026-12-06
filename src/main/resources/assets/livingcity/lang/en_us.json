@@ -76,6 +76,7 @@
 	"screen.livingcity.handbook.automatic_admissions_help": "A workstation search checks loaded villagers. Adult villagers who have never traded may join their city. Checks have a %s-second cooldown.",
 	"screen.livingcity.handbook.entities": "Visible citizens · %s worldwide",
 	"screen.livingcity.handbook.construction": "Construction · %s blocks per slice",
+	"screen.livingcity.handbook.construction_paused": "World construction · Paused",
 	"screen.livingcity.handbook.pause": "Pause city simulation",
 	"screen.livingcity.handbook.resume": "Resume at 1×",
 	"screen.livingcity.handbook.step": "Advance one cycle",

@@ -258,6 +258,7 @@ public final class CityLedgerCodec {
         n.putDouble("paidHours", p.paidHours);
         n.putInt("delivered", p.delivered);
         n.putInt("targetId",p.targetId);n.putInt("targetLevel",p.targetLevel);
+        if (p.reservedBuildingId >= 0) n.putInt("reservedBuildingId", p.reservedBuildingId);
         n.putInt("starvedCycles", p.starvedCycles);
         n.putBoolean("paused", p.paused);
         n.putBoolean("atCheckpoint", p.atCheckpoint);
@@ -275,6 +276,8 @@ public final class CityLedgerCodec {
         p.paidHours = n.getDouble("paidHours");
         p.delivered = n.getInt("delivered");
         p.targetId=n.contains("targetId")?n.getInt("targetId"):-1;p.targetLevel=Math.max(1,n.getInt("targetLevel"));
+        if (n.contains("reservedBuildingId", NbtElement.INT_TYPE))
+            p.reservedBuildingId = n.getInt("reservedBuildingId");
         p.starvedCycles = n.getInt("starvedCycles");
         p.paused = n.getBoolean("paused");
         p.atCheckpoint = n.getBoolean("atCheckpoint");

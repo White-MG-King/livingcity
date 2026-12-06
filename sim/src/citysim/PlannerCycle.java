@@ -2,6 +2,7 @@ package citysim;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntPredicate;
 
 /**
  * 计划者分配循环（§4，Kimi #16 时序契约）：
@@ -22,6 +23,11 @@ public class PlannerCycle {
     }
 
     public static void step(CityLedger city) {
+        step(city, null);
+    }
+
+    /** A new ordinary building can spend and deliver only against a reserved site when an adapter is supplied. */
+    public static void step(CityLedger city, IntPredicate reservedSites) {
         CityConfig c = city.config;
         city.economy.refresh(city);
         city.cycleCount++;
@@ -55,7 +61,7 @@ public class PlannerCycle {
         manageProject(city, snap, winner);
 
         // ---- 3 预算分配 ----
-        Budget b = allocate(city, snap, neededPlazas);
+        Budget b = allocate(city, snap, neededPlazas, reservedSites);
 
         // ---- 4 生产结算：产出 = f(实际拨付工时)，物资缺口预留优先 ----
         if(city.economy.enabled) {
@@ -70,7 +76,7 @@ public class PlannerCycle {
         updateSatisfaction(city, snap);
 
         // ---- 7 验收与解锁：分期验收→交付；≥0.8 入队 ----
-        payConstruction(city, b.buildHours);
+        payConstruction(city, b.buildHours, reservedSites);
         payRoad(city, b.roadHours);
         checkUnlocks(city);
         city.economy.resize(city,0);
@@ -173,6 +179,10 @@ public class PlannerCycle {
     }
 
     static Budget allocate(CityLedger city, Thermometer.Snapshot snap, int neededPlazas) {
+        return allocate(city, snap, neededPlazas, null);
+    }
+
+    private static Budget allocate(CityLedger city, Thermometer.Snapshot snap, int neededPlazas, IntPredicate reservedSites) {
         CityConfig c = city.config;
         Budget b = new Budget();
         b.labor = snap.laborPool;
@@ -232,8 +242,14 @@ public class PlannerCycle {
         }
         // c. 剩余竞价 → 当前工程切片 = min(切片上限4, S, 剩余)
         CityLedger.Project p = city.activeProject;
-        if (p != null && !p.paused) {
-            b.buildHours = Math.min(Math.min(c.sliceCap, s), p.remaining());
+        if (p != null && !p.paused && hasSite(p, reservedSites)) {
+            double remainingWork = p.remaining();
+            if (requiresSite(p, reservedSites)) {
+                // Only the next unit has a plot. Leave the other units' labour available for other work.
+                double nextUnit = (p.delivered + 1) * p.kind.buildHours(c);
+                remainingWork = Math.min(remainingWork, Math.max(0, nextUnit - p.paidHours));
+            }
+            b.buildHours = Math.min(Math.min(c.sliceCap, s), remainingWork);
         }
         double spare = Math.max(0, s - b.buildHours);
         // Roads are public works: they may only consume labour left after the
@@ -262,8 +278,21 @@ public class PlannerCycle {
     // ================= 步骤 7：验收与解锁 =================
 
     static void payConstruction(CityLedger city, double buildHours) {
+        payConstruction(city, buildHours, null);
+    }
+
+    private static boolean requiresSite(CityLedger.Project project, IntPredicate reservedSites) {
+        return reservedSites != null && project.targetId < 0 && DevelopmentPolicy.ordinary(project.kind);
+    }
+
+    private static boolean hasSite(CityLedger.Project project, IntPredicate reservedSites) {
+        return !requiresSite(project, reservedSites)
+                || project.reservedBuildingId >= 0 && reservedSites.test(project.reservedBuildingId);
+    }
+
+    private static void payConstruction(CityLedger city, double buildHours, IntPredicate reservedSites) {
         CityLedger.Project p = city.activeProject;
-        if (p == null || p.paused) return;
+        if (p == null || p.paused || !hasSite(p, reservedSites)) return;
         if (buildHours <= 1e-12 && p.remaining() > 1e-9) {
             p.starvedCycles++;
             if (p.starvedCycles == city.config.starvationWarnCycles)
@@ -278,8 +307,8 @@ public class PlannerCycle {
         double slice = city.config.sliceCap;
         if (Math.floor(p.paidHours / slice) > Math.floor(prevPaid / slice)) p.atCheckpoint = true;
         double perUnit = p.targetId>=0 ? p.requiredHours : p.kind.buildHours(city.config);
-        // Each fully funded unit becomes an order. Adapters may require a physical handoff.
-        while (p.delivered < p.n && p.paidHours >= (p.delivered + 1) * perUnit - 1e-9) {
+        // Old multi-unit projects may have prepaid work. Each unit still needs its own reservation.
+        while (p.delivered < p.n && p.paidHours >= (p.delivered + 1) * perUnit - 1e-9 && hasSite(p, reservedSites)) {
             if (!city.payBuildingMaterials(p.kind)) break;
             if(p.targetId>=0) {
                 for(var building:city.buildings)if(building.id==p.targetId && building.kind==p.kind) {
@@ -287,6 +316,9 @@ public class PlannerCycle {
                     if(building.kind==BuildingKind.HOUSE)building.bedCount+=(building.level-previous)*city.config.houseBeds;
                     city.chronicle.log(city.dayCount,building.kind.displayName+" #"+building.id+" 升至 "+building.level+" 级");
                 }
+            } else if (requiresSite(p, reservedSites)) {
+                deliver(city, p.kind, p.reservedBuildingId);
+                p.reservedBuildingId = -1;
             } else deliver(city, p.kind);
             p.delivered++;
         }
@@ -304,7 +336,11 @@ public class PlannerCycle {
     }
 
     static void deliver(CityLedger city, BuildingKind kind) {
-        BuildingEntry e = new BuildingEntry(city.nextBuildingId++, kind);
+        deliver(city, kind, city.nextBuildingId++);
+    }
+
+    private static void deliver(CityLedger city, BuildingKind kind, int id) {
+        BuildingEntry e = new BuildingEntry(id, kind);
         e.state = city.config.deferBuildingActivation ? BuildingEntry.State.UNDER_CONSTRUCTION : BuildingEntry.State.ACTIVE;
         e.builtAtCycle = city.cycleCount;
         if (kind == BuildingKind.HOUSE) e.bedCount = city.config.houseBeds;

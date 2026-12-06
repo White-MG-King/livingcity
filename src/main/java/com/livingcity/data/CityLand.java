@@ -63,7 +63,14 @@ public final class CityLand {
                         && b.state == BuildingEntry.State.ACTIVE && awaitingSync(city, b))
                 .mapToInt(b -> b.bedCount).sum();
     }
+    /** The committed logical position is stable even after an entity anchor appears. */
     BlockPos mapBuilding(CityData city, BuildingEntry entry) {
+        var site = development.site(entry.id);
+        if (site != null) {
+            if (CityDevelopment.PREPARED.equals(site.state())) return null;
+            var plot = site.plot();
+            return new BlockPos(plot.x() + plot.width() / 2, site.grade(), plot.z() + plot.depth() / 2);
+        }
         var anchor = city.buildingAnchor(entry.id);
         if (anchor != null) return anchor;
         var plot = displayPlot(entry);
@@ -71,22 +78,15 @@ public final class CityLand {
                 plot.z() + plot.depth() / 2);
     }
 
-    /**
-     * Map-only queue marker for a delivered but still unplaced building. It does
-     * not reserve space and is not reported as a building plot; the UI labels it
-     * as waiting for a street lot.
-     */
-    BlockPos pendingMapMarker(CityData city, BuildingEntry entry) {
-        var hall = city.townHallPos();
-        if (hall == null) return null;
-        int index = Math.floorMod(entry.id, 196);
-        return hall.add(index % 14 - 7, 0, index / 14 - 7);
-    }
     String syncStatus(CityData city, BuildingEntry entry) {
         var site = development.site(entry.id);
         if (site != null) {
+            if (CityDevelopment.PREPARED.equals(site.state())) return "unlocated";
+            if (buildId == entry.id) return "syncing";
             if (city.buildingAnchor(entry.id) != null) return "synced";
-            return buildId == entry.id ? "syncing" : "pending";
+            if (CityDevelopment.BLOCKED.equals(site.state())) return "materialization_blocked";
+            if (!CityBlueprint.canMaterialize(site.blueprint())) return "asset_pending";
+            return "pending";
         }
         if (citysim.DevelopmentPolicy.ordinary(entry.kind) && city.buildingAnchor(entry.id) == null) {
             if (entry.id == buildId) return "syncing";
@@ -97,14 +97,36 @@ public final class CityLand {
         if (entry.id == buildId) return "syncing";
         return displayPlot(entry) != null ? "pending" : "unlocated";
     }
+
+    /** Legacy delivered ordinary buildings that still lack a committed site or a physical anchor. */
+    public int unlocatedBuildings(CityData city) {
+        int unlocated = 0;
+        for (var entry : city.harness().city.buildings) {
+            if (entry.state == BuildingEntry.State.RUIN || !citysim.DevelopmentPolicy.ordinary(entry.kind)) continue;
+            // A delivered site, even an unbuilt one, counts as located: the missing part is only
+            // its physical realization, which is the logic backlog's concern.
+            if (city.buildingAnchor(entry.id) != null || development.site(entry.id) != null
+                    || parcels.containsKey(entry.id)) continue;
+            unlocated++;
+        }
+        return unlocated;
+    }
+
+    /** Unbuilt PREPARED sites are logical reservations only; they do not draw on the map. */
     CityPlot displayPlot(BuildingEntry entry) {
+        var site = development.site(entry.id);
+        if (site != null && CityDevelopment.PREPARED.equals(site.state())) return null;
         var plot = parcels.get(entry.id);
         return plot != null ? plot : entry.kind == BuildingKind.PORT && portSite != null ? portSite.plot() : null;
     }
 
     Map<Integer, CityPlot> displayPlots(CityData city) {
-        if (portSite == null) return mapPlots();
-        var plots = new LinkedHashMap<>(parcels);
+        var plots = new LinkedHashMap<Integer, CityPlot>();
+        parcels.forEach((id, plot) -> {
+            var site = development.site(id);
+            if (site == null || !CityDevelopment.PREPARED.equals(site.state())) plots.put(id, plot);
+        });
+        if (portSite == null) return plots;
         for (var entry : city.harness().city.buildings) {
             if (entry.kind == BuildingKind.PORT && entry.state != BuildingEntry.State.RUIN) {
                 if (!plots.containsKey(entry.id)) plots.put(entry.id, portSite.plot());
@@ -154,7 +176,7 @@ public final class CityLand {
     boolean needsRemoteChunks(ServerWorld world, CityData city) {
         if (!hasRemoteDemand(city)) return false;
         if (buildId >= 0 || !demolitions.isEmpty() || development.waiting() != null) {
-            var request = remoteWork(city);
+            var request = remoteWork(world, city);
             return request != null && request.fixed().stream().anyMatch(key -> world.getChunkManager()
                     .getWorldChunk(CityData.xOf(key), CityData.zOf(key)) == null);
         }
@@ -170,7 +192,7 @@ public final class CityLand {
         remoteFocus = Set.copyOf(focus);
     }
 
-    RemoteWork remoteWork(CityData city) {
+    RemoteWork remoteWork(ServerWorld world, CityData city) {
         if (!city.isFounded()) return null;
         if (buildId >= 0) {
             var required = new LinkedHashSet<Long>();
@@ -184,11 +206,9 @@ public final class CityLand {
             if (plot != null) return new RemoteWork("建筑拆除", false, List.of(), plot.chunkKeys());
         }
         var ledger = city.harness().city;
-        var pending = development.waiting();
-        if (pending != null) {
-            if (!city.registry.rules().timedExpansion() || developmentTerritoryReady(city, pending))
-                return new RemoteWork("地块整备", false, List.of(), developmentChunks(pending));
-        }
+        var pending = development.readyToMaterialize(world.getTime());
+        if (pending == null) pending = development.waiting();
+        if (pending != null) return new RemoteWork("地块整备", false, List.of(), developmentChunks(pending));
         boolean shore = ledger.population >= 8 && ledger.totalBeds() + ledger.pendingBeds() >= ledger.population
                 && ledger.buildings.stream().noneMatch(b -> b.kind == BuildingKind.PORT)
                 && (ledger.hardEvent == null || ledger.hardEvent.layer != citysim.LayerId.FOOD);
@@ -248,6 +268,7 @@ public final class CityLand {
         }).flatMap(entry -> entry.getValue().stream()).toList();
     }
     Map<Integer, CityPlot> mapPlots() { return Collections.unmodifiableMap(parcels); }
+    boolean hasParcel(int id) { return parcels.containsKey(id); }
     BlockPos mapQuarry() { return quarry; }
     long mapForest() { return forestChunk; }
     public boolean forestScanComplete() { return forestIndex >= FOREST_OFFSETS.size(); }
@@ -761,13 +782,8 @@ public final class CityLand {
     public void tickPlanning(ServerWorld world, CityData city, long deadline) {
         writeDeadline = deadline;
         if (!city.isFounded() || !demolitions.isEmpty()) return;
-        // Shore searches cannot consume every housing survey slot, and a long-running
-        // home build cannot suppress shore searches. Alternate when both need work.
-        if (buildId >= 0 || portSite != null || (planningVisits++ & 1) == 0) {
-            surveyPort(world, city);
-            if (buildId >= 0 || portSite == null) return;
-        }
-        tickSites(world, city, 0, deadline);
+        if (buildId >= 0 || portSite != null || (planningVisits++ & 1) == 0) surveyPort(world, city);
+        if (buildId < 0) tickSites(world, city, 0, deadline);
     }
 
     public void tickSites(ServerWorld world, CityData city, int budget, long deadline) {
@@ -778,12 +794,13 @@ public final class CityLand {
             return;
         }
         if (preparePort(world, city, budget)) return;
-        var site = development.allocate(world, city, deadline);
-        if (site == null) {
-            reason = development.reason();
-            return;
-        }
+        var site = development.readyToMaterialize(world.getTime());
+        if (site == null) return;
         startDevelopment(world, city, site, budget);
+    }
+
+    private static long chunkKey(BlockPos position) {
+        return CityData.xzKey(position.getX() >> 4, position.getZ() >> 4);
     }
 
     private static List<Long> developmentChunks(CityDevelopment.Site site) {
@@ -794,16 +811,52 @@ public final class CityLand {
         var required = new LinkedHashSet<Long>();
         for (int z = area.z() >> 4; z <= area.maxZ() >> 4; z++)
             for (int x = area.x() >> 4; x <= area.maxX() >> 4; x++) required.add(CityData.xzKey(x, z));
-        required.add(CityData.xzKey(site.streetEdge()));
+        required.add(chunkKey(site.approach()));
+        required.add(chunkKey(site.streetEdge()));
         return List.copyOf(required);
     }
 
-    boolean reserveDevelopment(CityData city, int id, CityPlot plot, BlockPos entrance) {
+    /** Validates territory and reserves the footprint and approach before making either visible. */
+    boolean reserveDevelopment(CityData city, int id, CityPlot plot, BlockPos entrance, BlockPos streetEdge) {
+        if (parcels.containsKey(id) || overlapsParcel(plot, plot.chunkKeys())) return false;
+        var added = developmentClaims(city, plot, entrance, streetEdge);
+        if (added == null) return false;
         var spaces = city.registry.spaces();
         var held = spaces.reserveConstruction(city, id, plot, List.of(entrance));
         if (held == null || !spaces.commitConstruction(held, city, id)) return false;
+        city.registry.addDevelopmentCells(city, added);
         addParcel(id, plot);
+        city.markDirty();
         return true;
+    }
+
+    /** Used by existing fixed-footprint callers whose approach needs no separate road-edge claim. */
+    boolean reserveDevelopment(CityData city, int id, CityPlot plot, BlockPos entrance) {
+        return reserveDevelopment(city, id, plot, entrance, entrance);
+    }
+
+    private List<Long> developmentClaims(CityData city, CityPlot plot, BlockPos entrance, BlockPos streetEdge) {
+        var added = new LinkedHashSet<Long>(plot.chunkKeys());
+        added.add(chunkKey(entrance));
+        added.add(chunkKey(streetEdge));
+        added.removeAll(chunks);
+        if (added.isEmpty()) return List.of();
+        var rules = city.registry.rules();
+        if (!rules.unlimited() && chunks.size() + added.size() > rules.territory()) return null;
+        for (long key : added) {
+            if (city.registry.owner(CityData.xOf(key), CityData.zOf(key)) != null
+                    || city.registry.nations().reserves(key)) return null;
+        }
+        // Only consider the requested chunks. Find a connected commit order without scanning territory.
+        var connected = new LinkedHashSet<Long>();
+        while (!added.isEmpty()) {
+            var next = added.stream().filter(key -> CityFrontier.adjoining(chunks, key) > 0
+                    || CityFrontier.adjoining(connected, key) > 0).findFirst();
+            if (next.isEmpty()) return null;
+            connected.add(next.get());
+            added.remove(next.get());
+        }
+        return List.copyOf(connected);
     }
 
     boolean cancelUnstartedDevelopment(CityData city, int id, long tick) {
@@ -814,7 +867,8 @@ public final class CityLand {
         return true;
     }
 
-    private void releaseDevelopment(CityData city, CityDevelopment.Site site) {
+    /** Drops the undelivered land of a cancelled site; the caller owns ledger and block cleanup. */
+    void releaseDevelopment(CityData city, CityDevelopment.Site site) {
         int id = site.id();
         city.registry.spaces().parcel(city, id, null);
         city.registry.spaces().approach(city, id, List.of());
@@ -833,47 +887,53 @@ public final class CityLand {
                 .anyMatch(hit -> hit.claim().role() == citysim.SpatialIndex.Role.PLAYER_PROTECTED);
     }
 
-    private boolean developmentTerritoryReady(CityData city, CityDevelopment.Site site) {
-        return site.plot().chunkKeys().stream().allMatch(chunks::contains)
+    private static boolean developmentTerritoryReady(CityData city, CityDevelopment.Site site) {
+        return site.plot().chunkKeys().stream().allMatch(city.land.chunks::contains)
                 && city.registry.owner(site.approach()) == city && city.registry.owner(site.streetEdge()) == city;
     }
 
+    /** Physical site validation. The logical position never moves; a failed check only blocks this site. */
     private void startDevelopment(ServerWorld world, CityData city, CityDevelopment.Site site, int budget) {
+        long tick = world.getTime();
         var plot = site.plot();
-        boolean exactTerritory = developmentTerritoryReady(city, site);
-        if (!exactTerritory) {
-            // A paid site may claim its own adjacent plot and entrance chunks even
-            // while timed expansion is enabled. Otherwise one out-of-territory
-            // site can pin the whole housing backlog forever.
-            if (!city.registry.rules().mayExpand(chunks.size())) {
-                releaseDevelopment(city, site);
-                development.reject(site, world.getTime(), "领地达到上限 · 重试城内地块");
-                return;
-            }
-            if (!city.registry.claimPlot(city, plot)
-                    || !city.registry.claimForBuilding(city, CityData.xzKey(site.approach()), null, true)
-                    || !city.registry.claimForBuilding(city, CityData.xzKey(site.streetEdge()), null, true)) {
-                // A failed adjacent claim cannot be fixed by waiting on the same
-                // pinned site; release it and let the planner offer another block.
-                development.reject(site, world.getTime(), "地块入口无法接通领地 · 重新选址");
-                reason = development.reason();
-                return;
-            }
+        if (!developmentTerritoryReady(city, site)) {
+            // Admission happens at logical planning time; missing chunks here come from a
+            // reload or a concurrent removal, so the site waits for its next retry instead of
+            // releasing land or re-running the claim path from the presentation layer.
+            development.siteBlocked(site, "地块或入口不在可施工领地内");
+            city.markDirty();
+            reason = development.site(site.id()).reason();
+            return;
         }
         if (developmentChunks(site).stream().anyMatch(k -> world.getChunkManager()
                 .getWorldChunk(CityData.xOf(k), CityData.zOf(k)) == null)) {
-            development.postpone(site, world.getTime(), "地块待整备 · 等待预定区块加载");
-            reason = development.reason();
+            development.postpone(site, tick, "地块待整备 · 等待预定区块加载");
+            city.markDirty();
+            reason = development.site(site.id()).reason();
+            return;
+        }
+        if (!CityBlueprint.canMaterialize(site.blueprint())) {
+            development.postpone(site, tick, "等待建筑素材");
+            city.markDirty();
             return;
         }
         var design = CityBlueprint.design(site.blueprint(), site.rotation());
+        if (design.width() != plot.width() || design.depth() != plot.depth()) {
+            development.siteBlocked(site, "建筑素材尺寸与预约地块不符");
+            city.markDirty();
+            return;
+        }
         var approach = standingSurface(world, site.approach());
         var street = standingSurface(world, site.streetEdge());
         if (approach == null || street == null || Math.abs(approach.getY() - site.grade()) > 1
                 || Math.abs(approach.getY() - street.getY()) > 1 || Math.abs(street.getY() - site.grade()) > 1
                 || protectedGround(city, approach) || protectedGround(city, street)) {
-            releaseDevelopment(city, site);
-            development.reject(site, world.getTime(), "入口地形与道路设计高程不符");
+            // Keep the authoritative location and expense at any chunk state; the controller
+            // persists the block and removes the site from the materialization queue until it
+            // is cancelled. The presentation layer never releases land directly.
+            development.siteBlocked(site, "入口地形与道路设计高程不符");
+            city.markDirty();
+            reason = development.site(site.id()).reason();
             return;
         }
         int margin = CityTerrain.RADIUS;
@@ -886,8 +946,9 @@ public final class CityLand {
         survey = CityTerrain.atGrade(survey, site.grade(), development.policy().maximumGrade());
         var plan = survey == null ? null : CityTerrain.plan(world, survey, design, List.of(approach));
         if (plan == null) {
-            releaseDevelopment(city, site);
-            development.reject(site, world.getTime(), "固定地块现场验收失败 · 保护方块、挖填或地基高差");
+            development.siteBlocked(site, "固定地块现场验收失败 · 保护方块、挖填或地基高差");
+            city.markDirty();
+            reason = development.site(site.id()).reason();
             return;
         }
 

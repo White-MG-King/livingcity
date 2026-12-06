@@ -30,6 +30,7 @@ public final class CityRegistry extends PersistentState {
     private final CityRules rules = new CityRules();
     private final GroundPreparation groundPreparation = new GroundPreparation();
     private final CityConstructionQueue construction = new CityConstructionQueue();
+    private final CityDeliveryCycle deliveryCycle = new CityDeliveryCycle();
     private final CitySpaces spaces = new CitySpaces(this);
     private final CityRoadNetwork roadNetwork = new CityRoadNetwork(this);
     private final CityGridPlanning gridPlanning = new CityGridPlanning(this);
@@ -128,6 +129,8 @@ public final class CityRegistry extends PersistentState {
         return data;
     }
 
+    public CityDeliveryCycle deliveryCycle() { return deliveryCycle; }
+
     public Collection<CityData> cities() { return Collections.unmodifiableCollection(cities.values()); }
     public CityData byId(int id) { return cities.get(id); }
     CityData nextCity(int after) {
@@ -210,19 +213,12 @@ public final class CityRegistry extends PersistentState {
 
 
     public void tickExpansion(ServerWorld world, CityData city) {
-        var site = city.land.development.waiting();
         var claimed = tryTimedExpansion(city, key -> {
             int x = CityData.xOf(key), z = CityData.zOf(key);
             if (!world.getWorldBorder().contains(new ChunkPos(x, z))) return false;
             var terrain = com.livingcity.web.CityMapTerrain.developmentLand(world, x, z, citysim.TerrainWorkQueue.Priority.P1);
             return terrain != null && terrain.ordinary();
-        }, key -> {
-            double cost = com.livingcity.web.CityMapTerrain.developmentCost(world, CityData.xOf(key), CityData.zOf(key));
-            if (site == null) return cost;
-            int dx = Math.abs(CityData.xOf(key) - (site.approach().getX() >> 4));
-            int dz = Math.abs(CityData.zOf(key) - (site.approach().getZ() >> 4));
-            return cost - Math.max(0, 7 - dx - dz);
-        });
+        }, key -> com.livingcity.web.CityMapTerrain.developmentCost(world, CityData.xOf(key), CityData.zOf(key)));
         claimed.ifPresent(key -> {
             int x = CityData.xOf(key), z = CityData.zOf(key);
             // Unloaded claims enter the physical survey queue when their chunk loads.
@@ -284,6 +280,11 @@ public final class CityRegistry extends PersistentState {
         for (long adjacent : CityFrontier.neighbors(key)) {
             if (!land.chunks.contains(adjacent)) land.perimeter.add(adjacent);
         }
+    }
+
+    /** Server-thread publication of the small, prevalidated chunk set owned by a logical site. */
+    void addDevelopmentCells(CityData city, List<Long> cells) {
+        for (long key : cells) addCell(city, key);
     }
 
     private void addCell(CityData city,long k) {

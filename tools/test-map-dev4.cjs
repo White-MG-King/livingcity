@@ -244,7 +244,7 @@ async function run() {
  assert(await value("[...document.querySelectorAll('.objectWindow button')].find(button=>button.textContent==='排入建设工程').disabled"));
  await click('[data-object="building"]');await rightClick(11,11);
  await until(()=>has('.objectWindow[data-type="building"]','住宅 #21'),'building plot hit test');
- assert(await has('.objectWindow[data-type="building"]','已交付 · Y 64'));
+ assert(await has('.objectWindow[data-type="building"]','实体已完成 · Y 64'));
  assert(await value("[...document.querySelectorAll('.objectWindow[data-type=building] button')].find(button=>button.textContent==='升级').disabled"));
  await click('[data-object="nation"]');await rightClick(9,9);
  await until(()=>has('.objectWindow[data-type="nation"]','松原'),'nation detail');
@@ -289,7 +289,7 @@ async function run() {
  await until(()=>value('planningDebug?.blocks?.some(block=>block.id===61)'),'block layer redraw');
  await rightClick(22,13);
  await until(()=>has('.objectWindow[data-type="block"]','红线外净面积 · 90 格²'),'block interior by right click');
- assert(await has('.objectWindow[data-type="block"]','居住 · 已交付'));
+ assert(await has('.objectWindow[data-type="block"]','居住 · 实体已完成'));
  assert(seen.objects.some(row=>row.type==='road'&&row.id==='45')&&seen.objects.some(row=>row.type==='block'&&row.id==='61'));
  await value("for(const win of [...objectWindows.values()])closeObject(win.key)");
  blocksRender=true;

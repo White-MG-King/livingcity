@@ -321,6 +321,8 @@ public class CityData extends PersistentState {
 		NbtCompound clockNbt = new NbtCompound();
 		clockNbt.putInt("speed", clock.speed());
 		clockNbt.putInt("remainder", clock.remainder());
+		clockNbt.putBoolean("pendingDecision", clock.pendingDecision());
+		clockNbt.putBoolean("manualDecision", clock.manualDecision());
 		nbt.put("simulationClock", clockNbt);
 		land.write(nbt);
 		warehouse.write(nbt);
@@ -334,6 +336,7 @@ public class CityData extends PersistentState {
 		CityData data = new CityData();
 		NbtCompound clockNbt = nbt.getCompound("simulationClock");
 		data.clock.restore(clockNbt.contains("speed") ? clockNbt.getInt("speed") : 1, clockNbt.getInt("remainder"));
+		data.clock.restoreDecision(clockNbt.getBoolean("pendingDecision"), clockNbt.getBoolean("manualDecision"));
 
 		NbtCompound shaftsNbt = nbt.getCompound("shafts");
 		for (String key : shaftsNbt.getKeys()) {

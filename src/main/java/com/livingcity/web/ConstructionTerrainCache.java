@@ -30,6 +30,27 @@ public final class ConstructionTerrainCache {
             "stone", "deepslate", "tuff", "granite", "andesite", "diorite", "calcite",
             "sand", "red_sand", "gravel", "clay", "terracotta", "snow_block", "packed_ice");
 
+    /**
+     * Man-made paving and built floors are known walkable ground: their height is the surface a
+     * city actually stands on. Roofs, stairs and slabs are not — they sit above the natural grade
+     * and would inflate the fitted plane. {@link #sample} therefore admits a paved column only
+     * when its height agrees with the natural ground of the same chunk.
+     */
+    private static final Set<String> PAVED = Set.of(
+            "dirt_path", "gravel", "cobblestone", "stone_bricks", "smooth_stone", "stone_slab",
+            "andesite", "diorite", "granite", "bricks", "mossy_cobblestone", "mossy_stone_bricks",
+            "polished_andesite", "polished_diorite", "polished_granite", "deepslate_tiles",
+            "deepslate_bricks", "polished_deepslate", "tuff_bricks", "chiseled_stone_bricks",
+            "oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks",
+            "dark_oak_planks", "mangrove_planks", "cherry_planks", "bamboo_planks", "crimson_planks",
+            "warped_planks", "wooden_slab", "oak_slab", "spruce_slab", "birch_slab", "white_wool");
+
+    /** A paved column may sit at most this far above the natural ground to still count as floor. */
+    private static final int PAVED_TOLERANCE = 2;
+
+    /** Below this many natural columns a chunk cannot define the reference plane for paving. */
+    private static final int NATURAL_REFERENCE_MIN = 32;
+
     record Summary(TerrainProfile profile, boolean dry, boolean water) {
         double slopeCost() {
             return profile.hasGrade() ? profile.grade() + profile.roughness() / 16 : 0.5;
@@ -370,21 +391,53 @@ public final class ConstructionTerrainCache {
 
     private static Summary calculate(TerrainAtlas.Observation observation) {
         var tiles = ground(observation);
+        // The natural ground of this chunk is the reference that separates a walkable paved floor
+        // from a roof or an overhang. Without enough natural columns the filter stays disabled.
+        int reference = naturalGroundReference(tiles);
         var profile = TerrainProfile.calculate((x, z) -> {
             int index = z * 16 + x;
-            return index >= tiles.size() ? null : sample(tiles.get(index), false);
+            return index >= tiles.size() ? null : sample(tiles.get(index), false, reference);
         });
         boolean dry = observation.tiles().stream().anyMatch(tile -> !tile.water() && !tile.lava());
         boolean water = observation.tiles().stream().anyMatch(Tile::water);
         return new Summary(profile, dry, water);
     }
 
+    /**
+     * Median height of the natural ground columns in a chunk. Trees, leaves and liquids are
+     * excluded. Returns {@link Integer#MIN_VALUE} when the chunk has too few natural columns to
+     * define a reference, which disables paved-floor recognition for that chunk.
+     */
+    private static int naturalGroundReference(List<Tile> tiles) {
+        var heights = new java.util.ArrayList<Integer>(tiles.size());
+        for (var tile : tiles) {
+            if (tile.water() || tile.lava()) continue;
+            if (tile.material() == null || !GROUND.contains(tile.material())) continue;
+            heights.add(tile.y());
+        }
+        if (heights.size() < NATURAL_REFERENCE_MIN) return Integer.MIN_VALUE;
+        heights.sort(null);
+        return heights.get(heights.size() / 2);
+    }
+
     private static TerrainProfile.Sample sample(Tile tile, boolean seeded) {
+        return sample(tile, seeded, Integer.MIN_VALUE);
+    }
+
+    private static TerrainProfile.Sample sample(Tile tile, boolean seeded, int reference) {
         var surface = tile.lava() ? TerrainProfile.Surface.LAVA
                 : tile.water() ? TerrainProfile.Surface.WATER
                 : seeded || tile.material() != null && GROUND.contains(tile.material()) ? TerrainProfile.Surface.DRY
+                : walkable(tile, reference) ? TerrainProfile.Surface.DRY
                 : TerrainProfile.Surface.UNKNOWN;
         return new TerrainProfile.Sample(tile.y(), surface);
+    }
+
+    /** Paved floors count as known ground only when they lie on the natural grade, not on a roof. */
+    private static boolean walkable(Tile tile, int reference) {
+        if (reference == Integer.MIN_VALUE || tile.material() == null) return false;
+        if (!PAVED.contains(tile.material())) return false;
+        return Math.abs(tile.y() - reference) <= PAVED_TOLERANCE;
     }
 
     private Evaluation seedEvaluation(Cell cell, BiFunction<Integer, Integer, Tile> seed,

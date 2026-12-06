@@ -75,7 +75,8 @@ public final class CityHandbookScreen extends Screen {
             admissions.setTooltip(Tooltip.of(label("automatic_admissions_help", CityAdmissions.COOLDOWN_TICKS / 20)));
         } else if (tab == 1) {
             action(label("entities", view.getInt("entities")), 65, Action.ENTITIES);
-            action(label("construction", view.getInt("construction")), 90, Action.CONSTRUCTION);
+            int construction = view.getInt("construction");
+            action(construction == 0 ? label("construction_paused") : label("construction", construction), 90, Action.CONSTRUCTION);
         } else if (tab == 2) {
             boolean paused = view.getInt("speed") == 0;
             action(label(paused ? "resume" : "pause"), 59, Action.PAUSE);

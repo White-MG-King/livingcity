@@ -76,6 +76,7 @@
 	"screen.livingcity.handbook.automatic_admissions_help": "求职触发全服检查，完成后冷却 %s 秒。领地内未交易的成年村民可入籍。",
 	"screen.livingcity.handbook.entities": "全服可见市民上限 · %s",
 	"screen.livingcity.handbook.construction": "施工预算 · 每批 %s 方块",
+	"screen.livingcity.handbook.construction_paused": "实体施工 · 已暂停",
 	"screen.livingcity.handbook.pause": "暂停城市模拟",
 	"screen.livingcity.handbook.resume": "恢复 1×",
 	"screen.livingcity.handbook.step": "推进一个周期",

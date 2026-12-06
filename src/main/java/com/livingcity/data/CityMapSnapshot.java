@@ -23,15 +23,22 @@ public final class CityMapSnapshot {
         static Point at(BlockPos pos) { return new Point(pos.getX(), pos.getZ()); }
         static Point chunk(long key) { return new Point(CityData.xOf(key), CityData.zOf(key)); }
     }
+    /** A committed space. {@code x,z} is always a ledger-owned site or an existing world anchor, never a queue placeholder. */
     public record Building(int id, String kind, int x, int z, String sync, int level, int beds, int storage, double defense) {}
     public record Plot(int id, int x, int z, int width, int depth) {}
     public record Project(String kind, double paidHours, double requiredHours, boolean paused, int targetId, int targetLevel) {}
+    /**
+     * Counters only: buildings the ledger owns that have no space on this map yet.
+     * {@code pendingBuildings} mirrors CityLand.pendingSync (site or anchor still
+     * missing, includes legacy unlocated ordinary buildings); {@code unlocatedBuildings}
+     * is CityLand.unlocatedBuildings (delivered ordinary buildings without any site).
+     */
     public record City(int id, int nationId, String nationName, boolean capital, int foundedFrom, Point hall, boolean missing,
                        int pop, int beds, int pendingBeds, int pendingBuildings, long cycle, double food,
                        double wood, double stone, Point quarrySite, double quarry, int[] forestChunk,
                        boolean forestScanComplete, String siteStatus, String portStatus, Project project, List<Point> chunks,
                        List<Point> roads, List<Building> buildings, List<Plot> plots, CityNeedsReport needs, CityTrade.AccountView trade,
-                       citysim.CityEconomy.View economy) {}
+                       citysim.CityEconomy.View economy, int unlocatedBuildings) {}
     public record Expedition(int nation, CityNations.Journey journey) {}
     public record State(String mode, boolean present, boolean editable, String world, long cycles, int speed,
                         double effective, boolean gamePaused, boolean unlimited, int limit, String layer,
@@ -74,16 +81,27 @@ public final class CityMapSnapshot {
                 registry.construction().status(server.getOverworld(), registry));
     }
 
+    /**
+     * Only committed, located buildings. {@link CityLand#mapBuilding} returns an
+     * existing world anchor or the ledger's display plot; when it returns null the
+     * building has no real position and is reported through the city counters
+     * instead of being pinned to a placeholder near the town hall.
+     */
+    static Building located(CityData city, citysim.BuildingEntry entry, BlockPos anchor) {
+        return new Building(entry.id, entry.kind.name(), anchor.getX(), anchor.getZ(), city.land.syncStatus(city, entry),
+                entry.level, entry.bedCount,
+                entry.kind == citysim.BuildingKind.WAREHOUSE ? 54 * entry.level : 0,
+                citysim.BuildingDefinitions.exists(entry.kind) ? citysim.BuildingDefinitions.get(entry.kind).defense() * entry.level : 0);
+    }
+
     private static City copyCity(MinecraftServer server, CityRegistry registry, CityData city) {
         var ledger = city.harness().city;
         var land = city.land;
         List<Building> buildings = new ArrayList<>();
         for (var entry : ledger.buildings) {
+            if (entry.state == citysim.BuildingEntry.State.RUIN) continue;
             BlockPos anchor = land.mapBuilding(city, entry);
-            if (anchor != null && entry.state != citysim.BuildingEntry.State.RUIN)
-                buildings.add(new Building(entry.id, entry.kind.name(), anchor.getX(), anchor.getZ(), land.syncStatus(city, entry),entry.level,entry.bedCount,
-                        entry.kind==citysim.BuildingKind.WAREHOUSE?54*entry.level:0,
-                        citysim.BuildingDefinitions.exists(entry.kind)?citysim.BuildingDefinitions.get(entry.kind).defense()*entry.level:0));
+            if (anchor != null) buildings.add(located(city, entry, anchor));
         }
         List<Plot> plots = land.displayPlots(city).entrySet().stream().map(entry -> {
             var rect = entry.getValue();
@@ -100,7 +118,8 @@ public final class CityMapSnapshot {
                 land.mapQuarry() == null ? null : Point.at(land.mapQuarry()), ledger.quarryWork, forestChunk, land.forestScanComplete(),
                 CitySimTicker.siteStatus(server, city), land.portStatus(), project, land.chunks.stream().map(Point::chunk).toList(),
                 land.mapRoads().stream().map(Point::at).toList(), List.copyOf(buildings), plots, CityNeedsReport.read(ledger),
-                registry.trade().view(city, registry.worldCycle()),ledger.economy.enabled?ledger.economy.view(ledger):null);
+                registry.trade().view(city, registry.worldCycle()),ledger.economy.enabled?ledger.economy.view(ledger):null,
+                city.land.unlocatedBuildings(city));
     }
 
     public static List<Tile> terrain(WorldChunk chunk) {

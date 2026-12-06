@@ -33,10 +33,27 @@ public final class EconomyTest {
   w.towns.get(0).sim.city.economy.stock.takeSlot(0,1);w.market.advance(w);
   check(w.market.active.isEmpty()&&money(w)==total&&w.towns.get(0).sim.city.stone==8,"Blocked delivery did not resume once space freed");
   System.out.println("OFFLINE ECONOMY PASS: carrier selection, escrow and cargo conservation, crew, preparation checkpoint, cancellation, blocked arrival persistence");
-  var townWorld=fixture();for(var t:townWorld.towns){t.sim.city.activeProject=null;t.sim.city.config.birthChance=t.sim.city.config.immigrantChance=0;t.sim.city.config.redlineDays=1000;
+  // Production needs room for the new pre-investment lot requirement. Keep the small freight fixture unchanged.
+  var townWorld=new OfflineWorld(1,false,true);
+  for(int x=-24;x<=-1;x++)for(int z=-14;z<=14;z++)townWorld.sample(CityFrontier.key(x,z));
+  townWorld.changeLayer(null);townWorld.found(-5,-8);townWorld.found(-12,0);townWorld.found(-5,8);
+  for(var t:townWorld.towns){t.sim.city.population=32;t.sim.city.activeProject=null;t.sim.city.config.birthChance=t.sim.city.config.immigrantChance=0;t.sim.city.config.redlineDays=1000;
+   t.sim.city.placeExisting(BuildingKind.TRADE_POST,0);if(t.id==3)t.sim.city.buildings.stream().filter(b->b.kind==BuildingKind.TRADE_POST).forEach(b->b.level=3);
    t.sim.city.forestAvailable=true;t.sim.city.quarryLocated=true;t.sim.city.quarryWork=CityLedger.QUARRY_HOURS;t.sim.city.addTimber(64);t.sim.city.addStone(64);t.sim.city.addFood(100000);t.sim.city.placeExisting(BuildingKind.HOUSE,40);}
-  for(int i=0;i<2000;i++)townWorld.step();
-  check(townWorld.towns.stream().allMatch(t->t.sim.city.countActive(BuildingKind.SMITHY)>0&&t.sim.city.countActive(BuildingKind.CASTLE)>0),"Automatic noble production chain stalled");
+  for(int i=0;i<2000;i++){
+   townWorld.step();
+   if(i==100){
+    var interrupted=OfflineCheckpoint.read(OfflineCheckpoint.write(townWorld));
+    for(int t=0;t<townWorld.towns.size();t++)
+     check(townWorld.towns.get(t).preparedPlots.equals(interrupted.towns.get(t).preparedPlots),"Offline lot reservation lost on reload");
+   }
+  }
+  check(townWorld.towns.stream().allMatch(t->t.sim.city.countActive(BuildingKind.SMITHY)>0&&t.sim.city.countActive(BuildingKind.CASTLE)>0),"Automatic noble production chain stalled: "+townWorld.towns.stream().map(t->{
+   var l=t.sim.city;var project=l.activeProject;
+   return "city "+t.id+", land "+t.chunks.size()+", sites "+t.buildings.size()+", lots "+t.lots.size()+", mapFull "+t.mapFull
+       +", population "+l.population+", buildings "+l.buildings.stream().map(b->b.kind.toString()).toList()
+       +", project "+(project==null?null:project.kind+" "+project.paidHours+" "+project.reservedBuildingId);
+  }).toList());
   check(townWorld.war.view().officers().stream().anyMatch(o->o.role()==OfficerBook.Role.KING&&!o.equipment().isEmpty()),"King's equipment demand never fulfilled");
   var copied=OfflineCheckpoint.read(OfflineCheckpoint.write(townWorld));
   check(copied.war.view().officers().stream().anyMatch(o->o.role()==OfficerBook.Role.KING&&!o.equipment().isEmpty()),"Officer equipment lost through offline checkpoint");

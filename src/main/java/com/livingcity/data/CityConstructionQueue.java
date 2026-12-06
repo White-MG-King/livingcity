@@ -128,7 +128,7 @@ public final class CityConstructionQueue {
         for (int n = 0; n < cities.size(); n++) {
             var city = cities.get(Math.floorMod(cityCursor++, cities.size()));
             if (jobs.containsKey(city.id) || retry.getOrDefault(city.id, 0) > tick) continue;
-            var request = city.land.remoteWork(city);
+            var request = city.land.remoteWork(world, city);
             if (request == null) continue;
             if (!request.fixed().isEmpty() && request.fixed().stream().allMatch(key -> loaded(world, key))) continue;
             if (request.fixed().isEmpty() && request.candidates().stream()
@@ -187,7 +187,7 @@ public final class CityConstructionQueue {
     public void retainBuild(ServerWorld world, CityData city) {
         var job = jobs.get(city.id);
         if (job == null || !city.land.hasActiveConstruction()) return;
-        var request = city.land.remoteWork(city);
+        var request = city.land.remoteWork(world, city);
         var required = new LinkedHashSet<>(job.chunks); required.addAll(request.fixed());
         if (!required.equals(job.chunks)) acquire(world, job, required);
         job.building = true; job.phase = "施工放置";

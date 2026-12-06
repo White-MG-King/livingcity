@@ -10,7 +10,7 @@ public final class CityRules {
     public static final boolean DEFAULT_TIMED_EXPANSION = true;
     private static final int[] TERRITORIES = {32, 64, 128, 256, 512};
     private static final int[] ENTITIES = {0, 32, 64, 128, 200};
-    private static final int[] CONSTRUCTION = {96, 192, 288};
+    private static final int[] CONSTRUCTION = {0, 96, 192, 288};
 
     private boolean unlimited;
     private boolean timedExpansion = DEFAULT_TIMED_EXPANSION;
@@ -144,7 +144,10 @@ public final class CityRules {
         automaticColonization = nbt.getBoolean("automaticColonization");
         if (nbt.contains("territory")) territory = Math.max(32, Math.min(512, nbt.getInt("territory")));
         if (nbt.contains("entities")) entities = Math.max(0, Math.min(200, nbt.getInt("entities")));
-        if (nbt.contains("construction")) construction = Math.max(96, Math.min(288, nbt.getInt("construction")));
+        if (nbt.contains("construction")) {
+            int saved = nbt.getInt("construction");
+            construction = saved == 0 ? 0 : Math.max(96, Math.min(288, saved));
+        }
         map = MapSettings.read(nbt.getCompound("map"));
         survey = SurveySettings.read(nbt.getCompound("siteSurvey"));
         land = readLand(nbt.getCompound("landSuitability"));

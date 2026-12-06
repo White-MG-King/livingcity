@@ -47,12 +47,18 @@ public final class RoadGridTest {
         var edge = new RoadGrid.Edge(ANCHOR, new RoadNetwork.Point(-20, 64, 63), RoadGrid.spec(RoadGrid.Level.ALLEY));
         var flat = new TerrainProfile(0, 0, 256, 0, 0, 0, 64, 64, 64, 0, java.util.Map.of());
         var steep = new TerrainProfile(.65, 0, 256, 0, 0, 0, 64, 56, 72, 4, java.util.Map.of());
+        // 255/256 = 99.6% coverage clears minCompleteness (0.875); only the classifier may reject it.
         var incomplete = new TerrainProfile(0, 0, 255, 0, 0, 1, 64, 64, 64, 0, java.util.Map.of());
+        // 160/256 = 62.5% coverage is genuinely below minCompleteness and must stay rejected.
+        var sparse = new TerrainProfile(0, 0, 160, 0, 0, 96, 64, 64, 64, 0, java.util.Map.of());
         var water = new TerrainProfile(0, 0, 240, 16, 0, 0, 64, 64, 64, 0, java.util.Map.of());
+        var lake = new TerrainProfile(0, 0, 200, 56, 0, 0, 64, 64, 64, 0, java.util.Map.of());
         check(allowed(flat, "plains", edge), "Flat terrain rejected");
         check(!allowed(flat, "jagged_peaks", edge), "Snowy mountain admitted");
         check(!allowed(steep, "plains", edge), "Excessive road grade admitted");
-        check(!allowed(incomplete, "plains", edge) && !allowed(water, "plains", edge), "Unknown cells or water admitted");
+        check(allowed(incomplete, "plains", edge), "A single unknown column blocked an otherwise complete chunk");
+        check(!allowed(sparse, "plains", edge), "Insufficient coverage admitted");
+        check(!allowed(water, "plains", edge) && !allowed(lake, "plains", edge), "Water admitted");
         check(!RoadGrid.allowedGround(null, edge, 63, LandSuitability.Settings.defaults()), "Unknown terrain treated as land");
         System.out.println("ROAD GRID PASS: rotated seed geometry, chained shared sides, duplicate prevention, terrain, width and grade constraints");
     }

@@ -114,7 +114,12 @@ public final class CityCommand {
 							.then(CommandManager.literal("food")
 									.then(CommandManager.argument("points", IntegerArgumentType.integer(0, 1000000))
 											.executes(ctx -> debugFood(ctx.getSource(),
-													IntegerArgumentType.getInteger(ctx, "points"))))));
+													IntegerArgumentType.getInteger(ctx, "points")))))
+							.then(CommandManager.literal("planning")
+									.executes(ctx -> debugPlanning(ctx.getSource(), -1))
+									.then(CommandManager.argument("cityId", IntegerArgumentType.integer(1))
+											.executes(ctx -> debugPlanning(ctx.getSource(),
+													IntegerArgumentType.getInteger(ctx, "cityId"))))));
 			dispatcher.register(root);
 		});
 	}
@@ -435,8 +440,38 @@ public final class CityCommand {
 		return points;
 	}
 
-	private static int beds(ServerCommandSource source, int radius) {
-		ServerWorld world = source.getWorld();
+	private static int debugPlanning(ServerCommandSource source, int cityId) {
+		var registry = com.livingcity.data.CityRegistry.get(source.getServer());
+		var city = cityId >= 0 ? registry.byId(cityId)
+				: registry.owner(BlockPos.ofFloored(source.getPosition()));
+		if (city == null) { source.sendError(Text.literal("[我的世界盒子][调试] 此处没有城市")); return 0; }
+		var grid = registry.gridPlanning();
+		var status = grid.status(city.id);
+		var ledger = city.harness().city;
+		int missing = Math.max(0, ledger.population - ledger.totalBeds());
+		var dev = registry.developmentStatus(city.id);
+		source.sendFeedback(() -> Text.literal("[规划] 城市 #" + city.id
+				+ " 道路=" + status.roads() + " 街区=" + status.blocks()
+				+ " 测试模式=" + status.testMode()
+				+ " | 结果=" + status.result()
+				+ " | 原因=" + status.reason()), false);
+		source.sendFeedback(() -> Text.literal("[规划] 人口=" + ledger.population
+				+ " 床位=" + ledger.totalBeds() + " 缺口=" + missing
+				+ " 领地=" + city.land.chunkCount() + "/" + registry.rules().territory()
+				+ " | 可扩张=" + registry.rules().mayExpand(city.land.chunkCount())), false);
+		source.sendFeedback(() -> Text.literal("[规划] 开发=" + dev), false);
+		source.sendFeedback(() -> Text.literal("[规划] 市政厅=" + city.townHallPos().toShortString()), false);
+		var blocks = grid.drawings(new citysim.SpatialIndex.Rect(
+				city.townHallPos().getX() - 512, city.townHallPos().getZ() - 512, 1024, 1024));
+		for (var block : blocks) {
+			if (block.city() != city.id) continue;
+			source.sendFeedback(() -> Text.literal("[规划] 街区 #" + block.id() + " 面积=" + block.area()
+					+ " 内部矩形=" + block.interior().size() + " 状态=" + block.state()), false);
+		}
+		return status.blocks();
+	}
+
+	private static int beds(ServerCommandSource source, int radius) {		ServerWorld world = source.getWorld();
 		BlockPos center = BlockPos.ofFloored(source.getPosition());
 		java.util.List<BlockPos> found = world.getPointOfInterestStorage()
 				.getInSquare(entry -> entry.matchesKey(net.minecraft.world.poi.PointOfInterestTypes.HOME), center, radius,

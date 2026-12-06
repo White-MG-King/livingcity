@@ -34,13 +34,16 @@ public final class CitySimTicker {
     private static void onEndServerTick(MinecraftServer server) {
         CityData data = CityData.get(server);
         CityClock clock = data.clock();
-        boolean due = clock.tick();
+        boolean due = clock.decisionDue();
         boolean running = clock.running();
         data.markDirty();
         var registry=com.livingcity.data.CityRegistry.get(server);
+        var world = server.getOverworld();
+        boolean writes = registry.rules().construction() > 0;
+        boolean budget = server.getTickTime() < registry.rules().map().guardMs();
+        var delivery = registry.deliveryCycle();
         registry.admissions().tick(server.getOverworld(), registry, running);
         if (server.getTicks()%20==0) {
-            var world=server.getOverworld();
             for(var city:registry.cities()) {
                 if(city.isFounded() && world.isChunkLoaded(city.townHallPos()))
                     city.land.hallMissing=!world.getBlockState(city.townHallPos()).isOf(com.livingcity.block.LivingCityBlocks.TOWN_HALL);
@@ -57,8 +60,7 @@ public final class CitySimTicker {
             var city=cities.get(Math.floorMod(server.getTicks()/2,cities.size()));
             city.warehouse.tick(server.getOverworld(),city);
         }
-        registry.construction().tick(server.getOverworld(), registry, running,
-                server.getTickTime() < registry.rules().map().guardMs());
+        registry.construction().tick(world, registry, running && writes, budget);
         if (running) {
             // Discovery has no world writes or chunk tickets. It must keep working even
             // when every funded order is waiting for its first timber and stone.
@@ -66,12 +68,11 @@ public final class CitySimTicker {
             city.land.tickResources(server.getOverworld(), city);
             city.land.tickVirtual(server.getOverworld(), city);
         }
-        if (server.getTickTime() < registry.rules().map().guardMs()) {
-            var world = server.getOverworld();
+        if (budget) {
             if (running && server.getTicks() % 20 == 0) registry.roadNetwork().tick(world);
             long deadline = com.livingcity.web.CityMapTerrain.workDeadline(server, 4);
             int remaining = registry.rules().construction() * 4;
-            if (running) {
+            if (running && writes) {
                 var city = server.getTicks() % 2 == 0 ? registry.construction().planningCity() : null;
                 if (city == null) city = cities.get(work.nextPlanner(cities.size()));
                 city.land.tickPlanning(world, city, Math.min(deadline, System.nanoTime() + 2_000_000));
@@ -94,22 +95,27 @@ public final class CitySimTicker {
                 remaining -= slice;
             }
         }
-        registry.nations().tickLanding(server.getOverworld(), registry,
-                running && server.getTickTime() < registry.rules().map().guardMs());
+        registry.nations().tickLanding(world, registry, running && writes && budget);
         if (server.getTicks() % 10 == 0 && server.getTickTime() < registry.rules().map().guardMs()) {
             registry.trade().syncShips(server.getOverworld(), registry.worldCycle());
         }
+        long plotDeadline = budget ? System.nanoTime() + 1_000_000 : 0;
+        due = due && delivery.prepare(cities, world.getTime(), plotDeadline, world.getWorldBorder()::contains);
+        if (running && budget) {
+            var city = cities.get(work.nextBackfill(cities.size()));
+            delivery.backfill(city, world.getTime(), System.nanoTime() + 1_000_000, world.getWorldBorder()::contains);
+        }
         if (due) {
             long started = System.nanoTime();
-            var world = server.getOverworld();
             registry.advanceWorldCycle();
             registry.trade().advance(world, registry);
             for (var city : registry.cities()) {
-                advanceCycle(server, city);
+                advanceCycle(server, city, delivery);
                 registry.tickExpansion(world, city);
             }
             registry.stepCampaign(world);
             registry.nations().advance(world, registry, server.getTickTime() < registry.rules().map().guardMs());
+            clock.finishDecision();
             clock.recordCycleCost(System.nanoTime() - started);
         }
         // 高速下每秒投影一次最新实体状态；常速与低倍速仍在原周期边界同步。
@@ -123,20 +129,23 @@ public final class CitySimTicker {
     }
 
     public static String siteStatus(MinecraftServer server, CityData city) {
-        String remote = com.livingcity.data.CityRegistry.get(server).construction().cityStatus(city.id);
-        if (!remote.isEmpty()) return remote + " · " + city.land.siteStatus();
+        var registry = com.livingcity.data.CityRegistry.get(server);
+        String logical = registry.deliveryCycle().status(city);
+        if (registry.rules().construction() == 0) return logical + " · 实体方块写入已暂停";
+        String remote = registry.construction().cityStatus(city.id);
+        if (!remote.isEmpty()) return logical + " · " + remote + " · " + city.land.siteStatus();
         if (city.land.pendingSync(city) > 0) {
             if (CityData.get(server).clock().speed() == 0) return "城市时钟已暂停";
             if (server.getTickTime() >= com.livingcity.data.CityRegistry.get(server).rules().map().guardMs()) {
                 return String.format(Locale.ROOT, "服务器每刻 %.1f 毫秒 · 暂缓施工", server.getTickTime());
             }
         }
-        return city.land.siteStatus();
+        return logical + " · " + city.land.siteStatus();
     }
 
-    private static void advanceCycle(MinecraftServer server, CityData data) {
+    private static void advanceCycle(MinecraftServer server, CityData data, com.livingcity.data.CityDeliveryCycle delivery) {
         List<String> echo = CitySensorBus.drainAndApply(data.harness(), data, server.getOverworld());
-        data.harness().run(1);
+        delivery.commit(data);
         data.land.tickVirtual(server.getOverworld(), data);
         data.harness().materializeUpTo(MaterializationManager.ENTITY_CAP);
 

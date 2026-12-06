@@ -202,7 +202,10 @@ public final class CityRoadNetwork {
         var profile = observed.profile();
         var road = LandSuitability.evaluate(profile, observed.source(), observed.biome(), observed.revision(),
                 world.getSeaLevel(), LandSuitability.Usage.ROAD, registry.rules().land());
-        if (road.classification() == LandSuitability.Classification.UNKNOWN || profile.unknownSamples() > 0) return null;
+        // Only genuinely unanalysed chunks wait. Partial coverage is judged by minCompleteness in
+        // the classifier, so a chunk the city has already built on must not block road growth.
+        if (road.classification() == LandSuitability.Classification.UNKNOWN
+                && observed.profile().unknownSamples() >= 256) return null;
         boolean allowed = road.reason() == LandSuitability.Reason.SPECIAL_USE && profile.waterSamples() == 0;
         if (!allowed) return new RoadNetwork.Ground(0, false, 0, 0);
         int minX = Math.floorDiv(chunkX, 8) * 8, minZ = Math.floorDiv(chunkZ, 8) * 8;

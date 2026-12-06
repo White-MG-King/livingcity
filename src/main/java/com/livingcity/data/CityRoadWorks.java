@@ -422,7 +422,7 @@ public final class CityRoadWorks {
     private void queueConnectors(CityData city, Segment segment) {
         var pending = pendingConnectors.computeIfAbsent(city.id, ignored -> new LinkedHashSet<>());
         for (var site : city.land.development.sites()) {
-            if (connected(city.id).contains(site.id())) continue;
+            if (CityDevelopment.PREPARED.equals(site.state()) || connected(city.id).contains(site.id())) continue;
             if (segment != null && site.street() != segment.id()) continue;
             var street = graph().segment(site.street());
             if (street != null && street.state() == RoadNetwork.State.DELIVERED
