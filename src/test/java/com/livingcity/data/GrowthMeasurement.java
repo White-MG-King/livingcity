@@ -24,8 +24,11 @@ public final class GrowthMeasurement {
     public static void main(String[] args) {
         System.out.println("=== LivingCity 1.3.0-dev.7.3 growth measurement (flat logical terrain) ===");
         for (int target : new int[]{10, 50, 100, 500}) {
-            System.out.printf("target=%d%n", target);
-            System.out.println("  " + measure(target));
+            long started = System.nanoTime();
+            var report = measure(target);
+            long elapsed = (System.nanoTime() - started) / 1_000_000;
+            System.out.printf("target=%-4d %s%n", target, report);
+            System.out.printf("           planning wall time %d ms for %d blocks%n", elapsed, report.blocks());
         }
     }
 
