@@ -11,7 +11,7 @@ Prioritize meaningful gameplay, large-scale simulation, low computational cost, 
 Read relevant project documentation before changing system behavior:
 
 - `../02-项目笔记/00-总览/项目总览.md`
-- `../02-项目笔记/04-规范与决策/`
+- `../02-项目笔记/00-总览/04-规范与决策/`
 - Relevant subsystem design documents.
 - `README.md` and current regression tests.
 - `gradle.properties` for actual versions.
