@@ -65,10 +65,15 @@ public final class CityGridPlanning {
     private static final class Search {
         final java.util.ArrayDeque<Intent> intents;
         final java.util.ArrayDeque<RoadGrowth.Patch> patches = new java.util.ArrayDeque<>();
+        final boolean administrative;
         RoadGrowth.Patch best;
         double score;
         String reason = "未找到可开发的街区边缘";
-        Search(List<Intent> intents) { this.intents = new java.util.ArrayDeque<>(intents); }
+        Search(List<Intent> intents) { this(intents, false); }
+        Search(List<Intent> intents, boolean administrative) {
+            this.intents = new java.util.ArrayDeque<>(intents);
+            this.administrative = administrative;
+        }
         boolean finished() { return intents.isEmpty() && patches.isEmpty(); }
     }
     private record Review(String reason, Map<Long, LandSuitability.Evaluation> terrain, double score) {
@@ -204,7 +209,18 @@ public final class CityGridPlanning {
     private CityRoadNetwork.Result search(Ground ground, CityData city, RoadGrid.Trait trait, long deadline) {
         var cache = new HashMap<Long, LandSuitability.Evaluation>();
         int id = city.id;
-        var search = searches.computeIfAbsent(id, ignored -> new Search(intents(city, trait)));
+        // A cached search may have been opened before the city gained its first block, when the
+        // administrative ring was still the only intent. Reopen it once that state changes, or the
+        // city would keep replaying stale intents and never get the block it now requires.
+        var cached = searches.get(id);
+        if (cached != null && !cached.administrative && blocks(id).isEmpty()) searches.remove(id);
+        var search = searches.computeIfAbsent(id, ignored -> {
+            var intents = intents(city, trait);
+            // The first intent is the administrative ring whenever the city has no block yet.
+            boolean administrative = blocks(id).isEmpty() && !intents.isEmpty()
+                    && intents.get(0) instanceof StartIntent start && start.first() && start.approach() == 0;
+            return new Search(intents, administrative);
+        });
         for (int reviewed = 0; !search.finished() && reviewed < REVIEWS_PER_TICK && System.nanoTime() < deadline; reviewed++) {
             if (search.patches.isEmpty()) {
                 search.patches.addAll(resolve(search.intents.remove(), ground, city, trait, cache, search));
@@ -213,7 +229,17 @@ public final class CityGridPlanning {
             var patch = search.patches.remove();
             var candidate = review(ground, city, patch, trait, cache);
             if (candidate.reason() != null) search.reason = candidate.reason();
-            else if (search.best == null || candidate.score() > search.score) {
+            else if (search.administrative) {
+                // A newly founded city must not trade its administrative block for a higher score:
+                // the first ring that encloses the hall wins outright. The remaining fallback
+                // intents are dropped so the batch completes and commits this turn instead of
+                // deferring while it reconsiders candidates it no longer needs.
+                search.best = patch;
+                search.score = candidate.score();
+                search.intents.clear();
+                search.patches.clear();
+                break;
+            } else if (search.best == null || candidate.score() > search.score) {
                 search.best = patch;
                 search.score = candidate.score();
             }
@@ -244,6 +270,19 @@ public final class CityGridPlanning {
     private List<Intent> intents(CityData city, RoadGrid.Trait trait) {
         var result = new ArrayList<Intent>();
         var hall = city.townHallPos();
+        // A newly founded grid city must be offered its administrative ring before any frontier or
+        // legacy candidate can return early below. The fallbacks are appended after it, so a
+        // refused ring still leaves the city able to grow.
+        var street = RoadGrid.growthStreet(trait, false);
+        var centred = administrativeStart(city, trait, street);
+        if (centred != null && blocks(city.id).isEmpty()) {
+            result.add(centred);
+            for (var d : Direction.values()) {
+                var point = new Point(hall.getX() + 9 * d.dx, hall.getY(), hall.getZ() + 9 * d.dz);
+                result.add(new StartIntent(point, d, trait.spacing(), 8, true, true, true, false));
+            }
+            return result;
+        }
         var frontier = frontiers.get(city.id);
         if (frontier != null) {
             var sides = frontier.batch(SIDES_PER_BEARING);
@@ -289,7 +328,31 @@ public final class CityGridPlanning {
             result.add(new StartIntent(point, d, trait.spacing(), 8, true, true, true, false));
             result.add(new StartIntent(point, d, compact, 8, true, true, true, true));
         }
+        // A newly founded grid city anchors its first block on the hall instead of leaving it
+        // outside. Once the city has a block, the centred ring is no longer the administrative
+        // requirement, but it stays a candidate for cities that still have none.
+        if (centred != null && blocks(city.id).isEmpty()) result.add(0, centred);
         return result;
+    }
+
+    /**
+     * The initial administrative block for a grid city, centred on its hall.
+     *
+     * <p>The hall claim is a 3x3 footprint, so a ring centred on the hall keeps it inside the usable
+     * interior with road access on every side. Only the ring's own geometry is produced here; the
+     * shared candidate review still decides whether the terrain, territory and reservations allow it.
+     *
+     * @return the start intent, or {@code null} when the trait cannot form a centred ring
+     */
+    private StartIntent administrativeStart(CityData city, RoadGrid.Trait trait, RoadNetwork.Spec street) {
+        var hall = city.townHallPos();
+        int span = Math.max(RoadGrowth.MIN_SIDE, trait.spacing());
+        if (span > RoadGrowth.MAX_SIDE) return null;
+        int half = span / 2;
+        // seed() grows the transverse side toward WEST when left=false, so the anchor must be the
+        // north-east corner for the enclosed land to straddle the hall on both axes.
+        var corner = new Point(hall.getX() + half, hall.getY(), hall.getZ() - half);
+        return new StartIntent(corner, Direction.SOUTH, span, 0, false, false, true, false);
     }
 
     private List<RoadGrowth.Patch> resolve(Intent intent, Ground ground, CityData city, RoadGrid.Trait trait,
