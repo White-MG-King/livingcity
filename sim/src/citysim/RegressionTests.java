@@ -45,6 +45,7 @@ public class RegressionTests {
         RoadFacesTest.main(new String[0]);
         RoadGridTest.run();
         PlanningGridTest.run();
+        RedevelopmentTest.run();
         RoadPavingTest.run();
         System.out.println("==================================");
         System.out.println("通过 " + passed + " 项 / 失败 " + failed + " 项");

@@ -384,7 +384,10 @@ public final class CityGridPlanning {
         var existing = grids.get(city.id);
         if (existing != null) return existing;
         var hall = city.townHallPos();
-        int spacing = Math.max(RoadGrowth.MIN_SIDE, trait(city.id).spacing());
+        // The civilization policy supplies the spacing for a new planning district. An existing grid
+        // is never rebuilt when the policy changes, so historical districts keep their layout.
+        int preferred = city.land.development.policy().gridSpacing();
+        int spacing = Math.max(RoadGrowth.MIN_SIDE, Math.min(RoadGrowth.MAX_SIDE, preferred));
         var street = RoadGrid.growthStreet(trait(city.id), false);
         var created = citysim.PlanningGrid.centeredOn(hall.getX(), hall.getZ(), spacing, spacing,
                 street.reserveWidth(), street.reserveWidth());
@@ -445,7 +448,12 @@ public final class CityGridPlanning {
                 ? planning.fittingSpans(new citysim.PlanningGrid.Cell(0, 0), needX, needZ, 0)
                 : List.<citysim.PlanningGrid.Span>of();
         if (shapes.isEmpty()) shapes = List.of(new citysim.PlanningGrid.Span(0, 0, 1, 1));
+        // The policy bounds how far a single oversized demand may aggregate, so one large building
+        // cannot swallow a whole district. The smallest sufficient shape is always within the bound.
+        int limit = city.land.development.policy().maximumAggregation();
         var shape = shapes.get(0);
+        if (shape.cellsX() > limit) shape = new citysim.PlanningGrid.Span(0, 0, limit, shape.cellsZ());
+        if (shape.cellsZ() > limit) shape = new citysim.PlanningGrid.Span(0, 0, shape.cellsX(), limit);
         for (var cell : ordered) {
             if (!freeFor(city, planning, known, cell, shape)) continue;
             result.add(new GridIntent(cell[0], cell[1], shape.cellsX(), shape.cellsZ(), y));
