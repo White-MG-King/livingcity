@@ -26,8 +26,9 @@ final class CityLogicalDeliveryTest {
     private static void legacyBackfill() {
         var registry = new CityRegistry();
         var city = registry.found(new BlockPos(8, 64, 8));
-        for (int z = 0; z < 6; z++) for (int x = 0; x < 8; x++) block(registry, city, 24 + x * 40, 24 + z * 40);
+        // Committed development requires territory first, so the fixture claims before it builds.
         for (int z = 0; z < 17; z++) for (int x = 0; x < 22; x++) require(registry.claim(city, x, z), "terrain fixture");
+        for (int z = 0; z < 6; z++) for (int x = 0; x < 8; x++) block(registry, city, 24 + x * 40, 24 + z * 40);
         var ledger = city.harness().city;
         for (int i = 0; i < HOUSES; i++) ledger.placeExisting(BuildingKind.HOUSE, 4);
         registry = reload(registry); // no logic positions or pending jobs exist in this old-style save

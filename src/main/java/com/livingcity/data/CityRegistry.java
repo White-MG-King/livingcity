@@ -226,6 +226,48 @@ public final class CityRegistry extends PersistentState {
         });
     }
 
+    /**
+     * Atomically acquires every requested chunk for committed development, or acquires none.
+     *
+     * <p>Committed roads and blocks must lie entirely inside the owning city's territory. A
+     * planning candidate may extend past the border, but it may only be committed once the land
+     * has been legally obtained here. The request is rejected as a whole when any chunk belongs to
+     * another city, lies in a national reserve, is not reachable from existing territory, or would
+     * exceed the territory limit. A rejection leaves the territory and the simulation untouched, so
+     * a blocked development never freezes the city.
+     *
+     * @return {@code null} on success, otherwise a human-readable reason for the refusal
+     */
+    String acquireForDevelopment(CityData city, java.util.Collection<Long> requested) {
+        var wanted = new LinkedHashSet<Long>();
+        for (long key : requested) {
+            var current = owners.get(key);
+            if (current == city) continue;
+            if (current != null) return "候选范围进入其他城市领地";
+            if (nations.reserves(key)) return "候选范围进入国家保留区";
+            wanted.add(key);
+        }
+        if (wanted.isEmpty()) return null;
+        if (!rules.unlimited() && city.land.chunks.size() + wanted.size() > rules.territory()) {
+            return "领地已达上限（" + city.land.chunks.size() + "+" + wanted.size()
+                    + " > " + rules.territory() + "）";
+        }
+        // Only chunks that join the existing territory may be added, so the city never gains an
+        // exclave. The whole set is validated before a single cell is published.
+        var connected = new LinkedHashSet<Long>();
+        var pending = new LinkedHashSet<>(wanted);
+        while (!pending.isEmpty()) {
+            final var current = connected;
+            var next = pending.stream().filter(key -> CityFrontier.adjoining(city.land.chunks, key) > 0
+                    || CityFrontier.adjoining(current, key) > 0).findFirst();
+            if (next.isEmpty()) return "候选范围与现有领地不连通";
+            connected.add(next.get());
+            pending.remove(next.get());
+        }
+        for (long key : connected) addCell(city, key);
+        return null;
+    }
+
     OptionalLong tryTimedExpansion(CityData city, LongPredicate landEligible) {
         return tryTimedExpansion(city, landEligible, ignored -> 0);
     }

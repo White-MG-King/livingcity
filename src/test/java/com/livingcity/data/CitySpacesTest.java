@@ -27,6 +27,7 @@ public final class CitySpacesTest {
         roadNetworkSurvivesReload();
         gridPlansSurviveReload();
         gridPlanningResumesAcrossColdTerrain();
+        committedDevelopmentStaysInsideTerritory();
         developmentDemandAndSharedBoundary();
         streetGrowthBuildsCompactMesh();
         streetGrowthFollowsDryCorridor();
@@ -129,6 +130,92 @@ public final class CitySpacesTest {
         require(!reloaded.gridPlanning().testMode(city.id)
                         && reloaded.gridPlanning().status(city.id).roads() == 5, "Disabling initial district preview removed road reservations");
         System.out.println("CITY GRID FIELD PASS: demand, budget, cold cache, rotated retries, width, blocks, outlets and mode persistence");
+    }
+
+    /**
+     * Committed roads and blocks must lie inside the owning city's territory. Planning may reach
+     * past the border, but committing must acquire the land first and must refuse as a whole when
+     * the land cannot be obtained. A refusal must leave the territory untouched.
+     */
+    private static void committedDevelopmentStaysInsideTerritory() {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 64, 8));
+        var grid = registry.gridPlanning();
+        var spec = citysim.RoadGrid.growthStreet(citysim.RoadGrid.Trait.standard(), false);
+        var terrain = new CityGridPlanning.Terrain(64, 64, 0, 1, 0);
+
+        // A far-away ring cannot be reached from the territory, so nothing may be committed and
+        // the territory must not grow.
+        int before = city.land.chunkCount();
+        var far = List.of(
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(400, 64, 400),
+                        new citysim.RoadNetwork.Point(432, 64, 400), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(432, 64, 400),
+                        new citysim.RoadNetwork.Point(432, 64, 432), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(432, 64, 432),
+                        new citysim.RoadNetwork.Point(400, 64, 432), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(400, 64, 432),
+                        new citysim.RoadNetwork.Point(400, 64, 400), spec));
+        var refused = grid.reserve(city.id, far, List.of(), List.of(new Rect(401, 401, 31, 31)), area -> terrain, "far ring");
+        require(!refused.accepted() && grid.status(city.id).roads() == 0 && grid.status(city.id).blocks() == 0,
+                "a disconnected ring was committed: " + refused.reason());
+        require(city.land.chunkCount() == before, "a refused reservation still grew the territory");
+
+        // A ring adjacent to the hall acquires its land and commits. Every corridor cell must then
+        // belong to the city.
+        int x = 16, z = 16;
+        var near = List.of(
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(x, 64, z),
+                        new citysim.RoadNetwork.Point(x + 32, 64, z), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(x + 32, 64, z),
+                        new citysim.RoadNetwork.Point(x + 32, 64, z + 32), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(x + 32, 64, z + 32),
+                        new citysim.RoadNetwork.Point(x, 64, z + 32), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(x, 64, z + 32),
+                        new citysim.RoadNetwork.Point(x, 64, z), spec));
+        var accepted = grid.reserve(city.id, near, List.of(), List.of(new Rect(x + 1, z + 1, 31, 31)), area -> terrain, "near ring");
+        require(accepted.accepted() && grid.status(city.id).blocks() == 1,
+                "an adjacent ring was refused: " + accepted.reason());
+        for (var block : grid.drawings(new Rect(-64, -64, 256, 256))) {
+            for (var street : grid.streets(new Rect(-64, -64, 256, 256))) {
+                if (street.city() != city.id) continue;
+                var line = street.redline();
+                for (int cz = line.z() >> 4; cz <= line.maxZ() >> 4; cz++) {
+                    for (int cx = line.x() >> 4; cx <= line.maxX() >> 4; cx++) {
+                        require(registry.owner(cx, cz) == city,
+                                "committed redline escaped the territory at chunk " + cx + "," + cz);
+                    }
+                }
+            }
+            require(registry.owner(block.ring().get(0).x() >> 4, block.ring().get(0).z() >> 4) == city,
+                    "committed block escaped the territory");
+        }
+
+        // The territory limit must refuse further growth without freezing the city. nextTerritory()
+        // wraps back to the smallest limit, so cycle to the smallest value instead of looping on
+        // mayExpand(), which would never become false while the city still owns few chunks.
+        while (registry.rules().territory() > 32) registry.rules().nextTerritory();
+        require(registry.rules().territory() == 32, "could not lower the territory limit");
+        // Fill the territory up to the limit so the next request genuinely has no room.
+        for (int cz = -4; cz <= 6 && city.land.chunkCount() < 32; cz++) {
+            for (int cx = -4; cx <= 6 && city.land.chunkCount() < 32; cx++) registry.claim(city, cx, cz);
+        }
+        int capped = city.land.chunkCount();
+        require(!registry.rules().mayExpand(capped), "the territory was not filled to its limit");
+        var beyond = List.of(
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(x, 64, z + 32),
+                        new citysim.RoadNetwork.Point(x + 32, 64, z + 32), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(x + 32, 64, z + 32),
+                        new citysim.RoadNetwork.Point(x + 32, 64, z + 64), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(x + 32, 64, z + 64),
+                        new citysim.RoadNetwork.Point(x, 64, z + 64), spec),
+                new citysim.RoadGrid.Edge(new citysim.RoadNetwork.Point(x, 64, z + 64),
+                        new citysim.RoadNetwork.Point(x, 64, z + 32), spec));
+        var limited = grid.reserve(city.id, beyond, List.of(), List.of(new Rect(x + 1, z + 33, 31, 31)), area -> terrain, "capped ring");
+        require(!limited.accepted() && limited.reason().contains("领地已达上限"),
+                "the territory limit did not refuse growth: " + limited.reason());
+        require(city.land.chunkCount() == capped, "a refused reservation grew a capped territory");
+        System.out.println("TERRITORY PASS: committed corridors and blocks stay inside the city, refusals leave no partial state");
     }
 
     private record Growth(CityRegistry registry, CityData city, java.util.List<String> changes) {}

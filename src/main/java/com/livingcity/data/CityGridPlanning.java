@@ -450,7 +450,11 @@ public final class CityGridPlanning {
             var rect = edge != null ? footprints.get(i) : lot;
             for (int z = rect.z() >> 4; z <= rect.maxZ() >> 4; z++) for (int x = rect.x() >> 4; x <= rect.maxX() >> 4; x++) {
                 var owner = registry.owner(x, z);
+                // Another city's land and a national reserve can never be acquired, so they are
+                // rejected here. Unowned land may be planned: a candidate is allowed to reach past
+                // the border and stays uncommitted until reserve() legally acquires the territory.
                 if (owner != null && owner != city) return new Review("候选范围进入其他城市领地");
+                if (registry.nations().reserves(CityData.xzKey(x, z))) return new Review("候选范围进入国家保留区");
                 var value = sample(ground, x, z, cache);
                 // A missing evaluation is genuinely unknown. Partial coverage is the classifier's
                 // concern and must not be re-tested as "zero unknowns" here: the city's own paving
@@ -646,6 +650,13 @@ public final class CityGridPlanning {
 
     CityRoadNetwork.Result reserve(int city, List<RoadGrid.Edge> edges, List<Segment> reused, List<Rect> lots,
                                           java.util.function.Function<List<Rect>, Terrain> terrain, String reason) {
+        // Territory is a hard constraint for committed development. Acquire every chunk the new
+        // geometry touches before anything is reserved, so a refusal leaves no partial state.
+        var required = new LinkedHashSet<Long>();
+        for (var edge : edges) for (long key : chunkKeys(edge.footprint())) required.add(key);
+        for (var lot : lots) for (long key : chunkKeys(lot)) required.add(key);
+        var refusal = registry.acquireForDevelopment(registry.byId(city), required);
+        if (refusal != null) return reject(refusal);
         if (!edges.isEmpty()) {
             var claims = edges.stream().map(edge -> claim(city, edge)).toList();
             var lease = registry.spaces().reserve(claims, registry.worldCycle() + 1);
@@ -694,8 +705,23 @@ public final class CityGridPlanning {
         return new Rect(x, z, Math.min(a.maxX(), b.maxX()) - x + 1, Math.min(a.maxZ(), b.maxZ()) - z + 1);
     }
 
+    private static List<Long> chunkKeys(Rect rect) {
+        var keys = new ArrayList<Long>();
+        for (int z = rect.z() >> 4; z <= rect.maxZ() >> 4; z++) {
+            for (int x = rect.x() >> 4; x <= rect.maxX() >> 4; x++) keys.add(CityData.xzKey(x, z));
+        }
+        return keys;
+    }
+
     private void install(int city, RoadFaces.Face face, Terrain terrain, long id) {
         var block = new Block(id, city, face.ring(), face.roads(), face.interior(), face.area(), terrain, "AWAITING_PREPARATION");
+        // A committed block must lie inside its own territory. Reserve() already acquired the
+        // corridor chunks; this guards the enclosed face, whose bounds can reach further out.
+        for (long key : chunkKeys(bounds(block.ring()))) {
+            if (registry.owner(CityData.xOf(key), CityData.zOf(key)) != registry.byId(city)) {
+                throw new IllegalStateException("Street block outside city territory");
+            }
+        }
         var key = blockKey(city, id);
         if (!registry.spaces().occupy(new Claim(key, SpatialIndex.Role.ZONE, bounds(block.ring())))) {
             throw new IllegalStateException("Unable to index street block");
