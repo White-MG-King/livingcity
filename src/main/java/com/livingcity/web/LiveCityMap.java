@@ -146,7 +146,11 @@ public final class LiveCityMap {
                         var fields = parameters(exchange);
                         response = onServer(() -> {
                             heartbeat(fields);
-                            return CityMapApi.summary(game, player(), gamePaused.getAsBoolean());
+                            var summary = CityMapApi.summary(game, player(), gamePaused.getAsBoolean());
+                            // The browser must be able to confirm its own windows really hold a
+                            // pause before it presents a page as a frozen snapshot, so the count
+                            // of tokens this session holds is reported alongside the world state.
+                            return withHeldWindows(summary, fields.get("session"));
                         });
                     }
                     case "/api/render" -> {
@@ -169,16 +173,17 @@ public final class LiveCityMap {
                         var fields = parameters(exchange);
                         response = onServer(() -> {
                             String type = fields.getOrDefault("type", "city");
+                            // A detail page is presented as a frozen simulation snapshot, so the
+                            // pause must be confirmed before any data is read. Holding after the
+                            // read would return a sample taken while the simulation was still moving.
+                            holdWindow(fields.get("session"), fields.get("window"));
                             if (type.equals("road") || type.equals("block")) {
                                 long id = Long.parseLong(fields.getOrDefault("id", "0"));
-                                var detail = CityMapApi.planningObject(CityRegistry.get(game), type, id, fields.getOrDefault("rev", ""));
-                                holdWindow(fields.get("session"), fields.get("window"));
-                                return detail;
+                                return CityMapApi.planningObject(CityRegistry.get(game), type, id, fields.getOrDefault("rev", ""));
                             }
                             var detail = CityMapApi.object(game, fields.getOrDefault("type", "city"), number(fields, "id", 0),
                                     number(fields, "city", 0), fields.getOrDefault("tab", "overview"), number(fields, "page", 0),
                                     fields.getOrDefault("type", "city").equals("chunk") ? "" : fields.getOrDefault("rev", ""), number(fields, "x", 0), number(fields, "z", 0));
-                            holdWindow(fields.get("session"), fields.get("window"));
                             if (!detail.type().equals("chunk") || detail.unchanged()) return detail;
                             var combined = new java.util.LinkedHashMap<String, Object>();
                             combined.put("chunk", detail.data());
@@ -510,19 +515,54 @@ public final class LiveCityMap {
         return id;
     }
     private static String owner(String session) { return "web-" + identifier(session); }
+
+    /**
+     * Acquires this window's pause token and confirms the simulation is actually held.
+     *
+     * <p>A detail page is presented as a frozen snapshot, so the caller must not read any data
+     * until this returns. The pause is refused with a distinct status when it cannot be confirmed,
+     * which lets the browser tell "bad request" apart from "not paused yet" and retry.
+     *
+     * @throws HttpProblem 409 when the token cannot be held, so no unfrozen data is ever returned
+     */
     private void holdWindow(String session, String window) {
         String owner = owner(session), key = owner + ":" + identifier(window);
         long now = System.nanoTime();
         closedWindows.values().removeIf(expiry -> expiry <= now);
-        if (closedWindows.containsKey(key)) return;
+        if (closedWindows.containsKey(key)) {
+            throw new HttpProblem(409, "该查看窗口已关闭。");
+        }
         webOwners.values().removeIf(expiry -> expiry <= now);
-        if (webOwners.size() >= 64 && !webOwners.containsKey(owner)) throw new IllegalArgumentException("查看会话达到上限");
+        if (webOwners.size() >= 64 && !webOwners.containsKey(owner)) throw new HttpProblem(409, "查看会话达到上限。");
         webOwners.put(owner, now + TimeUnit.SECONDS.toNanos(15));
         var leases = CityData.get(game).clock().pauses();
-        if (!leases.contains(owner, key, now) && leases.owned(owner, now) >= 4) throw new IllegalArgumentException("每个页面最多四个查看窗口");
-        if (!leases.acquire(owner, key, now, TimeUnit.SECONDS.toNanos(15)))
-            throw new IllegalArgumentException("查看窗口达到上限");
+        if (!leases.contains(owner, key, now) && leases.owned(owner, now) >= 4) {
+            throw new HttpProblem(409, "每个页面最多四个查看窗口。");
+        }
+        if (!leases.acquire(owner, key, now, TimeUnit.SECONDS.toNanos(15))) {
+            throw new HttpProblem(409, "查看窗口达到上限。");
+        }
+        // Never present data as a frozen snapshot unless this window's own token is really held.
+        if (!leases.contains(owner, key, now)) {
+            throw new HttpProblem(409, "模拟尚未暂停，请重试。");
+        }
     }
+    /**
+     * Adds this session's held-window count to a summary without changing the record's shape, so
+     * existing summary consumers keep working while the browser gains a pause confirmation signal.
+     */
+    private Map<String, Object> withHeldWindows(CityMapApi.Summary summary, String session) {
+        int held = 0;
+        if (session != null && session.matches("[a-zA-Z0-9-]{1,40}")) {
+            held = CityData.get(game).clock().pauses().owned(owner(session), System.nanoTime());
+        }
+        var merged = new java.util.LinkedHashMap<String, Object>();
+        var json = new com.google.gson.Gson().toJsonTree(summary).getAsJsonObject();
+        for (var entry : json.entrySet()) merged.put(entry.getKey(), entry.getValue());
+        merged.put("heldWindows", held);
+        return merged;
+    }
+
     private void heartbeat(Map<String, String> fields) {
         String windows = fields.getOrDefault("windows", "");
         if (windows.isEmpty()) return;

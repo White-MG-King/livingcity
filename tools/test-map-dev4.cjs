@@ -67,10 +67,11 @@ const war = {relations:[],armies:[{city:1,nation:7,x:11,z:8,soldiers:20,organiza
  guards:[{city:1,soldiers:7}],reports:[]};
 const seen = {summaries:[], renders:[], objects:[], actions:[], debug:[], unexpected:[], offlineStates:0};
 const leases = new Set();
-let roadTestMode=false;
+let roadTestMode=false,refuseHold=false;
 let batch,blocksRender=false,abortedRenders=0,modernOffline=false;
 const summary = () => ({protocol:4,mode:'live',present:true,editable:true,world:'地图测试',cycles:30,
- speed:5,effective:leases.size?0:5,gamePaused:false,suspended:!!leases.size,limit:128,layer:'surface',cities:[city],player:hall});
+ speed:5,effective:leases.size?0:5,gamePaused:false,suspended:!!leases.size,limit:128,layer:'surface',cities:[city],player:hall,
+ heldWindows:leases.size});
 
 const fixture = http.createServer(async (req,res) => {
  const url = new URL(req.url, 'http://127.0.0.1');
@@ -111,7 +112,11 @@ const fixture = http.createServer(async (req,res) => {
    return;
   }
   case '/api/object': {
-   seen.objects.push(params);leases.add(params.window);
+   seen.objects.push(params);
+   // A detail page must never be served without a confirmed pause. The fixture can be told to
+   // refuse the hold so the browser's "not paused yet" path is exercised.
+   if(refuseHold){json({error:'模拟尚未暂停，请重试。'},409);return;}
+   leases.add(params.window);
    const {type,tab,page}=params;
    let data=overview,total=1;
    if(type==='nation')data={id:7,name:'松原',cities:[city]};
@@ -220,47 +225,49 @@ async function run() {
  assert(seen.summaries.every(row=>row.session.match(/^[0-9a-f-]{36}$/)));
  await click('[data-tools="civilization"]');
  await rightClick(7,7);
- await until(()=>has('.objectWindow','9 / 12'),'city overview');
- assert(await has('.objectWindow','升级 #21 → Lv.2 · 4 / 9 工时 · 暂停'));
- assert(await has('.objectWindow','5.40 · 冻结 1.10'));
- assert(await has('.objectWindow','优先本地'));
+ await until(()=>has('.modalDialog','9 / 12'),'city overview');
+ assert(await has('.modalDialog','升级 #21 → Lv.2 · 4 / 9 工时 · 暂停'));
+ assert(await has('.modalDialog','5.40 · 冻结 1.10'));
+ assert(await has('.modalDialog','优先本地'));
  const cityLease=seen.objects[0].window;
  await until(()=>seen.summaries.some(row=>row.windows===cityLease),'window heartbeat');
  await until(()=>has('#offlineStatus','设定 5×'),'manual speed retained while suspended');
- await click('.objectWindow [data-tab="inventory"]');
- await until(()=>has('.objectWindow','面包 ×8'),'first inventory page');
- assert(await has('.objectWindow','旧粮食储备 · 21 饱食点'));
- assert(await has('.objectWindow','建筑防御加成 · 15%'));
- assert(await has('.objectWindow','待掉落批次 · 2'));
- assert(await has('.objectWindow','钻石 · 身份权重 2 · 待满足'));
+ await click('.modalDialog [data-tab="inventory"]');
+ await until(()=>has('.modalDialog','面包 ×8'),'first inventory page');
+ assert(await has('.modalDialog','旧粮食储备 · 21 饱食点'));
+ assert(await has('.modalDialog','建筑防御加成 · 15%'));
+ assert(await has('.modalDialog','待掉落批次 · 2'));
+ assert(await has('.modalDialog','钻石 · 身份权重 2 · 待满足'));
  assert(!seen.objects.some(row=>row.tab==='needs'),'Only active detail tab should load');
- await value("[...document.querySelectorAll('.objectWindow button')].find(button=>button.textContent==='下一页').click()");
- await until(()=>has('.objectWindow','钻石 ×8'),'next inventory page');
- await click('.objectWindow [data-tab="industry"]');
- await until(()=>has('.objectWindow','采石工时 · 8'),'industry details');
- assert(await has('.objectWindow','建筑防御加成 · 15%'));
- await click('.objectWindow [data-tab="buildings"]');
- await until(()=>has('.objectWindow','账本工程进行中'),'busy city building page');
- assert(await value("[...document.querySelectorAll('.objectWindow button')].find(button=>button.textContent==='排入建设工程').disabled"));
- await click('[data-object="building"]');await rightClick(11,11);
- await until(()=>has('.objectWindow[data-type="building"]','住宅 #21'),'building plot hit test');
- assert(await has('.objectWindow[data-type="building"]','实体已完成 · Y 64'));
- assert(await value("[...document.querySelectorAll('.objectWindow[data-type=building] button')].find(button=>button.textContent==='升级').disabled"));
- await click('[data-object="nation"]');await rightClick(9,9);
- await until(()=>has('.objectWindow[data-type="nation"]','松原'),'nation detail');
- await click('[data-object="chunk"]');await rightClick(10,10);
- await until(()=>has('.objectWindow[data-type="chunk"]','适合开发'),'block-coordinate chunk detail');
+ await value("[...document.querySelectorAll('.modalDialog button')].find(button=>button.textContent==='下一页').click()");
+ await until(()=>has('.modalDialog','钻石 ×8'),'next inventory page');
+ await click('.modalDialog [data-tab="industry"]');
+ await until(()=>has('.modalDialog','采石工时 · 8'),'industry details');
+ assert(await has('.modalDialog','建筑防御加成 · 15%'));
+ await click('.modalDialog [data-tab="buildings"]');
+ await until(()=>has('.modalDialog','账本工程进行中'),'busy city building page');
+ assert(await value("[...document.querySelectorAll('.modalDialog button')].find(button=>button.textContent==='排入建设工程').disabled"));
+ // Replacing the inspected object releases only the previous window's own token.
+ await click('.iconTool[data-object="building"]');await rightClick(11,11);
+ await until(()=>has('.modalDialog[data-type="building"]','住宅 #21'),'building plot hit test');
+ assert(await has('.modalDialog','实体已完成 · Y 64'));
+ assert(await value("[...document.querySelectorAll('.modalDialog button')].find(button=>button.textContent==='升级').disabled"));
+ assert.equal(leases.size,1,'replacing the object must leave exactly one token');
+ await click('.iconTool[data-object="nation"]');await rightClick(9,9);
+ await until(()=>has('.modalDialog[data-type="nation"]','松原'),'nation detail');
+ await click('.iconTool[data-object="chunk"]');await rightClick(10,10);
+ await until(()=>has('.modalDialog[data-type="chunk"]','适合开发'),'block-coordinate chunk detail');
  await rightClick(8,8);
- assert.equal(await value("document.querySelectorAll('.objectWindow').length"),4);
+ assert.equal(await value("document.querySelectorAll('.modalDialog').length"),1,'one modal at a time');
  assert(seen.objects.some(row=>row.type==='chunk'&&row.id==='0'&&Number(row.x)>=8&&Number(row.x)<=10));
- await click('.objectWindow[data-type="city"] .inspectHead button');
- await until(()=>seen.actions.some(row=>row.action==='window'&&row.id===cityLease&&row.protocol===4),'city lease release');
- assert.equal(leases.size,3);
+ await click('.modalDialog>header button');
+ // Every replaced object released its own token, so closing the last one must leave none.
+ await until(()=>leases.size===0,'closing the modal releases the token');
  await click('#warObject');
- await until(()=>has('.objectWindow[data-type="world"]','城市 #1 驻防 · 7 人'),'military garrison details');
+ await until(()=>has('.modalDialog[data-type="world"]','城市 #1 驻防 · 7 人'),'military garrison details');
  await click('[aria-label="跳到城市 #1 的军队"]');
  assert(await value('cx===11.5&&cz===8.5'));
- await click('.objectWindow[data-type="world"] .inspectHead button');
+ await click('.modalDialog>header button');
  assert.equal(seen.debug.length,0,'Debug data is opt in');
  await click('#debugLayers summary');
  await until(()=>has('#planningSummary','规划路段 9'),'planning counts without overlays').catch(async error=>{
@@ -280,16 +287,16 @@ async function run() {
  assert(seen.debug.every(row=>Number(row.w)<=48&&Number(row.h)<=48));
  await value("for(const win of [...objectWindows.values()])closeObject(win.key)");
  assert(!seen.objects.some(row=>row.type==='road'||row.type==='block'),'Planning details must be lazy');
- await click('[data-object="road"]');await rightClick(21,4);
- await until(()=>has('.objectWindow[data-type="road"]','红线宽度 · 8 格'),'road detail by right click');
- assert(await has('.objectWindow[data-type="road"]','生效通行容量 · 0'));
- assert(await has('.objectWindow[data-type="road"]','工程阶段 · 规划待投入'));
- assert(await has('.objectWindow[data-type="road"]','当前工程工时 · 0.0 / 12.5'));
- await click('[data-object="block"]');
+ await click('.iconTool[data-object="road"]');await rightClick(21,4);
+ await until(()=>has('.modalDialog[data-type="road"]','红线宽度 · 8 格'),'road detail by right click');
+ assert(await has('.modalDialog','生效通行容量 · 0'));
+ assert(await has('.modalDialog','工程阶段 · 规划待投入'));
+ assert(await has('.modalDialog','当前工程工时 · 0.0 / 12.5'));
+ await click('.iconTool[data-object="block"]');
  await until(()=>value('planningDebug?.blocks?.some(block=>block.id===61)'),'block layer redraw');
  await rightClick(22,13);
- await until(()=>has('.objectWindow[data-type="block"]','红线外净面积 · 90 格²'),'block interior by right click');
- assert(await has('.objectWindow[data-type="block"]','居住 · 实体已完成'));
+ await until(()=>has('.modalDialog[data-type="block"]','红线外净面积 · 90 格²'),'block interior by right click');
+ assert(await has('.modalDialog','居住 · 实体已完成'));
  assert(seen.objects.some(row=>row.type==='road'&&row.id==='45')&&seen.objects.some(row=>row.type==='block'&&row.id==='61'));
  await value("for(const win of [...objectWindows.values()])closeObject(win.key)");
  blocksRender=true;
@@ -316,7 +323,7 @@ async function run() {
  await until(()=>has('#batchProgress','正在处理'),'batch resume');
  await click('[data-batch="cancel"]');
  await until(()=>has('#batchProgress','已取消'),'batch cancel');
- const performance=await value("({...window.webMetrics,cityCards:document.querySelector('#cities').children.length,windows:document.querySelectorAll('.objectWindow').length})");
+ const performance=await value("({...window.webMetrics,cityCards:document.querySelector('#cities').children.length,windows:document.querySelectorAll('.modalDialog').length})");
  assert(performance.requests>0&&performance.byteSamples>0&&performance.readBytes>0);
  assert(performance.byteSamples<performance.requests,'Missing length must stay unsampled');
  assert(performance.firstLoads>=5&&Number.isFinite(performance.lastFirstLoadMs));
@@ -328,9 +335,9 @@ async function run() {
  await until(()=>value("typeof current!=='undefined' && current?.list?.[0]?.id==='1'"),'offline state');
  await click('[data-tools="civilization"]');
  await rightClick(8,8);
- await until(()=>has('.objectWindow','9 / 12'),'offline city overview');
- await click('.objectWindow [data-tab="inventory"]');
- await until(()=>has('.objectWindow','面包 ×7'),'offline inventory');
+ await until(()=>has('.modalDialog','9 / 12'),'offline city overview');
+ await click('.modalDialog [data-tab="inventory"]');
+ await until(()=>has('.modalDialog','面包 ×7'),'offline inventory');
  modernOffline=true;leases.clear();
  const legacyPolls=seen.offlineStates;
  await send('Page.navigate',{url:base+'?offline=4'});
@@ -338,9 +345,9 @@ async function run() {
  assert(await value("document.querySelector('#cityListPanel').hidden && !document.querySelector('#cities').children.length"));
  await click('[data-tools="civilization"]');
  await rightClick(8,8);
- await until(()=>has('.objectWindow','9 / 12'),'offline service object');
+ await until(()=>has('.modalDialog','9 / 12'),'offline service object');
  await until(()=>has('#offlineStatus','详情已暂缓时钟'),'offline window suspension');
- await click('.objectWindow .inspectHead button');
+ await click('.modalDialog>header button');
  await until(()=>leases.size===0,'offline lease release');
  let views=seen.renders.length;
  await value('cx+=12;draw()');
@@ -349,9 +356,87 @@ async function run() {
  await click('#plus');
  await until(()=>seen.renders.length>views,'offline render after zoom');
  assert.equal(seen.offlineStates,legacyPolls,'Modern offline view should not poll full state');
+
+ // --- Centered modal and pause contract ---
+ await send('Page.navigate',{url:base+'#live=fixture'});
+ await until(()=>value("typeof liveAccess!=='undefined' && liveAccess && current?.list?.length===1"),'live reload');
+ await click('[data-tools="civilization"]');
+
+ // The modal is centred against the viewport, covered by an overlay, and the background is inert.
+ await rightClick(8,8);
+ await until(()=>value("!document.querySelector('.modalBackdrop').hidden"),'modal opens');
+ const layout=await value(`(()=>{
+  const dialog=document.querySelector('.modalDialog').getBoundingClientRect();
+  const backdrop=getComputedStyle(document.querySelector('.modalBackdrop'));
+  const main=document.querySelector('main');
+  return {dialogWidth:dialog.width,viewport:innerWidth,ratio:dialog.width/innerWidth,
+   centred:Math.abs((dialog.left+dialog.right)/2-innerWidth/2)<2,
+   overlay:backdrop.backgroundColor,inert:main.inert,role:document.querySelector('.modalDialog').getAttribute('aria-modal')};
+ })()`);
+ assert(layout.ratio>0.6&&layout.ratio<0.85,'modal width must be 65-80% of the viewport, got '+layout.ratio);
+ assert(layout.centred,'modal must be centred against the whole viewport');
+ assert(layout.inert,'the background must be inert while a modal is open');
+ assert.equal(layout.role,'true','the dialog must be modal');
+ // The map camera must not move while the modal is open or after it closes.
+ const camera=await value("({cx,cz,scale})");
+ await value("dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))");
+ await until(()=>value("document.querySelector('.modalBackdrop').hidden"),'Escape closes the modal');
+ assert(await value("document.querySelector('main').inert===false"),'the background must be interactive again');
+ const restored=await value("({cx,cz,scale})");
+ assert.deepEqual(restored,camera,'closing the modal must not move the map camera');
+ await until(()=>leases.size===0,'Escape released the pause token');
+ // Focus returns to a real control, never to the document body.
+ assert(await value("document.activeElement && document.activeElement!==document.body && document.activeElement.closest('#toolSidebar, nav.toolRail')!==null"),
+  'focus must return to the toolbar after closing');
+
+ // A refused pause must not present data: the page waits and retries instead.
+ refuseHold=true;
+ await rightClick(8,8);
+ await until(()=>value("!document.querySelector('.modalBackdrop').hidden"),'modal opens before hold is confirmed');
+ assert(await value("!document.querySelector('.modalBody').textContent.includes('9 / 12')"),
+  'no data may be presented while the pause is unconfirmed');
+ refuseHold=false;
+ await until(()=>has('.modalDialog','9 / 12'),'detail appears once the pause is confirmed');
+
+ // Switching tabs keeps the same pause token and never resumes the simulation.
+ const tabToken=await value("[...objectWindows.keys()][0]");
+ await click('.modalDialog [data-tab="inventory"]');
+ await until(()=>has('.modalDialog','面包'),'inventory tab');
+ assert.equal(await value("[...objectWindows.keys()][0]"),tabToken,'switching tabs must keep the same token');
+ assert.equal(leases.size,1,'switching tabs must not release or duplicate the pause');
+
+ // Replacing the inspected object releases only the old token.
+ await click('.modalDialog>header button');
+ await until(()=>leases.size===0,'close released the token');
+ await rightClick(8,8);
+ await until(()=>has('.modalDialog','9 / 12'),'second inspection');
+ assert.equal(leases.size,1,'a new inspection holds exactly one token');
+
+ // Every object type resolves through its own tool rather than opening unrelated information.
+ await click('.modalDialog>header button');
+ await until(()=>leases.size===0,'closed before tool sweep');
+ for(const tool of ['city','nation','building','chunk','road','block']){
+  await click(`.iconTool[data-object="${tool}"]`);
+  assert.equal(await value("objectTool"),tool,'tool selection must follow the icon grid');
+  const hint=await value("document.querySelector('#objectHint').textContent");
+  assert(hint.includes('右键点选'),'the hint must describe the selected tool: '+hint);
+ }
+ assert.equal(await value("document.querySelectorAll('.iconTool').length"),6,'six inspection tools');
+ assert(await value("document.querySelectorAll('.iconTool[aria-pressed=true]').length===1"),
+  'exactly one tool is selected at a time');
+
+ // pagehide must release every held token so an abandoned tab cannot freeze the core clock.
+ // Select the city tool again first: the sweep above left the block tool active, and a block
+ // tool over a city hall resolves nothing.
+ await click('.iconTool[data-object="city"]');
+ await rightClick(8,8);
+ await until(()=>leases.size===1,'token held before pagehide');
+ await value("dispatchEvent(new PageTransitionEvent('pagehide'))");
+ await until(()=>leases.size===0,'pagehide released the token');
+
  assert.deepEqual(errors,[]);
  assert.deepEqual(seen.unexpected,[]);
- console.log('Map v4 browser fixture passed (viewport, object leases, pagination, batch, debug, offline)');
+ console.log('Map v4 browser fixture passed (viewport, object leases, pagination, batch, debug, offline, centered modal, pause contract)');
 }
 
 run().catch(error=>{console.error(error);process.exitCode=1;}).finally(()=>{

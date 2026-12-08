@@ -47,7 +47,7 @@ main{height:auto;min-height:0;grid-template-columns:118px 306px minmax(0,1fr);gr
 .toolRail button[aria-pressed=true]{background:#4b654b;border-color:#e1bf7c;color:#fff5db;
  box-shadow:inset 0 0 0 2px #263f30,inset 0 0 0 3px #d2af655c}
 .toolRail button:focus-visible{outline:1px dashed #ffdf9a;outline-offset:2px}
-aside{background:var(--paper);padding:17px;border-right:1px solid #bca67f;overscroll-behavior:contain;min-width:0;min-height:0}
+aside{background:var(--paper);padding:17px;border-right:1px solid #bca67f;overscroll-behavior:contain;min-width:0;min-height:0;overflow-x:hidden}
 .toolHeading{display:flex;align-items:center;justify-content:space-between;gap:8px;
  border-bottom:3px double #aa8453;padding:0 0 12px;margin:0 0 15px}
 .toolHeading h2{font:700 18px var(--serif);margin:0}
@@ -79,7 +79,62 @@ aside .file input{position:absolute;width:1px;min-width:0}
 .objectWindow output{white-space:pre-line}
 .objectWindow .row,#objectTools .row{gap:4px}
 .objectWindow .inventoryRows{max-height:240px;overflow:auto}
+/* Icon tool grid. Icons are original inline SVG drawn for this interface, sized on a 24-unit
+   grid and stroked with currentColor so a selected state needs no second asset. */
+.iconGrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px}
+.iconTool{position:relative;display:grid;place-items:center;gap:2px;padding:6px 2px 4px;min-width:0;
+ background:#fcf5e5;border:1px solid #bda884;border-radius:5px;color:var(--ink);font-size:11px;line-height:1.2;
+ overflow:visible}
+.iconTool svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;
+ stroke-linecap:round;stroke-linejoin:round}
+.iconTool:hover{background:#ede2c6;border-color:#927044}
+.iconTool[aria-pressed=true]{background:#395a48;border-color:#2c4638;color:#fff6db;
+ box-shadow:inset 0 0 0 2px #263f30,inset 0 0 0 3px #d2af655c}
+.iconTool:focus-visible{outline:1px dashed #765322;outline-offset:2px}
+.iconTool[data-unavailable=true]{opacity:.45}
+/* Tooltip appears below the icon for the first grid row and above it for the last, so it never
+   covers the tools the user is trying to read or reach. */
+.iconTool[data-tip]::after{content:attr(data-tip);position:absolute;left:50%;top:calc(100% + 6px);
+ transform:translateX(-50%);z-index:30;padding:4px 8px;border-radius:4px;white-space:nowrap;
+ background:#233e35;color:#fff4d4;border:1px solid var(--gold);font-size:12px;pointer-events:none;
+ opacity:0;transition:opacity .12s}
+.iconTool[data-tip]:hover::after,.iconTool[data-tip]:focus-visible::after{opacity:1}
+/* Tools on the last row open their tooltip upward. */
+.iconTool:nth-last-child(-n+4)[data-tip]::after{top:auto;bottom:calc(100% + 6px)}
+#objectTools{overflow:visible}
+.toolOptions{margin-top:10px;padding-top:10px;border-top:1px solid #bca67f;font-size:13px}
+.toolOptions:empty{display:none}
 #batchProgress,#batchProfile{white-space:pre-line}
+/* Centered modal dialog. The overlay blocks the background so an inspection cannot be dragged
+   or clicked through, and the dialog itself is sized against the whole viewport. */
+.modalBackdrop{position:fixed;inset:0;z-index:40;display:grid;place-items:center;padding:4vh 3vw;
+ background:#0b1a14b8;backdrop-filter:blur(2px)}
+.modalBackdrop[hidden]{display:none!important}
+.modalDialog{width:min(78vw,1560px);min-width:min(68vw,860px);max-height:92vh;display:flex;flex-direction:column;min-height:0;
+ background:var(--paper);border:1px solid #927044;border-radius:8px;box-shadow:0 18px 60px #0b1a14a8;
+ color:var(--ink);font-size:14px;height:fit-content}
+.modalDialog>header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:3px double var(--gold);
+ background:var(--leather);background-size:var(--leather-size);background-position:center,1px 2px,3px 0,2px 5px,center;
+ color:#fff4d4;border-radius:7px 7px 0 0}
+.modalDialog>header h2{margin:0;flex:1;font:700 18px var(--serif);letter-spacing:.06em}
+.modalDialog>header button{background:#1831275e;border:1px solid #b594573f;color:#f7ecd0;border-radius:4px;
+ padding:6px 10px;font-size:13px}
+.modalDialog>header button:hover{background-color:#f4d08e27;border-color:var(--gold)}
+.modalDialog>header button:focus-visible{outline:1px dashed #ffdf9a;outline-offset:2px}
+.modalTabs{display:flex;flex-wrap:wrap;gap:4px;padding:8px 14px;border-bottom:1px solid #bca67f;background:#efe4c8}
+.modalTabs button{background:#fcf5e5;border:1px solid #bda884;color:var(--ink);padding:5px 11px;font-size:13px;border-radius:4px}
+.modalTabs button[aria-pressed=true]{background:#395a48;color:#fff6db;border-color:#2c4638}
+.modalBody{flex:1;min-height:0;overflow:auto;padding:16px 18px;overscroll-behavior:contain}
+.modalBody output{white-space:pre-line}
+.modalDialog .inventoryRows{max-height:46vh;overflow:auto}
+@media(max-width:900px){
+ .modalDialog{width:94vw;max-height:94vh}
+ .modalBody{padding:12px 13px}
+}
+@media(max-height:620px){
+ .modalBackdrop{padding:2vh 2vw}
+ .modalDialog{max-height:96vh}
+}
 @media(max-width:800px){
  header{padding:9px 13px;min-height:46px}
  header h1{font-size:18px}
@@ -243,8 +298,7 @@ aside .file input{position:absolute;width:1px;min-width:0}
 <div id="civilizationTools" hidden>
 <section id="objectTools" class="panel">
  <h3>查看对象</h3>
- <div class="row"><button type="button" data-object="city" aria-pressed="true">城市</button><button type="button" data-object="nation" aria-pressed="false">国家</button><button type="button" data-object="building" aria-pressed="false">建筑</button><button type="button" data-object="chunk" aria-pressed="false">区块</button></div>
- <div class="row" id="streetTools" hidden><button type="button" data-object="road" aria-pressed="false">道路</button><button type="button" data-object="block" aria-pressed="false">街区</button></div>
+ <div class="iconGrid" id="objectIconGrid" role="radiogroup" aria-label="检查工具"></div>
  <output id="objectHint">在地图上右键点选城市。</output>
  <div class="row" id="worldObjectTools" hidden><button id="warObject" type="button">外交与战事</button><button id="tradeObject" type="button">港口贸易</button></div>
 </section>
@@ -1240,6 +1294,34 @@ new ResizeObserver(()=>{w=canvas.clientWidth;h=canvas.clientHeight;const d=devic
 let requestNumber=0;
 const clientSession=crypto.randomUUID();
 const objectNames={city:'城市',nation:'国家',building:'建筑',chunk:'区块',world:'世界',road:'道路',block:'街区'};
+
+/* Original icon set, drawn for this interface on a 24-unit grid. Paths are kept as data so a
+   future tool only needs an entry here, never a new asset file. */
+const icons={
+ city:'<path d="M4 20V10l4-3 4 3v10M12 20V6l4 3 4-3v14M2 20h20M7 13h.01M7 16h.01M16 12h.01M16 15h.01"/>',
+ nation:'<path d="M5 21V4M5 4h12l-2 4 2 4H5M9 21h8"/>',
+ building:'<path d="M4 21V9l8-5 8 5v12M4 21h16M9 21v-5h6v5M9 12h.01M15 12h.01"/>',
+ chunk:'<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/>',
+ road:'<path d="M8 3 5 21M16 3l3 18M12 4v3M12 10v3M12 16v4"/>',
+ block:'<path d="M4 4h16v16H4zM4 4l16 16M20 4 4 20"/>',
+ world:'<path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M3 12h18M12 3c2.5 3 2.5 15 0 18M12 3c-2.5 3-2.5 15 0 18"/>',
+ traits:'<path d="M12 3l2.6 5.6 6 .8-4.4 4.2 1.1 6-5.3-3-5.3 3 1.1-6L3.4 9.4l6-.8z"/>',
+ company:'<path d="M3 21h18M5 21V8h6v13M11 21V4h8v17M8 12h.01M8 16h.01M15 8h.01M15 12h.01M15 16h.01"/>',
+ unit:'<path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6zM12 8v6M9 11h6"/>'
+};
+
+/**
+ * Tool registry. Each entry declares its icon, label and tooltip; a tool is added by appending
+ * here, and the grid, hint text and selection state follow without further changes.
+ */
+const toolRegistry=[
+ {id:'city',icon:'city',label:'城市',tip:'城市检查：右键点选城市'},
+ {id:'nation',icon:'nation',label:'国家',tip:'国家检查：右键点选国家'},
+ {id:'building',icon:'building',label:'建筑',tip:'建筑检查：右键点选建筑'},
+ {id:'chunk',icon:'chunk',label:'区块',tip:'地形区块检查：右键点选区块'},
+ {id:'road',icon:'road',label:'道路',tip:'道路检查：右键点选道路'},
+ {id:'block',icon:'block',label:'街区',tip:'街区检查：右键点选街区'}
+];
 const roadLevelNames={ALLEY:'巷道',LOCAL:'社区支路',COLLECTOR:'次干道',ARTERIAL:'主干道',STRATEGIC:'战略交通走廊',basic:'接入道路'};
 const roadColors={ALLEY:'#865991',LOCAL:'#62407b',COLLECTOR:'#4c3975',ARTERIAL:'#713d54',STRATEGIC:'#7f362a'};
 const roadPhases={PLANNED:'规划待投入',FUNDING:'工程投入中',AWAITING_CONSTRUCTION:'逻辑已交付 · 待实体施工',
@@ -1265,15 +1347,42 @@ function usesLightMap(){
 function renderChunkLimit(){
  return liveAccess?1024:64;
 }
-for(const button of document.querySelectorAll('[data-object]'))button.onclick=()=>{
- objectTool=button.dataset.object;
- for(const choice of document.querySelectorAll('[data-object]'))choice.setAttribute('aria-pressed',String(choice===button));
+/** Builds the icon grid from the registry and wires selection. */
+function buildToolGrid(){
+ const grid=$('objectIconGrid');
+ grid.replaceChildren();
+ for(const tool of toolRegistry){
+  const button=document.createElement('button');
+  button.type='button';button.className='iconTool';
+  button.dataset.object=tool.id;
+  button.setAttribute('aria-pressed',String(tool.id===objectTool));
+  button.setAttribute('aria-label',tool.tip);
+  button.dataset.tip=tool.tip;
+  // Road and block inspection reads the planning debug layers, which only the live map supplies.
+  if(tool.id==='road'||tool.id==='block')button.hidden=true;
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+  svg.innerHTML=icons[tool.icon]||'';
+  const label=document.createElement('span');
+  label.textContent=tool.label;
+  button.append(svg,label);
+  button.onclick=()=>selectTool(tool.id);
+  grid.append(button);
+ }
+}
+
+function selectTool(id){
+ objectTool=id;
+ for(const choice of document.querySelectorAll('[data-object]')){
+  choice.setAttribute('aria-pressed',String(choice.dataset.object===id));
+ }
  if(objectTool==='road'||objectTool==='block'){
   const layer=debugLayers.find(input=>input.dataset.debug===(objectTool==='road'?'roads':'blocks'));
-  if(!layer.checked){layer.checked=true;layer.onchange();}
+  if(layer&&!layer.checked){layer.checked=true;layer.onchange();}
  }
  tellObject('在地图上右键点选'+objectNames[objectTool]+'。');
-};
+}
+buildToolGrid();
 for(const layer of debugLayers)layer.onchange=()=>{debugKey='';pollPlanningDebug();draw()};
 $('debugLayers').ontoggle=pollPlanningDebug;
 $('planningCity').onchange=()=>{showPlanningStatus();pollPlanningDebug();};
@@ -1518,44 +1627,164 @@ function makeButton(text,handler){
  return button;
 }
 
+/** The window currently shown in the modal, or null when no modal is open. */
+function currentModalWindow(){
+ for(const win of objectWindows.values())return win;
+ return null;
+}
+
 function openObject(type,id,city=null,point=null,tab='overview'){
- if(objectWindows.size>=4){tellObject('最多同时打开四个窗口。关闭一个窗口后可继续查看。');return;}
+ // One inspection at a time: a second right-click replaces the inspected object in the same
+ // modal, which releases only that window's own pause token and acquires a new one.
+ const existing=currentModalWindow();
+ if(existing)closeObject(existing.key);
  tellObject('在地图上右键点选'+objectNames[objectTool]+'。');
  const key=crypto.randomUUID();
- const panel=document.createElement('section');
- panel.className='objectWindow panel';panel.setAttribute('role','dialog');panel.setAttribute('aria-modal','false');
- panel.setAttribute('aria-labelledby','object-'+key);panel.dataset.type=type;panel.dataset.id=id;
- const heading=document.createElement('h3');
- heading.id='object-'+key;heading.textContent=type==='chunk'&&point?'区块 '+(point.x>>4)+', '+(point.z>>4):
+ const heading=type==='chunk'&&point?'区块 '+(point.x>>4)+', '+(point.z>>4):
   type==='world'?objectTabs[tab]:objectNames[type]+' #'+id;
- const head=document.createElement('div');head.className='inspectHead';
- const close=makeButton('关闭',()=>closeObject(key));close.setAttribute('aria-label','关闭'+heading.textContent);
- head.append(heading,close);
- const tabs=document.createElement('div');tabs.className='row';tabs.setAttribute('aria-label','详情分页');
- const body=document.createElement('div');
+ const modal=openModal(heading);
+ const panel=modal.dialog;
+ panel.dataset.type=type;panel.dataset.id=id;
+ const tabs=modal.tabs;
+ const body=modal.body;
  const remote=Boolean(liveAccess||offlineWindows&&showOffline&&offlineState?.present);
  const win={key,type,id,city,point,tab,page:0,revision:'',panel,body,tabs,remote,openedAt:performance.now()};
- if(type==='city'){
-  for(const page of ['overview','needs','inventory','industry','population','buildings']){
-   const button=makeButton(objectTabs[page],()=>showObjectPage(win,page,0));
-   button.dataset.tab=page;tabs.append(button);
-  }
+ // Every inspected object gets the same tab navigation. A city has several real pages; the other
+ // types currently expose one overview page, which keeps the dialog consistent and gives future
+ // detail pages an obvious place to register.
+ for(const page of tabsFor(type,tab)){
+  const button=makeButton(objectTabs[page]||page,()=>showObjectPage(win,page,0));
+  button.dataset.tab=page;tabs.append(button);
  }
- panel.append(head,tabs,body);$('objectWindows').append(panel);
- panel.onkeydown=e=>{if(e.key==='Escape'){e.stopPropagation();closeObject(key);}};
- objectWindows.set(key,win);close.focus();
+ objectWindows.set(key,win);
+ modal.close.focus();
  showObjectPage(win,tab,0);
+}
+
+/** The tab pages a given object type offers. */
+function tabsFor(type,current){
+ if(type==='city')return ['overview','needs','inventory','industry','population','buildings'];
+ if(type==='world')return [current==='trade'?'trade':'war'];
+ return ['overview'];
 }
 
 function closeObject(key){
  const win=objectWindows.get(key);
  if(!win)return;
- objectWindows.delete(key);win.controller?.abort();win.panel.remove();
+ objectWindows.delete(key);win.controller?.abort();
  if(win.remote&&(!liveAccess||liveConnected)){
   request('/api/action',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},
    body:JSON.stringify({protocol:4,action:'window',op:'close',id:key,session:clientSession})}).catch(()=>{});
  }
+ // The modal belongs to the framework, not to the window: only close it when nothing else is open.
+ // closeModal() itself drains objectWindows, so the empty check prevents the two from recursing.
+ if(!objectWindows.size&&!modalState.closing)closeModal();
 }
+
+// A closed tab, a refresh or a lost connection must not leave the core clock frozen until the
+// lease expires. Releasing on pagehide keeps the hold short; the server-side expiry remains the
+// safety net for the cases where even this request cannot be delivered.
+addEventListener('pagehide',()=>{
+ if(!liveAccess)return;
+ for(const win of objectWindows.values()){
+  if(!win.remote)continue;
+  request('/api/action',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({protocol:4,action:'window',op:'close',id:win.key,session:clientSession})}).catch(()=>{});
+ }
+});
+
+/* Centered modal framework.
+ *
+ * One modal at a time. The overlay covers the whole viewport so the map cannot be panned or
+ * clicked behind it, Escape closes, and focus returns to whatever opened the dialog. The map
+ * camera is never touched here: closing restores the view exactly as it was.
+ */
+const modalState={backdrop:null,dialog:null,body:null,tabs:null,title:null,close:null,opener:null,inert:[]};
+
+function ensureModal(){
+ if(modalState.backdrop)return modalState;
+ const backdrop=document.createElement('div');
+ backdrop.className='modalBackdrop';backdrop.hidden=true;
+ const dialog=document.createElement('section');
+ dialog.className='modalDialog';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');
+ const head=document.createElement('header');
+ const title=document.createElement('h2');title.id='modalTitle';
+ // Closing the dialog must also release this window's pause token. Leaving the token held would
+ // keep the core clock frozen after the user has dismissed the page.
+ const close=makeButton('关闭',()=>{
+  const open=currentModalWindow();
+  if(open)closeObject(open.key);else closeModal();
+ });
+ close.setAttribute('aria-label','关闭详情窗口');
+ head.append(title,close);
+ const tabs=document.createElement('div');tabs.className='modalTabs';tabs.setAttribute('role','tablist');
+ const body=document.createElement('div');body.className='modalBody';body.setAttribute('role','tabpanel');
+ dialog.append(head,tabs,body);
+ dialog.setAttribute('aria-labelledby',title.id);
+ backdrop.append(dialog);
+ // Clicking the overlay itself must not dismiss: an inspection is a deliberate pause, and an
+ // accidental click outside would silently resume the simulation.
+ backdrop.addEventListener('pointerdown',event=>{event.stopPropagation();});
+ document.body.append(backdrop);
+ Object.assign(modalState,{backdrop,dialog,body,tabs,title,close});
+ return modalState;
+}
+
+/** Marks everything except the dialog as inert so keyboard and pointer cannot reach the map. */
+function setBackgroundInert(active){
+ const modal=ensureModal();
+ if(active){
+  modal.inert=[];
+  for(const node of document.body.children){
+   if(node===modal.backdrop||node.tagName==='SCRIPT'||node.tagName==='STYLE')continue;
+   if(node.inert){continue;}
+   node.inert=true;modal.inert.push(node);
+  }
+ }else{
+  for(const node of modal.inert)node.inert=false;
+  modal.inert=[];
+ }
+}
+
+function openModal(heading){
+ const modal=ensureModal();
+ if(modal.backdrop.hidden)modal.opener=document.activeElement;
+ modal.title.textContent=heading;
+ modal.tabs.replaceChildren();
+ modal.body.replaceChildren();
+ modal.body.textContent='正在读取…';
+ modal.backdrop.hidden=false;
+ setBackgroundInert(true);
+ return modal;
+}
+
+function closeModal(){
+ const modal=ensureModal();
+ if(modal.backdrop.hidden)return;
+ // Never leave a pause token held behind a closed dialog: an abandoned inspection would keep the
+ // core clock frozen until the lease expired. The guard stops closeObject from re-entering here.
+ modalState.closing=true;
+ try{for(const win of [...objectWindows.values()])closeObject(win.key);}
+ finally{modalState.closing=false;}
+ modal.backdrop.hidden=true;
+ setBackgroundInert(false);
+ const opener=modal.opener;
+ modal.opener=null;
+ // Restore focus to the control that opened the dialog. A pointer-opened inspection has no
+ // usable opener, so focus falls back to the selected tool instead of the document body.
+ if(opener&&document.contains(opener)&&typeof opener.focus==='function'&&opener!==document.body)opener.focus();
+ else document.querySelector('.iconTool[aria-pressed="true"]')?.focus();
+}
+
+// Escape closes the modal from anywhere while it is open.
+addEventListener('keydown',event=>{
+ if(event.key!=='Escape')return;
+ const modal=modalState.backdrop;
+ if(!modal||modal.hidden)return;
+ event.preventDefault();
+ const open=currentModalWindow();
+ if(open)closeObject(open.key);else closeModal();
+},{capture:true});
 
 function showObjectPage(win,tab,page){
  win.controller?.abort();win.controller=null;
@@ -1601,9 +1830,19 @@ async function loadObject(win){
   const result=await request('/api/object?'+params,{signal:controller.signal});
   if(!objectWindows.has(win.key)||win.controller!==controller)return;
   win.revision=result.revision;
+  // A 409 means this window does not hold a pause token, so the server refused to read data.
+  // Nothing is presented until the hold is confirmed, which keeps a page from ever showing a
+  // sample taken while the simulation was still moving.
   if(!result.unchanged)renderObject(win,result);
  }catch(error){
-  if(!controller.signal.aborted&&win.controller===controller)win.body.textContent=error.message;
+  if(controller.signal.aborted||win.controller!==controller)return;
+  if(error.status===409){
+   // Retry once the heartbeat has had a chance to renew; never fall back to an unpaused read.
+   win.body.textContent='模拟尚未暂停，正在等待暂停确认…';
+   setTimeout(()=>{if(objectWindows.has(win.key)&&!win.controller)loadObject(win);},700);
+   return;
+  }
+  win.body.textContent=error.message;
  }finally{if(win.controller===controller)win.controller=null;}
 }
 
@@ -2035,7 +2274,12 @@ async function request(path,init){
  const response=await measuredFetch(path,init);
  const value=await response.json();
  if(!response.ok&&value.error==='城市存档版本不受支持')throw Error('当前离线后台版本较旧。请使用新版后台，或从「其他」的存档快照直接打开 livingcity_city.dat。');
- if(!response.ok)throw Error(value.error||'连接失败');
+ if(!response.ok){
+  // Keep the status so callers can tell a refused pause (409) apart from a bad request.
+  const failure=Error(value.error||'连接失败');
+  failure.status=response.status;
+  throw failure;
+ }
  return value;
 }
 
@@ -2365,7 +2609,11 @@ async function connectOffline(){
   $('mapPerformance').hidden=false;
   $('cityListPanel').hidden=true;
   $('debugLayers').hidden=false;
-  $('streetTools').hidden=false;
+  // Road and block inspection needs the planning debug layers, which only the live map supplies.
+  for(const id of ['road','block']){
+   const tool=document.querySelector(`.iconTool[data-object="${id}"]`);
+   if(tool)tool.hidden=false;
+  }
   $('batchTools').hidden=false;
   $('worldObjectTools').hidden=false;
   const batchFields=$('batchSettings').elements;
