@@ -140,6 +140,17 @@ tasks.named('ledgerSaveTest', JavaExec) {
     jvmArgumentProviders.add(namedMinecraftAccess)
 }
 
+tasks.register('growthMeasurement', JavaExec) {
+    group = 'verification'
+    description = 'Measure flat-terrain growth quality: road length per area, boundary sharing and two-dimensional growth'
+    dependsOn testClasses, offlineAgent
+    classpath = sourceSets.test.runtimeClasspath + sourceSets.main.runtimeClasspath
+    jvmArgumentProviders.add(namedMinecraftAccess)
+    mainClass = 'com.livingcity.data.GrowthMeasurement'
+    maxHeapSize = '2g'
+    jvmArgs '-Dfile.encoding=UTF-8', '-Dstdout.encoding=UTF-8', '-Dstderr.encoding=UTF-8'
+}
+
 tasks.register('terrainBenchmark', JavaExec) {
     group = 'verification'
     description = 'Compare runtime and allocations of the old and current terrain constraint solvers'

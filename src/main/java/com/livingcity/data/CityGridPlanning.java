@@ -54,14 +54,25 @@ public final class CityGridPlanning {
                              String phase, int progress, String blocked, double requiredHours, double paidHours,
                              int timber, int stone, boolean canUpgrade) {}
     record Settings(int city, RoadGrid.Trait trait) {}
-    record Save(long nextBlock, List<Long> roads, List<Block> blocks, List<Settings> settings, List<Integer> testCities) {}
+    record Save(long nextBlock, List<Long> roads, List<Block> blocks, List<Settings> settings, List<Integer> testCities,
+                List<GridSetting> grids) {}
+    /**
+     * Authoritative planning parameters of one city. The base grid itself is implicit, so only the
+     * parameters are persisted; cells and spans are derived on demand.
+     */
+    record GridSetting(int city, int originX, int originZ, int spacingX, int spacingZ, int redlineX, int redlineZ) {}
     public record Status(int city, int roads, int blocks, boolean testMode, String result, String reason) {}
     record Ground(long tick, int seaLevel, java.util.function.Predicate<Rect> inside,
                   java.util.function.BiFunction<Integer, Integer, LandSuitability.Evaluation> sample) {}
-    private sealed interface Intent permits SideIntent, StartIntent {}
+    private sealed interface Intent permits SideIntent, StartIntent, GridIntent {}
     private record SideIntent(CityStreetFrontier.Side side) implements Intent {}
     private record StartIntent(Point point, Direction direction, int span, int approach, boolean legacy,
                                boolean sampleHeight, boolean first, boolean left) implements Intent {}
+    /**
+     * One base grid cell offered as a block. Walls lie on grid lines, so a neighbour shares its
+     * boundary road exactly and no cell can be skipped between two blocks.
+     */
+    private record GridIntent(int i, int j, int cellsX, int cellsZ, int y) implements Intent {}
     private static final class Search {
         final java.util.ArrayDeque<Intent> intents;
         final java.util.ArrayDeque<RoadGrowth.Patch> patches = new java.util.ArrayDeque<>();
@@ -83,6 +94,7 @@ public final class CityGridPlanning {
 
     private final CityRegistry registry;
     private final Map<Integer, RoadGrid.Trait> traits = new LinkedHashMap<>();
+    private final Map<Integer, citysim.PlanningGrid> grids = new LinkedHashMap<>();
     private final Map<Integer, LinkedHashSet<Long>> roadsByCity = new HashMap<>();
     private final Map<Integer, LinkedHashSet<Long>> blocksByCity = new HashMap<>();
     private final Map<Integer, java.util.NavigableSet<Long>> blockOrder = new HashMap<>();
@@ -284,9 +296,16 @@ public final class CityGridPlanning {
             return result;
         }
         var frontier = frontiers.get(city.id);
+        // Grid-anchored candidates come first once the city has a block. Walls land on grid lines,
+        // so every neighbour shares its boundary road exactly and growth stays two-dimensional
+        // instead of following the nearest open side into a snake.
+        var gridCandidates = gridIntents(city, trait);
+        if (!gridCandidates.isEmpty()) result.addAll(gridCandidates);
         if (frontier != null) {
             var sides = frontier.batch(SIDES_PER_BEARING);
             sides.stream().map(SideIntent::new).forEach(result::add);
+            // Returning here would discard the grid candidates already queued. They are only
+            // bypassed once repeated batches prove they cannot be placed.
             if (!sides.isEmpty() && missedBatches.getOrDefault(city.id, 0) < 2) return result;
             // Only a blocked edge search considers extending a trunk into more distant land.
             for (var side : sides.stream().limit(4).toList()) {
@@ -355,6 +374,69 @@ public final class CityGridPlanning {
         return new StartIntent(corner, Direction.SOUTH, span, 0, false, false, true, false);
     }
 
+    /**
+     * The city's planning grid, created on first use from its administrative anchor.
+     *
+     * <p>Only the parameters are stored. Cells and spans are derived on demand, so a city of any
+     * size costs the same to describe and no unused land is ever reserved.
+     */
+    citysim.PlanningGrid grid(CityData city) {
+        var existing = grids.get(city.id);
+        if (existing != null) return existing;
+        var hall = city.townHallPos();
+        int spacing = Math.max(RoadGrowth.MIN_SIDE, trait(city.id).spacing());
+        var street = RoadGrid.growthStreet(trait(city.id), false);
+        var created = citysim.PlanningGrid.centeredOn(hall.getX(), hall.getZ(), spacing, spacing,
+                street.reserveWidth(), street.reserveWidth());
+        grids.put(city.id, created);
+        return created;
+    }
+
+    /** Grid cells adjacent to committed blocks, nearest the hall first, offered as block candidates. */
+    private List<Intent> gridIntents(CityData city, RoadGrid.Trait trait) {
+        var planning = grid(city);
+        // Historical blocks were laid out before the grid existed, so their interiors do not map
+        // onto grid cells reliably. Only blocks that genuinely occupy a whole cell seed the
+        // frontier; everything else keeps using the boundary-road candidates.
+        var known = new LinkedHashSet<String>();
+        for (long id : blocks(city.id)) {
+            var block = blocks.get(id);
+            if (block == null || block.interior().isEmpty()) continue;
+            var rect = block.interior().get(0);
+            var cell = planning.cellAt(rect.x() + rect.width() / 2, rect.z() + rect.depth() / 2);
+            // Compare against the geometry of the cell this block actually occupies, not the
+            // administrative cell: only a block that fills its own cell exactly can seed a
+            // grid-aligned neighbour. Historical blocks laid out before the grid do not, and they
+            // keep using the boundary-road candidates.
+            if (!planning.geometry(new citysim.PlanningGrid.Span(cell.i(), cell.j(), 1, 1),
+                    block.ring().get(0).y()).interior().equals(rect)) continue;
+            known.add(cell.i() + "," + cell.j());
+        }
+        if (known.isEmpty()) return List.of();
+        // A candidate must touch a committed block, which keeps growth contiguous and makes the
+        // shared boundary road real instead of merely adjacent.
+        var frontier = new LinkedHashSet<String>();
+        var ordered = new ArrayList<int[]>();
+        for (var key : known) {
+            var parts = key.split(",");
+            int i = Integer.parseInt(parts[0]), j = Integer.parseInt(parts[1]);
+            for (int[] step : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+                String next = (i + step[0]) + "," + (j + step[1]);
+                if (known.contains(next) || !frontier.add(next)) continue;
+                ordered.add(new int[]{i + step[0], j + step[1]});
+            }
+        }
+        var hall = city.townHallPos();
+        ordered.sort(java.util.Comparator
+                .comparingInt((int[] cell) -> Math.abs(planning.lineX(cell[0]) - hall.getX())
+                        + Math.abs(planning.lineZ(cell[1]) - hall.getZ()))
+                .thenComparingInt(cell -> cell[0]).thenComparingInt(cell -> cell[1]));
+        var result = new ArrayList<Intent>();
+        int y = hall.getY();
+        for (var cell : ordered) result.add(new GridIntent(cell[0], cell[1], 1, 1, y));
+        return result;
+    }
+
     private List<RoadGrowth.Patch> resolve(Intent intent, Ground ground, CityData city, RoadGrid.Trait trait,
                                            Map<Long, LandSuitability.Evaluation> cache, Search search) {
         var street = RoadGrid.growthStreet(trait, false);
@@ -376,6 +458,9 @@ public final class CityGridPlanning {
             var patch = RoadGrowth.seed(point, start.direction(), start.span(), start.span(), start.approach(),
                     start.first(), start.left(), street, stem);
             return patch == null ? List.of() : List.of(patch);
+        }
+        if (intent instanceof GridIntent cell) {
+            return resolveGrid(cell, city, trait);
         }
         var side = ((SideIntent) intent).side();
         var border = graph().segment(side.road());
@@ -411,6 +496,31 @@ public final class CityGridPlanning {
             if (link != null) patches.add(link);
         }
         return patches;
+    }
+
+    /**
+     * Turns a base grid cell into a block patch whose walls lie on grid lines.
+     *
+     * <p>The existing rectangle builder already reuses a boundary road when its geometry matches
+     * exactly, which is precisely what grid alignment guarantees. Every terrain, territory,
+     * reservation and protection check therefore stays in the shared review path.
+     */
+    private List<RoadGrowth.Patch> resolveGrid(GridIntent cell, CityData city, RoadGrid.Trait trait) {
+        var planning = grid(city);
+        var street = RoadGrid.growthStreet(trait, false);
+        var span = new citysim.PlanningGrid.Span(cell.i(), cell.j(), cell.cellsX(), cell.cellsZ());
+        var geometry = planning.geometry(span, cell.y());
+        var local = gridIn(city.id, expand(bounds(geometry.ring()), 2));
+        var a = geometry.ring().get(0);
+        var b = geometry.ring().get(1);
+        var depth = geometry.southLine() - geometry.northLine();
+        if (depth < RoadGrowth.MIN_SIDE || depth > RoadGrowth.MAX_SIDE) return List.of();
+        var patch = RoadGrowth.rectangle(a, b, Direction.SOUTH, depth, street, local);
+        if (patch == null) return List.of();
+        // The grid's own interior is authoritative: a reused boundary may already reserve a wider
+        // corridor than this candidate's street, and the block must report the land it really has.
+        var land = geometry.interior();
+        return List.of(new RoadGrowth.Patch(patch.form(), patch.added(), patch.reused(), land, patch.linkSaving()));
     }
 
     private static String formName(RoadGrowth.Form form) {
@@ -1126,7 +1236,9 @@ public final class CityGridPlanning {
 
     Save snapshot() {
         return new Save(nextBlock, roadsByCity.values().stream().flatMap(Set::stream).sorted().toList(), List.copyOf(blocks.values()),
-                traits.entrySet().stream().map(e -> new Settings(e.getKey(), e.getValue())).toList(), List.copyOf(testCities));
+                traits.entrySet().stream().map(e -> new Settings(e.getKey(), e.getValue())).toList(), List.copyOf(testCities),
+                grids.entrySet().stream().map(e -> new GridSetting(e.getKey(), e.getValue().originX(), e.getValue().originZ(),
+                        e.getValue().spacingX(), e.getValue().spacingZ(), e.getValue().redlineX(), e.getValue().redlineZ())).toList());
     }
 
     void restore(Save saved) {
@@ -1134,6 +1246,10 @@ public final class CityGridPlanning {
         nextBlock = saved.nextBlock();
         testCities.addAll(saved.testCities());
         for (var settings : saved.settings()) traits.put(settings.city(), settings.trait());
+        for (var grid : saved.grids()) {
+            grids.put(grid.city(), new citysim.PlanningGrid(grid.originX(), grid.originZ(), grid.spacingX(),
+                    grid.spacingZ(), grid.redlineX(), grid.redlineZ()));
+        }
         for (long id : saved.roads()) {
             var segment = graph().segment(id);
             if (segment == null || segment.legacy() || segment.state() == RoadNetwork.State.CANCELLED || segment.points().size() != 2)

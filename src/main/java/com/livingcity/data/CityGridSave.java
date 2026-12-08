@@ -59,6 +59,17 @@ final class CityGridSave {
             settings.add(row);
         }
         tag.put("settings", settings);
+        // Only the authoritative planning parameters are stored; base grid cells are implicit and
+        // are never written, so a large city costs no extra save space.
+        var grids = new NbtList();
+        for (var grid : save.grids()) {
+            var row = new NbtCompound();
+            row.putInt("city", grid.city());
+            row.putIntArray("grid", new int[]{grid.originX(), grid.originZ(), grid.spacingX(), grid.spacingZ(),
+                    grid.redlineX(), grid.redlineZ()});
+            grids.add(row);
+        }
+        tag.put("grids", grids);
         tag.putIntArray("roadTests", save.testCities().stream().mapToInt(Integer::intValue).toArray());
         return tag;
     }
@@ -115,7 +126,21 @@ final class CityGridSave {
         }
         List<Integer> tests = version == 1 ? List.of()
                 : Arrays.stream(tag.getIntArray("roadTests")).filter(id -> id > 0).distinct().boxed().toList();
-        return new CityGridPlanning.Save(next, roads, List.copyOf(blocks), List.copyOf(settings), tests);
+        // The grid section is optional: saves written before unified planning derive a grid from the
+        // administrative anchor on first use, which keeps historical layouts untouched.
+        var grids = new ArrayList<CityGridPlanning.GridSetting>();
+        var gridRows = tag.getList("grids", NbtElement.COMPOUND_TYPE);
+        var gridCities = new HashSet<Integer>();
+        for (int i = 0; i < gridRows.size(); i++) {
+            var row = gridRows.getCompound(i);
+            int city = row.getInt("city");
+            int[] v = row.getIntArray("grid");
+            if (v.length != 6 || city < 1 || !gridCities.add(city)) {
+                throw new IllegalArgumentException("Invalid city planning grid");
+            }
+            grids.add(new CityGridPlanning.GridSetting(city, v[0], v[1], v[2], v[3], v[4], v[5]));
+        }
+        return new CityGridPlanning.Save(next, roads, List.copyOf(blocks), List.copyOf(settings), tests, List.copyOf(grids));
     }
 
     private static List<Long> ids(long[] array) {
