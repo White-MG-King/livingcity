@@ -57,6 +57,7 @@ public final class CityLedgerSaveTest {
         CityLogicalDeliveryTest.run();
         com.livingcity.sensor.CityWorkRotationTest.run();
         testBlueprintFloor();
+        com.livingcity.stage.CityBlueprintAssetTest.run();
         CityTerrainTest.run();
         CityEconomySaveTest.run();
         CityVirtualBuildingsTest.run();
