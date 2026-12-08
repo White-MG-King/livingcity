@@ -29,6 +29,7 @@ public final class CitySpacesTest {
         gridPlanningResumesAcrossColdTerrain();
         initialBlockContainsTheCityHall();
         committedDevelopmentStaysInsideTerritory();
+        aggregatedBlocksOmitInteriorRoads();
         developmentDemandAndSharedBoundary();
         streetGrowthBuildsCompactMesh();
         streetGrowthFollowsDryCorridor();
@@ -256,6 +257,61 @@ public final class CitySpacesTest {
                 "the territory limit did not refuse growth: " + limited.reason());
         require(city.land.chunkCount() == capped, "a refused reservation grew a capped territory");
         System.out.println("TERRITORY PASS: committed corridors and blocks stay inside the city, refusals leave no partial state");
+    }
+
+    /**
+     * Aggregated blocks must enclose several base cells without building the interior roads that
+     * would have to be removed again, and a building larger than one cell of clear land must be
+     * able to take its place inside one.
+     */
+    private static void aggregatedBlocksOmitInteriorRoads() {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 64, 8));
+        var grid = registry.gridPlanning();
+        var spec = citysim.RoadGrid.growthStreet(citysim.RoadGrid.Trait.standard(), false);
+        var terrain = new CityGridPlanning.Terrain(64, 64, 0, 1, 0);
+        var planning = grid.grid(city);
+        int x = 16, z = 16;
+        // A 2x2 span: four base cells, one block, and no road crossing the middle.
+        var span = new citysim.PlanningGrid.Span(0, 0, 2, 2);
+        var geometry = planning.geometry(span, 64);
+        var corners = geometry.ring();
+        var edges = List.of(
+                new citysim.RoadGrid.Edge(corners.get(0), corners.get(1), spec),
+                new citysim.RoadGrid.Edge(corners.get(1), corners.get(2), spec),
+                new citysim.RoadGrid.Edge(corners.get(2), corners.get(3), spec),
+                new citysim.RoadGrid.Edge(corners.get(3), corners.get(0), spec));
+        var accepted = grid.reserve(city.id, edges, List.of(), List.of(geometry.interior()), area -> terrain, "2x2");
+        require(accepted.accepted(), "a 2x2 aggregated block was refused: " + accepted.reason());
+        require(grid.status(city.id).blocks() == 1 && grid.status(city.id).roads() == 4,
+                "a 2x2 span must be one block with four roads, got " + grid.status(city.id));
+        var view = new Rect(-256, -256, 512, 512);
+        var block = grid.getBlock(grid.drawings(view).get(0).id());
+        require(block != null && block.interior().size() == 1, "an aggregated block must have one interior");
+        var land = block.interior().get(0);
+        // Two cells of 32 with a redline of 4 leave 60 clear blocks, and no interior road consumes it.
+        require(land.width() == 60 && land.depth() == 60,
+                "a 2x2 span must leave 60x60 clear, got " + land);
+        // No committed road may cross the interior.
+        for (var street : grid.streets(view)) {
+            var line = street.redline();
+            require(!line.intersects(new Rect(land.x(), land.z(), land.width(), land.depth()))
+                            || street.reserveWidth() <= 4,
+                    "an interior road was built across an aggregated block: " + line);
+        }
+        // The grid's base lines inside the block must stay unbuilt.
+        for (var street : grid.streets(view)) {
+            for (var point : street.points()) {
+                boolean interior = point.x() > land.x() && point.x() < land.maxX()
+                        && point.z() > land.z() && point.z() < land.maxZ();
+                require(!interior, "a road node was created inside an aggregated block: " + point);
+            }
+        }
+        // A building wider than one cell of clear land fits the aggregated block but not a 1x1.
+        require(land.width() >= 40 && planning.geometry(new citysim.PlanningGrid.Span(0, 0, 1, 1), 64)
+                        .interior().width() < 40,
+                "aggregation must provide land a single cell cannot");
+        System.out.println("AGGREGATION PASS: 2x2 blocks omit interior roads and hold footprints a single cell cannot");
     }
 
     private record Growth(CityRegistry registry, CityData city, java.util.List<String> changes) {}

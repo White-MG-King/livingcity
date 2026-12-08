@@ -299,7 +299,7 @@ public final class CityGridPlanning {
         // Grid-anchored candidates come first once the city has a block. Walls land on grid lines,
         // so every neighbour shares its boundary road exactly and growth stays two-dimensional
         // instead of following the nearest open side into a snake.
-        var gridCandidates = gridIntents(city, trait);
+        var gridCandidates = gridIntents(city, trait, city.land.development.demand(city, 0L));
         if (!gridCandidates.isEmpty()) result.addAll(gridCandidates);
         if (frontier != null) {
             var sides = frontier.batch(SIDES_PER_BEARING);
@@ -393,7 +393,7 @@ public final class CityGridPlanning {
     }
 
     /** Grid cells adjacent to committed blocks, nearest the hall first, offered as block candidates. */
-    private List<Intent> gridIntents(CityData city, RoadGrid.Trait trait) {
+    private List<Intent> gridIntents(CityData city, RoadGrid.Trait trait, CityDevelopment.Demand demand) {
         var planning = grid(city);
         // Historical blocks were laid out before the grid existed, so their interiors do not map
         // onto grid cells reliably. Only blocks that genuinely occupy a whole cell seed the
@@ -433,8 +433,46 @@ public final class CityGridPlanning {
                 .thenComparingInt(cell -> cell[0]).thenComparingInt(cell -> cell[1]));
         var result = new ArrayList<Intent>();
         int y = hall.getY();
-        for (var cell : ordered) result.add(new GridIntent(cell[0], cell[1], 1, 1, y));
+        // A pending building that cannot fit one cell of clear land needs an aggregated block.
+        // Undeveloped land becomes a larger block directly, without building the interior roads
+        // that would have to be removed again later.
+        int needX = demand == null ? 0 : Math.min(demand.minimumFrontage(), demand.minimumDepth());
+        int needZ = demand == null ? 0 : Math.max(demand.minimumFrontage(), demand.minimumDepth());
+        // Only the smallest aggregation that actually holds the pending footprint is offered.
+        // Offering every shape that fits would let a larger block outscore a sufficient one and
+        // waste land, so a standard building keeps getting a standard block.
+        var shapes = needX > 0 && needZ > 0
+                ? planning.fittingSpans(new citysim.PlanningGrid.Cell(0, 0), needX, needZ, 0)
+                : List.<citysim.PlanningGrid.Span>of();
+        if (shapes.isEmpty()) shapes = List.of(new citysim.PlanningGrid.Span(0, 0, 1, 1));
+        var shape = shapes.get(0);
+        for (var cell : ordered) {
+            if (!freeFor(city, planning, known, cell, shape)) continue;
+            result.add(new GridIntent(cell[0], cell[1], shape.cellsX(), shape.cellsZ(), y));
+        }
         return result;
+    }
+
+    /**
+     * Whether an aggregated span starting at the given cell covers only land no block holds yet.
+     * An aggregated block must never be proposed over committed development.
+     */
+    private boolean freeFor(CityData city, citysim.PlanningGrid planning, Set<String> known, int[] cell,
+                            citysim.PlanningGrid.Span shape) {
+        for (int dj = 0; dj < shape.cellsZ(); dj++) {
+            for (int di = 0; di < shape.cellsX(); di++) {
+                String key = (cell[0] + di) + "," + (cell[1] + dj);
+                if (known.contains(key)) return false;
+                if (di > 0 || dj > 0) {
+                    // Only the first cell may touch existing blocks; an aggregated span grows outward
+                    // into land that must still be free of committed blocks.
+                    var probe = new citysim.PlanningGrid.Span(cell[0] + di, cell[1] + dj, 1, 1);
+                    var rect = planning.geometry(probe, 0).interior();
+                    if (!localBlocks(city.id, rect).isEmpty()) return false;
+                }
+            }
+        }
+        return true;
     }
 
     private List<RoadGrowth.Patch> resolve(Intent intent, Ground ground, CityData city, RoadGrid.Trait trait,
