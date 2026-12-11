@@ -302,7 +302,10 @@ final class OfflineWorld implements WarSimulation.World {
         if(!action.equals("demolish"))return town.sim.city.requestBuilding(kind,action.equals("upgrade")?buildingId:-1);
         var building=town.sim.city.buildings.stream().filter(b->b.id==buildingId&&b.state!=BuildingEntry.State.RUIN).findFirst().orElse(null);
         if(building==null)return false;building.state=BuildingEntry.State.RUIN;town.sim.city.economy.resize(town.sim.city,buildingId);town.buildings.remove(buildingId);
-        if(town.sim.city.activeProject!=null&&town.sim.city.activeProject.targetId==buildingId)town.sim.city.activeProject=null;
+        var ledger = town.sim.city;
+        if (ledger.activeProject != null && ledger.activeProject.targetId == buildingId) ledger.activeProject = null;
+        if (ledger.deferredProject != null && ledger.deferredProject.targetId == buildingId) ledger.deferredProject = null;
+        ledger.additionalProjects.removeIf(project -> project.targetId == buildingId);
         return true;
     }
 
@@ -508,26 +511,56 @@ final class OfflineWorld implements WarSimulation.World {
 
     private void prepareSite(Town town) {
         var ledger = town.sim.city;
-        var project = ledger.activeProject;
-        if (project == null || project.paused || project.targetId >= 0 || !DevelopmentPolicy.ordinary(project.kind)
-                || town.preparedPlots.containsKey(project.reservedBuildingId)) return;
-        project.reservedBuildingId = -1;
-        var plot = nextPlot(town, project.kind);
-        if (plot != null) {
-            project.reservedBuildingId = ledger.nextBuildingId++;
-            town.preparedPlots.put(project.reservedBuildingId, plot);
+        citysim.PlannerCycle.prepareConstruction(ledger);
+        var blocked = java.util.EnumSet.noneOf(BuildingKind.class);
+        for (var project : ledger.constructionProjects()) {
+            if (project.paused || project.targetId >= 0 || !DevelopmentPolicy.ordinary(project.kind)
+                    || blocked.contains(project.kind)) continue;
+            if (project.constructionUnits.isEmpty()) {
+                if (!town.preparedPlots.containsKey(project.reservedBuildingId)) {
+                    Long plot = nextPlot(town, project.kind);
+                    if (plot == null) blocked.add(project.kind);
+                    else {
+                        project.reservedBuildingId = ledger.nextBuildingId++;
+                        town.preparedPlots.put(project.reservedBuildingId, plot);
+                    }
+                }
+                continue;
+            }
+            for (var unit : project.constructionUnits) {
+                if (town.preparedPlots.containsKey(unit.reservedBuildingId)) continue;
+                unit.reservedBuildingId = -1;
+                Long plot = nextPlot(town, project.kind);
+                if (plot == null) {
+                    blocked.add(project.kind);
+                    break;
+                }
+                unit.reservedBuildingId = ledger.nextBuildingId++;
+                town.preparedPlots.put(unit.reservedBuildingId, plot);
+            }
         }
     }
 
     private void publishSites(Town town) {
         var ledger = town.sim.city;
+        if (town.preparedPlots.isEmpty()) return;
+        var outstanding = new HashSet<Integer>();
+        for (var project : ledger.constructionProjects()) {
+            if (project.constructionUnits.isEmpty() && project.reservedBuildingId >= 0) outstanding.add(project.reservedBuildingId);
+            for (var unit : project.constructionUnits) {
+                if (unit.reservedBuildingId >= 0) outstanding.add(unit.reservedBuildingId);
+            }
+        }
+        if (outstanding.containsAll(town.preparedPlots.keySet())) return;
+        var completed = new HashMap<Integer, BuildingEntry>();
+        for (var building : ledger.buildings) {
+            if (town.preparedPlots.containsKey(building.id)) completed.put(building.id, building);
+        }
         for (var iterator = town.preparedPlots.entrySet().iterator(); iterator.hasNext();) {
             var prepared = iterator.next();
-            int id = prepared.getKey();
-            if (ledger.activeProject != null && ledger.activeProject.reservedBuildingId == id
-                    || ledger.deferredProject != null && ledger.deferredProject.reservedBuildingId == id) continue;
-            var row = ledger.buildings.stream().filter(b -> b.id == id).findFirst();
-            if (row.isPresent()) publish(town, row.get(), prepared.getValue());
+            if (outstanding.contains(prepared.getKey())) continue;
+            var row = completed.get(prepared.getKey());
+            if (row != null) publish(town, row, prepared.getValue());
             else town.lots.add(prepared.getValue());
             iterator.remove();
         }

@@ -34,8 +34,10 @@ public final class CitySimTicker {
     private static void onEndServerTick(MinecraftServer server) {
         CityData data = CityData.get(server);
         CityClock clock = data.clock();
+        clock.sampleWallTime();
         boolean due = clock.decisionDue();
         boolean running = clock.running();
+        boolean simulating = running || due;
         data.markDirty();
         var registry=com.livingcity.data.CityRegistry.get(server);
         var world = server.getOverworld();
@@ -61,7 +63,7 @@ public final class CitySimTicker {
             city.warehouse.tick(server.getOverworld(),city);
         }
         registry.construction().tick(world, registry, running && writes, budget);
-        if (running) {
+        if (simulating) {
             // Discovery has no world writes or chunk tickets. It must keep working even
             // when every funded order is waiting for its first timber and stone.
             var city = cities.get(work.nextResource(cities.size()));
@@ -69,7 +71,9 @@ public final class CitySimTicker {
             city.land.tickVirtual(server.getOverworld(), city);
         }
         if (budget) {
-            if (running && server.getTicks() % 20 == 0) registry.roadNetwork().tick(world);
+            if (simulating && (clock.speed() >= 100 || clock.speed() == 0 || server.getTicks() % 20 == 0)) {
+                registry.roadNetwork().tick(world);
+            }
             long deadline = com.livingcity.web.CityMapTerrain.workDeadline(server, 4);
             int remaining = registry.rules().construction() * 4;
             if (running && writes) {
@@ -99,13 +103,18 @@ public final class CitySimTicker {
         if (server.getTicks() % 10 == 0 && server.getTickTime() < registry.rules().map().guardMs()) {
             registry.trade().syncShips(server.getOverworld(), registry.worldCycle());
         }
-        long plotDeadline = budget ? System.nanoTime() + 1_000_000 : 0;
+        long now = System.nanoTime();
+        long cycleAllowance = Math.max(2_000_000L, (long) (Math.min(8,
+                (registry.rules().map().guardMs() - server.getTickTime()) / 4.0) * 1_000_000));
+        long cycleDeadline = now + cycleAllowance;
+        long plotDeadline = budget ? Math.min(cycleDeadline, now + 1_000_000) : 0;
         due = due && delivery.prepare(cities, world.getTime(), plotDeadline, world.getWorldBorder()::contains);
-        if (running && budget) {
+        if (simulating && budget) {
             var city = cities.get(work.nextBackfill(cities.size()));
             delivery.backfill(city, world.getTime(), System.nanoTime() + 1_000_000, world.getWorldBorder()::contains);
         }
-        if (due) {
+        boolean committed = false;
+        while (due) {
             long started = System.nanoTime();
             registry.advanceWorldCycle();
             registry.trade().advance(world, registry);
@@ -116,12 +125,17 @@ public final class CitySimTicker {
             registry.stepCampaign(world);
             registry.nations().advance(world, registry, server.getTickTime() < registry.rules().map().guardMs());
             clock.finishDecision();
-            clock.recordCycleCost(System.nanoTime() - started);
+            clock.recordCycleCost(System.nanoTime() - started, cycleAllowance);
+            committed = true;
+            if (!budget || clock.speed() != 0 || clock.stepsRemaining() == 0
+                    || System.nanoTime() >= cycleDeadline) break;
+            due = clock.decisionDue()
+                    && delivery.prepare(cities, world.getTime(), cycleDeadline, world.getWorldBorder()::contains);
         }
         // 高速下每秒投影一次最新实体状态；常速与低倍速仍在原周期边界同步。
         int cap = registry.rules().entities();
         boolean second = server.getTicks() % 20 == 0;
-        boolean regular = clock.speed() == 1000 ? second : due;
+        boolean regular = clock.speed() == 1000 ? second : committed;
         boolean trim = second && registry.cities().stream().mapToInt(CityData::citizenEntityCount).sum() > cap;
         if (regular || trim) {
             for (var city : registry.cities()) MaterializationManager.sync(server, city, cap, regular && running);

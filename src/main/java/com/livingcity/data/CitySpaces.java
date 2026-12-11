@@ -165,6 +165,16 @@ public final class CitySpaces {
         project(new Claim(key(city, cell, "territory"), Role.TERRITORY, rect(CityPlot.wholeChunk(cell))));
     }
 
+    /**
+     * Drops a projected territory claim again.
+     *
+     * <p>Used when a committed development transaction is rolled back: the acquired chunk must
+     * leave the spatial index exactly as it entered it.
+     */
+    void releaseTerritory(CityData city, long cell) {
+        releaseProjection(key(city, cell, "territory"));
+    }
+
     boolean hallAvailable(CityData city, BlockPos pos) {
         return index.check(hallClaim(city == null ? 0 : city.id, pos)).available();
     }

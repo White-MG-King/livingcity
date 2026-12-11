@@ -59,13 +59,17 @@ public final class CityDevelopment {
     private final Map<Integer, Long> retry = new LinkedHashMap<>();
     private final TreeMap<Long, Set<Integer>> postponed = new TreeMap<>();
     private int scan, blockCursor, demandCursor, blockedAttempts;
-    private long usedArea;
-    private long nextScan = Long.MIN_VALUE, nextProjectSearch, nextBackfill;
+    private long usedArea, searchProgress;
+    private long nextScan = Long.MIN_VALUE, nextBackfill;
+    private final Map<BuildingKind, Long> nextProjectSearch = new EnumMap<>(BuildingKind.class);
+    private final Map<CityLedger.Project, Integer> plotUnitCursor = new java.util.IdentityHashMap<>();
+    private long plotCycle = Long.MIN_VALUE;
     private SiteSearch projectSearch, legacySearch;
     private CityLedger.Project searchingProject;
     private DevelopmentPolicy policy = DevelopmentPolicy.STANDARD;
     private String reason = "等待空间需求";
     private String projectReason;
+    private Demand lastDemand = new Demand(0, 0, 0, 0);
 
     DevelopmentPolicy policy() { return policy; }
     void policy(DevelopmentPolicy value) { policy = value; }
@@ -99,14 +103,22 @@ public final class CityDevelopment {
                 } else removeDemand(row.id);
             }
         }
-        return snapshotDemand();
-    }
-
-    Demand snapshotDemand() {
-        int frontage = 0, depth = 0, largest = 0;
+        var byKind = new EnumMap<>(pendingByKind);
+        for (var project : city.harness().city.constructionProjects()) {
+            if (project.paused || project.targetId >= 0 || !DevelopmentPolicy.ordinary(project.kind)) continue;
+            int remaining = project.constructionUnits.isEmpty() ? 1 : project.constructionUnits.size();
+            if (project.constructionUnits.isEmpty()) {
+                if (prepared(project.reservedBuildingId)) remaining = 0;
+            } else {
+                for (var unit : project.constructionUnits) if (prepared(unit.reservedBuildingId)) remaining--;
+            }
+            if (remaining > 0) byKind.merge(project.kind, remaining, Integer::sum);
+        }
+        int buildings = 0, frontage = 0, depth = 0, largest = 0;
         long area = 0;
-        for (var demand : pendingByKind.entrySet()) {
+        for (var demand : byKind.entrySet()) {
             if (demand.getValue() == 0) continue;
+            buildings += demand.getValue();
             var definition = BuildingDefinitions.get(demand.getKey());
             int footprint = (definition.width() + 1) * (definition.depth() + 1);
             area += (long) footprint * demand.getValue();
@@ -116,8 +128,11 @@ public final class CityDevelopment {
                 depth = Math.max(definition.width(), definition.depth()) + 1;
             }
         }
-        return new Demand(backlog.size(), area, frontage, depth);
+        lastDemand = new Demand(buildings, area, frontage, depth);
+        return lastDemand;
     }
+
+    Demand snapshotDemand() { return lastDemand; }
 
     private void removeDemand(int id) {
         var row = backlog.remove(id);
@@ -130,33 +145,64 @@ public final class CityDevelopment {
                 && !sites.containsKey(entry.id);
     }
 
-    /** Prepare the next unit without spending labour/materials or publishing a building. */
-    Preparation prepareProject(CityData city, long tick, long deadline, Predicate<BlockPos> inside) {
+    private record PlotRequest(CityLedger.Project project, CityLedger.ConstructionUnit unit) {
+        void reserve(int id) {
+            if (unit == null) project.reservedBuildingId = id;
+            else unit.reservedBuildingId = id;
+        }
+    }
+
+    private PlotRequest plotRequest(CityData city, long tick) {
+        if (!city.isFounded() || city.land.hallMissing) return null;
         var ledger = city.harness().city;
-        var project = ledger.activeProject;
-        if (!city.isFounded() || city.land.hallMissing || project == null || project.paused
-                || project.targetId >= 0 || !DevelopmentPolicy.ordinary(project.kind)) return Preparation.NOT_REQUIRED;
-        if (prepared(project.reservedBuildingId)) return Preparation.SUCCEEDED;
-        project.reservedBuildingId = -1;
+        if (ledger.cycleCount != plotCycle) {
+            plotCycle = ledger.cycleCount;
+            plotUnitCursor.clear();
+        }
+        for (var project : ledger.constructionProjects()) {
+            if (project.paused || project.targetId >= 0 || !DevelopmentPolicy.ordinary(project.kind)
+                    || tick < nextProjectSearch.getOrDefault(project.kind, Long.MIN_VALUE)) continue;
+            if (project.constructionUnits.isEmpty()) {
+                if (!prepared(project.reservedBuildingId)) return new PlotRequest(project, null);
+            } else {
+                int cursor = plotUnitCursor.getOrDefault(project, 0);
+                while (cursor < project.constructionUnits.size()
+                        && prepared(project.constructionUnits.get(cursor).reservedBuildingId)) cursor++;
+                plotUnitCursor.put(project, cursor);
+                if (cursor < project.constructionUnits.size()) return new PlotRequest(project, project.constructionUnits.get(cursor));
+            }
+        }
+        return null;
+    }
+
+    boolean needsPlot(CityData city, long tick) { return plotRequest(city, tick) != null; }
+    long searchProgress() { return searchProgress; }
+
+    /** Reserve one unit per visit so multiple cities can share the same server tick budget. */
+    Preparation prepareProject(CityData city, long tick, long deadline, Predicate<BlockPos> inside) {
+        var request = plotRequest(city, tick);
+        if (request == null) return Preparation.NOT_REQUIRED;
+        var project = request.project();
+        var ledger = city.harness().city;
+        request.reserve(-1);
         if (searchingProject != project) {
             searchingProject = project;
             projectSearch = null;
-            nextProjectSearch = tick;
         }
-        if (tick < nextProjectSearch) return Preparation.BLOCKED;
         if (projectSearch == null) projectSearch = new SiteSearch(city, ledger.nextBuildingId, project.kind, blockCursor++);
-        // The ID is allocated at reservation time. A sensor may add existing buildings between slices.
+        // A sensor can add existing buildings between slices. Use the ID current at reservation.
         int id = ledger.nextBuildingId;
         var site = search(city, projectSearch, id, tick, deadline, inside, PREPARED);
         projectReason = reason;
         if (site == null && !projectSearch.exhausted()) return Preparation.IN_PROGRESS;
         projectSearch = null;
         if (site == null) {
-            nextProjectSearch = tick + 20;
-            return Preparation.BLOCKED;
+            nextProjectSearch.put(project.kind, tick + 20);
+            return needsPlot(city, tick) ? Preparation.IN_PROGRESS : Preparation.BLOCKED;
         }
         ledger.nextBuildingId++;
-        project.reservedBuildingId = id;
+        request.reserve(id);
+        city.markDirty();
         return Preparation.SUCCEEDED;
     }
 
@@ -197,18 +243,27 @@ public final class CityDevelopment {
     /** Complete the space side of the same server-thread commit which added the ledger row. */
     void afterCycle(CityData city) {
         var ledger = city.harness().city;
+        if (prepared.isEmpty()) return;
+        var outstanding = new java.util.HashSet<Integer>();
+        for (var project : ledger.constructionProjects()) {
+            if (project.constructionUnits.isEmpty() && project.reservedBuildingId >= 0) outstanding.add(project.reservedBuildingId);
+            for (var unit : project.constructionUnits) {
+                if (unit.reservedBuildingId >= 0) outstanding.add(unit.reservedBuildingId);
+            }
+        }
+        if (outstanding.containsAll(prepared)) return;
+        var completed = new java.util.HashSet<Integer>();
+        for (var row : ledger.buildings) {
+            if (row.state != BuildingEntry.State.RUIN && prepared.contains(row.id)) completed.add(row.id);
+        }
         for (int id : List.copyOf(prepared)) {
-            if (ownsReservation(ledger.activeProject, id) || ownsReservation(ledger.deferredProject, id)) continue;
+            if (outstanding.contains(id)) continue;
             var site = sites.get(id);
-            if (ledger.buildings.stream().anyMatch(b -> b.id == id && b.state != BuildingEntry.State.RUIN)) {
+            if (completed.contains(id)) {
                 update(site, LOGICAL_DELIVERED, 0, 0, "逻辑已交付 · 等待实体同步");
                 city.markDirty();
             } else city.land.releaseDevelopment(city, site);
         }
-    }
-
-    private static boolean ownsReservation(CityLedger.Project project, int id) {
-        return project != null && project.reservedBuildingId == id;
     }
 
     void deferProject() {
@@ -239,6 +294,7 @@ public final class CityDevelopment {
                         Predicate<BlockPos> inside, String state) {
         var grid = city.registry.gridPlanning();
         for (int checked = 0; checked < MAX_SITE_TRIALS && !work.exhausted() && System.nanoTime() < deadline; checked++) {
+            searchProgress++;
             var block = work.blocks.get(work.blockIndex);
             // The old topology may be edited while the search is yielded. Never commit a stale face.
             if (work.streets == null) work.streets = grid.frontage(block);

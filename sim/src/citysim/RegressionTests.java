@@ -44,6 +44,7 @@ public class RegressionTests {
         RoadNetworkRegression.run();
         RoadFacesTest.main(new String[0]);
         RoadGridTest.run();
+        ConstructionScaleTest.run();
         PlanningGridTest.run();
         RedevelopmentTest.run();
         RoadPavingTest.run();

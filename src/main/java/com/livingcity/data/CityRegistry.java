@@ -227,45 +227,57 @@ public final class CityRegistry extends PersistentState {
     }
 
     /**
-     * Atomically acquires every requested chunk for committed development, or acquires none.
+     * The validated outcome of one land acquisition: the chunks that may be published, or the
+     * reason the request must be refused.
+     */
+    record DevelopmentLand(List<Long> cells, String refusal) {}
+
+    /**
+     * Validates a contiguous land acquisition without publishing it.
      *
      * <p>Committed roads and blocks must lie entirely inside the owning city's territory. A
      * planning candidate may extend past the border, but it may only be committed once the land
-     * has been legally obtained here. The request is rejected as a whole when any chunk belongs to
+     * has been legally obtained. The request is rejected as a whole when any chunk belongs to
      * another city, lies in a national reserve, is not reachable from existing territory, or would
-     * exceed the territory limit. A rejection leaves the territory and the simulation untouched, so
-     * a blocked development never freezes the city.
+     * exceed the territory limit.
      *
-     * @return {@code null} on success, otherwise a human-readable reason for the refusal
+     * <p>Nothing is published here: the caller decides when to commit. That keeps the acquisition
+     * a single transaction, so a later failure can still be rolled back completely.
+     *
+     * @return the chunks in a safe commit order, or a refusal reason
      */
-    String acquireForDevelopment(CityData city, java.util.Collection<Long> requested) {
+    DevelopmentLand planDevelopment(CityData city, java.util.Collection<Long> requested) {
         var wanted = new LinkedHashSet<Long>();
         for (long key : requested) {
             var current = owners.get(key);
             if (current == city) continue;
-            if (current != null) return "候选范围进入其他城市领地";
-            if (nations.reserves(key)) return "候选范围进入国家保留区";
+            if (current != null) return new DevelopmentLand(List.of(), "候选范围进入其他城市领地");
+            if (nations.reserves(key)) return new DevelopmentLand(List.of(), "候选范围进入国家保留区");
             wanted.add(key);
         }
-        if (wanted.isEmpty()) return null;
+        if (wanted.isEmpty()) return new DevelopmentLand(List.of(), null);
         if (!rules.unlimited() && city.land.chunks.size() + wanted.size() > rules.territory()) {
-            return "领地已达上限（" + city.land.chunks.size() + "+" + wanted.size()
-                    + " > " + rules.territory() + "）";
+            return new DevelopmentLand(List.of(), "领地已达上限（" + city.land.chunks.size() + "+" + wanted.size()
+                    + " > " + rules.territory() + "）");
         }
         // Only chunks that join the existing territory may be added, so the city never gains an
-        // exclave. The whole set is validated before a single cell is published.
-        var connected = new LinkedHashSet<Long>();
-        var pending = new LinkedHashSet<>(wanted);
-        while (!pending.isEmpty()) {
-            final var current = connected;
-            var next = pending.stream().filter(key -> CityFrontier.adjoining(city.land.chunks, key) > 0
-                    || CityFrontier.adjoining(current, key) > 0).findFirst();
-            if (next.isEmpty()) return "候选范围与现有领地不连通";
-            connected.add(next.get());
-            pending.remove(next.get());
+        // exclave. The breadth-first walk publishes the whole route, so the returned order lets the
+        // caller add the cells without ever holding a disconnected piece.
+        var ordered = new java.util.ArrayList<Long>();
+        var frontier = new java.util.ArrayDeque<Long>();
+        for (long key : wanted) {
+            if (CityFrontier.adjoining(city.land.chunks, key) > 0) frontier.add(key);
         }
-        for (long key : connected) addCell(city, key);
-        return null;
+        while (!frontier.isEmpty()) {
+            long key = frontier.remove();
+            if (!wanted.remove(key)) continue;
+            ordered.add(key);
+            for (long neighbor : neighbors(key)) {
+                if (wanted.contains(neighbor)) frontier.add(neighbor);
+            }
+        }
+        if (!wanted.isEmpty()) return new DevelopmentLand(List.of(), "候选范围与现有领地不连通");
+        return new DevelopmentLand(List.copyOf(ordered), null);
     }
 
     OptionalLong tryTimedExpansion(CityData city, LongPredicate landEligible) {
@@ -327,6 +339,36 @@ public final class CityRegistry extends PersistentState {
     /** Server-thread publication of the small, prevalidated chunk set owned by a logical site. */
     void addDevelopmentCells(CityData city, List<Long> cells) {
         for (long key : cells) addCell(city, key);
+    }
+
+    /**
+     * Undoes a published development acquisition.
+     *
+     * <p>A committed development is one transaction: when a later step fails, the chunks that
+     * were acquired for it must be released again, together with their spatial projection. Only
+     * chunks this city actually gained are removed, so a rollback never takes land away from
+     * another owner or from the city's older holdings.
+     *
+     */
+    void releaseDevelopmentCells(CityData city, List<Long> cells) {
+        for (long key : cells) {
+            if (owners.get(key) != city) continue;
+            owners.remove(key, city);
+            if (!city.land.chunks.remove(key)) continue;
+            city.land.discardSurvey(key);
+            spaces.releaseTerritory(city, key);
+            landRevision++;
+        }
+        for (long key : cells) {
+            if (CityFrontier.adjoining(city.land.chunks, key) > 0) city.land.perimeter.add(key);
+            else city.land.perimeter.remove(key);
+            for (long adjacent : neighbors(key)) {
+                if (!city.land.chunks.contains(adjacent) && CityFrontier.adjoining(city.land.chunks, adjacent) == 0) {
+                    city.land.perimeter.remove(adjacent);
+                }
+            }
+        }
+        if (!cells.isEmpty()) markDirty();
     }
 
     private void addCell(CityData city,long k) {
@@ -458,6 +500,7 @@ public final class CityRegistry extends PersistentState {
         registry.roadNetwork.read(nbt.getCompound("roadNetwork"));
         registry.gridPlanning.restore(CityGridSave.read(nbt.getCompound("gridPlanning")));
         registry.roadWorks.read(nbt.getCompound("roadWorks"));
+        for (var city : registry.cities()) registry.roadWorks.settle(city);
         return registry;
     }
 }

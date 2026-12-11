@@ -33,8 +33,8 @@ import java.util.Random;
  */
 public final class CityLedgerCodec {
 
-    /** v6 增加道路工程订单；v3 增加木石库存与产业进度，v2 增加让位工程。 */
-    public static final int SCHEMA_VERSION = 6;
+    /** v7 保存并行工程与单栋预约；v6 增加道路工程订单。 */
+    public static final int SCHEMA_VERSION = 7;
     private static final com.google.gson.Gson JSON = new com.google.gson.Gson();
 
     private static final String KEY = "ledger";
@@ -85,6 +85,11 @@ public final class CityLedgerCodec {
 
         if (city.activeProject != null) n.put("activeProject", writeProject(city.activeProject));
         if (city.deferredProject != null) n.put("deferredProject", writeProject(city.deferredProject));
+        if (!city.additionalProjects.isEmpty()) {
+            NbtList projects = new NbtList();
+            for (var project : city.additionalProjects) projects.add(writeProject(project));
+            n.put("additionalProjects", projects);
+        }
         if (city.hardEvent != null) n.put("hardEvent", writeHardEvent(city.hardEvent));
         if (!city.roadOrders.isEmpty()) {
             NbtList roads = new NbtList();
@@ -153,13 +158,18 @@ public final class CityLedgerCodec {
                 ? readProject(n.getCompound("activeProject")) : null;
         city.deferredProject = n.contains("deferredProject", NbtElement.COMPOUND_TYPE)
                 ? readProject(n.getCompound("deferredProject")) : null;
+        city.additionalProjects.clear();
+        for (var entry : n.getList("additionalProjects", NbtElement.COMPOUND_TYPE)) {
+            var project = readProject((NbtCompound) entry);
+            if (project != null) city.additionalProjects.add(project);
+        }
         city.hardEvent = n.contains("hardEvent", NbtElement.COMPOUND_TYPE)
                 ? readHardEvent(n.getCompound("hardEvent")) : null;
 
-        city.roadOrders.clear();
+        city.clearRoadOrders();
         for (NbtElement e : n.getList("roadOrders", NbtElement.COMPOUND_TYPE)) {
             var order = readRoadOrder((NbtCompound) e);
-            if (order != null) city.roadOrders.put(order.id, order);
+            if (order != null) city.restoreRoadOrder(order);
         }
 
         // 编年史：只保留最近 200 条（任务单契约）
@@ -201,8 +211,8 @@ public final class CityLedgerCodec {
             // v1 无让位工程，其余字段（含随机流）格式完全相同。
             n.remove("deferredProject");
             n.putInt("schemaVersion", SCHEMA_VERSION);
-        } else if (from == 2 || from == 3 || from == 4 || from == 5) {
-            n.putInt("schemaVersion", SCHEMA_VERSION); // Absent warehouse and road order fields read as zero.
+        } else if (from >= 2 && from <= 6) {
+            n.putInt("schemaVersion", SCHEMA_VERSION); // Legacy progress stays in the original project fields.
         } else if (from < SCHEMA_VERSION) {
             throw new IllegalStateException("缺少账本 schema 迁移函数: v" + from + " -> v" + SCHEMA_VERSION);
         }
@@ -259,6 +269,16 @@ public final class CityLedgerCodec {
         n.putInt("delivered", p.delivered);
         n.putInt("targetId",p.targetId);n.putInt("targetLevel",p.targetLevel);
         if (p.reservedBuildingId >= 0) n.putInt("reservedBuildingId", p.reservedBuildingId);
+        if (!p.constructionUnits.isEmpty()) {
+            NbtList units = new NbtList();
+            for (var unit : p.constructionUnits) {
+                var item = new NbtCompound();
+                item.putInt("reservedBuildingId", unit.reservedBuildingId);
+                item.putDouble("paidHours", unit.paidHours);
+                units.add(item);
+            }
+            n.put("constructionUnits", units);
+        }
         n.putInt("starvedCycles", p.starvedCycles);
         n.putBoolean("paused", p.paused);
         n.putBoolean("atCheckpoint", p.atCheckpoint);
@@ -278,6 +298,13 @@ public final class CityLedgerCodec {
         p.targetId=n.contains("targetId")?n.getInt("targetId"):-1;p.targetLevel=Math.max(1,n.getInt("targetLevel"));
         if (n.contains("reservedBuildingId", NbtElement.INT_TYPE))
             p.reservedBuildingId = n.getInt("reservedBuildingId");
+        for (var entry : n.getList("constructionUnits", NbtElement.COMPOUND_TYPE)) {
+            var item = (NbtCompound) entry;
+            var unit = new CityLedger.ConstructionUnit();
+            unit.reservedBuildingId = item.getInt("reservedBuildingId");
+            unit.paidHours = item.getDouble("paidHours");
+            p.constructionUnits.add(unit);
+        }
         p.starvedCycles = n.getInt("starvedCycles");
         p.paused = n.getBoolean("paused");
         p.atCheckpoint = n.getBoolean("atCheckpoint");

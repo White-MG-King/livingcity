@@ -60,7 +60,9 @@ public final class CityCommand {
 							.executes(ctx -> speed(ctx.getSource(), null))
 							.then(CommandManager.argument("value", IntegerArgumentType.integer(0, 1000))
 									.executes(ctx -> speed(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "value")))))
-					.then(CommandManager.literal("step").executes(ctx -> step(ctx.getSource())))
+					.then(CommandManager.literal("step").executes(ctx -> step(ctx.getSource(), 1))
+							.then(CommandManager.argument("count", IntegerArgumentType.integer(1, com.livingcity.sensor.CityClock.MAX_MANUAL_STEPS))
+									.executes(ctx -> step(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "count")))))
 					.then(CommandManager.literal("status").executes(ctx -> status(ctx.getSource())))
 					.then(CommandManager.literal("citizens").executes(ctx -> citizens(ctx.getSource())))
 					.then(CommandManager.literal("raw").executes(ctx -> raw(ctx.getSource())))
@@ -102,9 +104,16 @@ public final class CityCommand {
 							.then(CommandManager.argument("count", IntegerArgumentType.integer(1, 200))
 									.executes(ctx -> chronicle(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "count")))))
 					.then(CommandManager.literal("debug")
+							.then(CommandManager.literal("construction")
+									.then(CommandManager.argument("paused", com.mojang.brigadier.arguments.BoolArgumentType.bool())
+											.executes(ctx -> debugConstruction(ctx.getSource(),
+														com.mojang.brigadier.arguments.BoolArgumentType.getBool(ctx, "paused")))))
+							.then(CommandManager.literal("throughput")
+									.then(CommandManager.argument("cityId", IntegerArgumentType.integer(1))
+											.executes(ctx -> debugThroughput(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "cityId")))))
 							.then(CommandManager.literal("materials")
-									.then(CommandManager.argument("wood", IntegerArgumentType.integer(0, CityLedger.STOCK_LIMIT))
-											.then(CommandManager.argument("stone", IntegerArgumentType.integer(0, CityLedger.STOCK_LIMIT))
+									.then(CommandManager.argument("wood", IntegerArgumentType.integer(0, 1_000_000))
+											.then(CommandManager.argument("stone", IntegerArgumentType.integer(0, 1_000_000))
 													.executes(ctx -> debugMaterials(ctx.getSource(), IntegerArgumentType.getInteger(ctx, "wood"),
 															IntegerArgumentType.getInteger(ctx, "stone"))))))
 							.then(CommandManager.literal("population")
@@ -112,7 +121,7 @@ public final class CityCommand {
 											.executes(ctx -> debugPopulation(ctx.getSource(),
 													IntegerArgumentType.getInteger(ctx, "value")))))
 							.then(CommandManager.literal("food")
-									.then(CommandManager.argument("points", IntegerArgumentType.integer(0, 1000000))
+									.then(CommandManager.argument("points", IntegerArgumentType.integer(0, 100_000_000))
 											.executes(ctx -> debugFood(ctx.getSource(),
 													IntegerArgumentType.getInteger(ctx, "points")))))
 							.then(CommandManager.literal("planning")
@@ -150,12 +159,13 @@ public final class CityCommand {
 		return 1;
 	}
 
-	private static int step(ServerCommandSource source) {
-		if (!CityData.get(source.getServer()).clock().requestStep()) {
+	private static int step(ServerCommandSource source, int count) {
+		if (!CityData.get(source.getServer()).clock().requestSteps(count)) {
 			source.sendError(Text.translatable("message.livingcity.step_requires_pause"));
 			return 0;
 		}
-		source.sendFeedback(() -> Text.translatable("message.livingcity.step_queued"), false);
+		source.sendFeedback(() -> count == 1 ? Text.translatable("message.livingcity.step_queued")
+				: Text.literal("[调试] 已排定 " + count + " 个完整逻辑回合"), false);
 		return 1;
 	}
 
@@ -356,7 +366,23 @@ public final class CityCommand {
 	private static int debugMaterials(ServerCommandSource source, int wood, int stone) {
 		CityData data = local(source);
 		var ledger = data.harness().city;
-		if(ledger.economy.enabled){ledger.economy.stock.take(ledger.economy.plankTypes(),(int)ledger.economy.planks());ledger.economy.stock.take(citysim.CityEconomy.STONE,(int)ledger.economy.stone());ledger.addTimber(wood);ledger.addStone(stone);}else {ledger.timber=wood;ledger.stone=stone;}
+		if (ledger.economy.enabled) {
+			var inventory = ledger.economy.stock;
+			var previous = inventory.save();
+			inventory.take(ledger.economy.plankTypes(), (int) ledger.economy.planks());
+			inventory.take(citysim.CityEconomy.STONE, (int) ledger.economy.stone());
+			var contents = new java.util.ArrayList<>(citysim.Stockpile.stacks("minecraft:oak_planks", wood, 64));
+			contents.addAll(citysim.Stockpile.stacks(citysim.CityEconomy.STONE, stone, 64));
+			if (!inventory.add(contents)) {
+				inventory.restore(previous);
+				source.sendError(Text.literal("[调试] 仓库没有足够格数，库存未修改"));
+				return 0;
+			}
+			ledger.economy.refresh(ledger);
+		} else {
+			ledger.timber = wood;
+			ledger.stone = stone;
+		}
 		data.markDirty();
 		source.sendFeedback(() -> Text.translatable("message.livingcity.nation.debug_materials", wood, stone), false);
 		return 1;
@@ -438,6 +464,43 @@ public final class CityCommand {
 		data.markDirty();
 		source.sendFeedback(() -> Text.literal("[我的世界盒子][调试] 存粮=" + points + " 点"), false);
 		return points;
+	}
+
+	private static int debugConstruction(ServerCommandSource source, boolean paused) {
+		var registry = CityRegistry.get(source.getServer());
+		registry.rules().pauseConstruction(paused);
+		registry.markDirty();
+		source.sendFeedback(() -> Text.literal("[调试] 实体方块写入 " + (paused ? "暂停" : "启用")), false);
+		return 1;
+	}
+
+	private static int debugThroughput(ServerCommandSource source, int cityId) {
+		var registry = CityRegistry.get(source.getServer());
+		var city = registry.byId(cityId);
+		if (city == null || !city.isFounded()) {
+			source.sendError(Text.literal("[调试] 找不到城市 #" + cityId));
+			return 0;
+		}
+		var clock = CityData.get(source.getServer()).clock();
+		var ledger = city.harness().city;
+		var plan = registry.gridPlanning().status(cityId);
+		var runtime = Runtime.getRuntime();
+		long heapMiB = (runtime.totalMemory() - runtime.freeMemory()) >> 20;
+		String line = String.format(java.util.Locale.ROOT,
+				"[调试] 城市 #%d 世界回合=%d 城市回合=%d 请求=%dx 实际=%.2fx 回合/秒=%.3f 上回合=%.3fms 待推进=%d JVM堆=%dMiB",
+				cityId, registry.worldCycle(), ledger.cycleCount, clock.speed(), clock.effectiveSpeed(),
+				clock.cyclesPerSecond(), clock.lastCycleMillis(), clock.stepsRemaining(), heapMiB);
+		source.sendFeedback(() -> Text.literal(line), false);
+		source.sendFeedback(() -> Text.literal(String.format(java.util.Locale.ROOT,
+				"[调试] 本回合可投资=%.1f 房建=%.1f 道路=%.1f · 累计工时 总量=%.1f 建设=%.1f 农产含余量=%.1f 运营=%.1f 闲置=%.1f",
+				ledger.lastConstructionCapacity, ledger.lastBuildingHours, ledger.lastRoadHours, ledger.totalLaborProduced,
+				ledger.totalBuildHours, ledger.totalFarmHours, ledger.totalOpsHours, ledger.totalIdleHours)), false);
+		source.sendFeedback(() -> Text.literal(String.format(java.util.Locale.ROOT,
+				"[调试] 人口=%d 床=%d 住宅=%d 工程=%d 道路=%d 街区=%d 领地=%d 粮=%.0f 木=%.0f 石=%.0f · %s",
+				ledger.population, ledger.totalBeds(), ledger.countActive(BuildingKind.HOUSE),
+				ledger.constructionProjects().size(), plan.roads(), plan.blocks(), city.land.chunkCount(),
+				ledger.foodPoints, ledger.timber, ledger.stone, registry.deliveryCycle().status(city))), false);
+		return 1;
 	}
 
 	private static int debugPlanning(ServerCommandSource source, int cityId) {

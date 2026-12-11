@@ -1,85 +1,32 @@
-# LivingCity — Project Instructions
+# Repository Guidelines
 
-## Purpose
+## Project Structure
 
-LivingCity simulates a persistent civilization with history, stories, and a future inside Minecraft.
+LivingCity targets Minecraft 1.20.1 with Fabric and Java 17. Check `gradle.properties` for current versions.
 
-Prioritize meaningful gameplay, large-scale simulation, low computational cost, and long-term extensibility.
+- `sim/src/citysim/` contains the Minecraft-independent simulation and its regressions.
+- `src/main/java/com/livingcity/` holds Fabric integration, including `sensor/`, `data/`, and `stage/`. Client code lives in `src/client/`.
+- `src/main/resources/assets/livingcity/` contains models, textures, and translations. Blueprints live in `src/main/resources/data/livingcity/blueprints/`. Datagen writes to `src/main/generated/`.
+- `src/offline/` runs headless worlds. `tools/city-map.html` serves both live and offline maps. `tools/blueprint-converter/` handles blueprint conversion.
 
-## Sources of Truth
+## Build and Run
 
-Read relevant project documentation before changing system behavior:
+Use JDK 17 and the Gradle wrapper from the repository root. Use `./gradlew` on Unix-like systems.
 
-- `../02-项目笔记/00-总览/项目总览.md`
-- `../02-项目笔记/00-总览/04-规范与决策/`
-- Relevant subsystem design documents.
-- `README.md` and current regression tests.
-- `gradle.properties` for actual versions.
+- `.\gradlew.bat --no-daemon build` builds the mod and runs the configured regressions. Find JARs in `build/libs/`.
+- `.\gradlew.bat --no-daemon runClient` launches Minecraft for manual checks. The local Windows `start-client.cmd` uses machine-specific JDK and Gradle cache paths.
+- `.\gradlew.bat --no-daemon simTest ledgerSaveTest offlineEconomyTest` runs the core, save/integration, and offline economy suites.
 
-Inspect current code rather than relying on historical descriptions. Report conflicts between implementation and confirmed design decisions.
+## Style and Architecture
 
-Keep design documentation organized by layer, system, and subsystem.
+Use UTF-8 and match nearby formatting. New Java uses four-space indentation, PascalCase types, lowerCamelCase methods and fields, and UPPER_SNAKE_CASE constants. Avoid unrelated reformatting.
 
-## Architectural Invariants
+Read `README.md` and the relevant subsystem notes under the sibling `../02-项目笔记/` directory when available. Sensors supply observations, the core owns logical state, and the presentation layer applies committed changes asynchronously. Reserve valid logical sites before delivering new ordinary buildings. Keep core progress independent of physical writes and blueprint availability. Preserve stable IDs, save compatibility, and exactly-once settlement. Resolve required dependencies before committing a simulation turn, yielding across ticks where needed. Use bounded queries and version persisted caches when their rules change.
 
-- **Core:** Authoritative logical simulation, independent of Minecraft entity materialization and chunk availability.
-- **Sensor:** Supplies observations and required validation data.
-- **Presentation:** Asynchronously materializes committed logical state.
+## Testing
 
-Logical correctness takes precedence over synchronization speed.
+Fabric and save tests live in `src/test/`. Offline tests live in `src/offlineTest/`. Follow the existing Java assertion runners. Name new suites `<Subsystem>Test` or `<Subsystem>Regression` and register them with the appropriate runner. Cover the reported failure and relevant save/reload behavior. For map changes, run `node tools/test-map-dev4.cjs` with Node 22+ and set `CHROME_PATH` to Chromium if needed. Exercise planning changes across terrains and with physical writes paused.
 
-New ordinary spatial buildings require valid logical placement and reservation before economic delivery. Preserve existing virtual-facility exceptions and legacy economic capabilities during migration.
+## Commits and Pull Requests
 
-The logical map reads committed spatial state, not physical construction progress.
-
-## Execution Semantics
-
-Classify operations by dependency, not by source directory:
-
-- **Hard-blocking:** Required results must resolve before the dependent logical transaction commits. Computation may span ticks without blocking the server thread.
-- **Semi-blocking:** Downstream operations wait, but independent core simulation continues.
-- **Non-blocking:** Rendering, diagnostics, and optional background work.
-
-Physical construction must never implicitly gate logical placement or economic progression.
-
-Budget exhaustion means unfinished work, not success. Explicit rejection or deferral must not cause permanent simulation stalls.
-
-## Engineering Requirements
-
-- Preserve save compatibility, stable identifiers, and exactly-once economic settlement.
-- Reuse shared spatial indexes, schedulers, and registries.
-- Avoid per-entity simulation where aggregation provides equivalent gameplay.
-- Prefer bounded local queries, incremental updates, and versioned caches.
-- Do not impose permanent city-size limits merely to control per-tick workloads.
-- Preserve civilization-policy extension points.
-- Do not require final building assets for logical simulation.
-
-## Regression Checklist
-
-For relevant changes, check:
-
-- Economic delivery without valid logical placement.
-- Physical construction blocking subsequent placement.
-- Incorrect hard/semi-blocking dependencies.
-- Road connectivity, block closure, and reservation conflicts.
-- Terrain validation and player protection.
-- Cache invalidation after algorithm changes.
-- Save/reload consistency and duplicate settlement.
-- Multi-city fairness and high-speed simulation.
-- Missing assets and unloaded chunks.
-
-## Acceptance
-
-Use relevant core regressions, saved-world fixtures, and Minecraft integration tests.
-
-For procedural planning, inspect generated layouts across multiple seeds, terrain types, and city sizes. Compilation alone is insufficient.
-
-For optimization, compare both performance and simulation correctness under equivalent inputs.
-
-Verify that the logical world continues developing with physical world writes disabled.
-
-Explicitly report unperformed in-game tests.
-
-Keep documentation synchronized with actual implementation. Store detailed architectural knowledge in project notes, not this instruction file.
-
-Respond to the user in Chinese.
+Use the history’s short, prefixed subjects, such as `fix: reject conflicting road reservations`. In PRs, describe gameplay or save effects, list verification results and skipped in-game tests, link relevant issues, and include screenshots for visual changes. Keep local saves, logs, and build outputs out of commits.

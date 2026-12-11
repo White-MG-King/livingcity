@@ -470,7 +470,7 @@ public final class LiveCityMap {
             case "mapCancel" -> mapTerrain.cancelImport();
             case "mapBatch" -> applyMapBatch(command);
             case "speed" -> {
-                if (!CitySimTicker.setSpeed(root, speed)) throw new HttpProblem(400, "请选择 0、1、5、10 或 1000 倍速。");
+                if (!CitySimTicker.setSpeed(root, speed)) throw new HttpProblem(400, "请选择 0、1、5、10、60、100 或 1000 倍速。");
             }
             case "step" -> {
                 if (!root.clock().requestStep()) throw new HttpProblem(409, "请先暂停城市时钟并等上一次单步完成。");

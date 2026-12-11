@@ -1,11 +1,27 @@
 # 《我的世界盒子》模组工程（Fabric 1.20.1）
 
-- 正式名称：**《我的世界盒子》**｜modid `livingcity`｜包名 `com.livingcity`｜版本 1.3.0-dev.7.4
+- 正式名称：**《我的世界盒子》**｜modid `livingcity`｜包名 `com.livingcity`｜版本 1.3.0-dev.7.5
 - 底座：Minecraft 1.20.1 / Fabric Loader 0.16.10 / Fabric API 0.92.6+1.20.1 / Yarn 1.20.1+build.10 / Loom 1.7.4（版本值以 `gradle.properties` 为准）
 - 定位：以城市模拟为内核、Minecraft 世界为舞台的氛围增强模组。玩家不是市长，城市自行发展。
 - 本仓库包含城市模拟核心、MC 传感与表演层、网页地图和蓝图转换器。
 
 > 旧版 README 是 Fabric 模板教程（Tutorial Mod），已归档至 `../90-历史归档/README-tutorialmod-旧版.md`，不作现状口径。
+
+## V1.3.0-dev.7.5 可扩展的城市建设
+
+### 经济与空间
+
+- 温饱、运营和产业分配后，房建按单工地容量使用剩余工时。每个建设单元单独预约地块、累计工时并一次性扣除材料。待料和待地块工程让出本回合可用劳力。道路订单使用剩余工时并在核心回合登记逻辑交付。
+- 新城以市政厅为行政街区中心，按城市种子选择矩形间距和长轴方向。优先填内层，同层优先复用更多共边，布局参数写入存档。旧道路和街区保留原有坐标。工程在道路和街区通过校验后一次提交所需区块，被动领土增长仍按原周期运行。
+- 账本 v7 保存并行工程、工时和预约 ID。旧档先保留原工时和已交付栋数，启动时将未完成部分分配给新单元。物化关闭时，逻辑地图和经济仍可以交付。暂停窗口、旧网页地图工具和详情暂停契约继续使用既有接口。
+
+### 调试与验收
+
+- `/city speed 100` 选择新倍率。可用倍率为 0（暂停）、1、5、10、60、100、1000；60 表示每秒一个完整逻辑周期。倍率报告使用实际提交的回合计数，不按游戏刻平均。
+- 暂停后使用 `/city step 25` 依次推进 25 个真实回合。`/city debug construction true` 暂停实体写入，`false` 恢复。
+- `/city debug throughput 3` 可查看城市 #3 的回合速度、最近回合耗时、劳力和开发积压。`/city debug population`、`food`、`materials` 可在存档副本中控制测试条件，材料仍受仓容约束。
+- `.\gradlew.bat constructionScaleBenchmark` 运行 50／500／2500／10000 人的 60 回合建设对照夹具。 `.\gradlew.bat growthMeasurement --args=build/tmp/dev75-layouts` 生成 10／50／100／500 街区的逻辑地图 SVG。
+- `node tools/acceptance-dev75.cjs <存档路径> <Fabric服务端模板> [版本] [城市编号]` 在副本中测量实际倍率、建筑交付和批量步进。脚本使用 Java 17 和 `prismarine-nbt`，可通过 `LIVINGCITY_NBT_MODULE` 指定模块绝对路径。
 
 ## V1.3.0-dev.7.4 世界地图界面重做为沙盒文明编辑器
 

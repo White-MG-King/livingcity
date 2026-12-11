@@ -16,8 +16,8 @@ public class PlannerCycle {
         public double labor;        // L = 人口 × 每周期工时
         public double farmHours;    // a 保底口粮（+最低光照）
         public double opsHours;     // b 既有运营实际拨付 O实际
-        public double buildHours;   // c 竞价胜者本期切片
-        public double roadHours;    // 道路工程只使用工程后的闲置工时
+        public double buildHours;   // 工地本回合实际使用的劳力
+        public double roadHours;    // 各道路工程实际使用的劳力
         public double industryHours;
         public double surplusHours; // c 剩余转储备粮生产
     }
@@ -59,6 +59,8 @@ public class PlannerCycle {
         // ---- 2 手段选择：每档 N=⌈缺口÷容量⌉ 统一比较；换档只在验收点且需 ε 改善 ----
         MeansSelection.Candidate winner = MeansSelection.selectWinner(city, snap);
         manageProject(city, snap, winner);
+        queueParallelProjects(city, snap);
+        prepareConstruction(city);
 
         // ---- 3 预算分配 ----
         Budget b = allocate(city, snap, neededPlazas, reservedSites);
@@ -66,8 +68,7 @@ public class PlannerCycle {
         // ---- 4 生产结算：产出 = f(实际拨付工时)，物资缺口预留优先 ----
         if(city.economy.enabled) {
             b.farmHours=city.economy.produceFood(city,b.farmHours,snap.farmEff);
-            b.surplusHours=0;
-        } else city.foodPoints += (b.farmHours + b.surplusHours) * c.pointsPerWorkHour * snap.farmEff;
+        } else city.foodPoints += b.farmHours * c.pointsPerWorkHour * snap.farmEff;
 
         // ---- 5 消费结算：维持费单扣（每栋每周期一笔，已在 3b 按工时口径实扣）；
         //      饱食度制口粮在日终统一结算（dailySettlement） ----
@@ -76,8 +77,14 @@ public class PlannerCycle {
         updateSatisfaction(city, snap);
 
         // ---- 7 验收与解锁：分期验收→交付；≥0.8 入队 ----
-        payConstruction(city, b.buildHours, reservedSites);
-        payRoad(city, b.roadHours);
+        city.lastConstructionCapacity = b.surplusHours;
+        b.buildHours = invest(city, b.surplusHours, reservedSites, snap.hardLayer, true);
+        double spare = Math.max(0, b.surplusHours - b.buildHours);
+        b.roadHours = city.payRoads(spare, true);
+        b.surplusHours = city.economy.enabled ? 0 : Math.max(0, spare - b.roadHours);
+        if (b.surplusHours > 0) city.foodPoints += b.surplusHours * c.pointsPerWorkHour * snap.farmEff;
+        city.lastBuildingHours = b.buildHours;
+        city.lastRoadHours = b.roadHours;
         checkUnlocks(city);
         city.economy.resize(city,0);
 
@@ -121,7 +128,10 @@ public class PlannerCycle {
                 city.activeProject = waiting;
                 city.deferredProject = p;
             } else {
-                if (p != null) city.deferredProject = p;
+                if (p != null) {
+                    if (waiting != null) city.additionalProjects.add(waiting);
+                    city.deferredProject = p;
+                }
                 startProject(city, winner);
             }
         } else if (waiting != null && waiting.kind != BuildingKind.HOUSE
@@ -149,8 +159,10 @@ public class PlannerCycle {
             // 换档只在验收点（Kimi #18），且需 10% 成本改善（ε 裁决）；沉没工时不迁移
             MeansSelection.Candidate cur = MeansSelection.best(city, snap, p.kind.primaryLayer());
             if (cur != null && winner.totalCost < cur.totalCost * (1.0 - city.config.switchEpsilon)) {
-                city.chronicle.log(city.dayCount, "换档：" + p.kind.displayName + " 停 → "
-                        + winner.kind.displayName + "（沉没工时不迁移）");
+                city.chronicle.log(city.dayCount, "换档：" + p.kind.displayName + " → " + winner.kind.displayName);
+                if (p.paidHours > 0 || !p.constructionUnits.isEmpty() || p.reservedBuildingId >= 0) {
+                    city.additionalProjects.add(p);
+                }
                 startProject(city, winner);
             }
         }
@@ -158,10 +170,50 @@ public class PlannerCycle {
     }
 
     static void startProject(CityLedger city, MeansSelection.Candidate winner) {
-        double perUnit = winner.targetId>=0 ? 40 : winner.kind.buildHours(city.config);
+        for (var project : List.copyOf(city.additionalProjects)) {
+            if (project.kind == winner.kind && project.targetId == winner.targetId) {
+                city.additionalProjects.remove(project);
+                project.paused = false;
+                city.activeProject = project;
+                return;
+            }
+        }
+        double perUnit = winner.targetId >= 0 ? 40 : winner.kind.buildHours(city.config);
         city.activeProject = new CityLedger.Project(winner.kind, winner.n, winner.n * perUnit);
-        city.activeProject.targetId=winner.targetId;city.activeProject.targetLevel=winner.targetLevel;
+        city.activeProject.targetId = winner.targetId;
+        city.activeProject.targetLevel = winner.targetLevel;
         city.chronicle.log(city.dayCount, winner.kind.displayName + "开工 ×" + winner.n);
+    }
+
+    private static void queueParallelProjects(CityLedger city, Thermometer.Snapshot snap) {
+        if (snap.hardLayer < 0) {
+            for (var project : city.additionalProjects) {
+                if (project.paused) {
+                    project.paused = false;
+                    city.chronicle.log(city.dayCount, project.kind.displayName + "工地复工");
+                }
+            }
+        }
+        var primary = city.activeProject;
+        if (primary == null) return;
+        var projects = city.constructionProjects();
+        if (snap.hardLayer == LayerId.HOUSING && primary.kind == BuildingKind.HOUSE && primary.targetId >= 0
+                && projects.stream().noneMatch(p -> p.kind == BuildingKind.HOUSE && p.targetId < 0)) {
+            int shortage = Math.max(0, city.population - city.totalBeds() - city.pendingBeds() - city.config.houseBeds);
+            int units = (int) Math.ceil(shortage / (double) city.config.houseBeds);
+            if (units > 0) city.additionalProjects.add(new CityLedger.Project(BuildingKind.HOUSE, units, units * city.config.houseBuildHours));
+        } else if (snap.hardLayer < 0 && city.economy.enabled) {
+            MeansSelection.Candidate secondary = null;
+            for (int layer : LayerId.SOFT) {
+                var candidate = MeansSelection.best(city, snap, layer);
+                if (candidate == null || projects.stream().anyMatch(p -> p.kind == candidate.kind)) continue;
+                if (secondary == null || candidate.weight > secondary.weight) secondary = candidate;
+            }
+            if (secondary != null) {
+                city.additionalProjects.add(new CityLedger.Project(secondary.kind, secondary.n,
+                        secondary.n * secondary.kind.buildHours(city.config)));
+            }
+        }
     }
 
     private static void pauseProject(CityLedger city, CityLedger.Project p) {
@@ -240,27 +292,7 @@ public class PlannerCycle {
             b.industryHours = city.runIndustry(s * 0.5);
             s -= b.industryHours;
         }
-        // c. 剩余竞价 → 当前工程切片 = min(切片上限4, S, 剩余)
-        CityLedger.Project p = city.activeProject;
-        if (p != null && !p.paused && hasSite(p, reservedSites)) {
-            double remainingWork = p.remaining();
-            if (requiresSite(p, reservedSites)) {
-                // Only the next unit has a plot. Leave the other units' labour available for other work.
-                double nextUnit = (p.delivered + 1) * p.kind.buildHours(c);
-                remainingWork = Math.min(remainingWork, Math.max(0, nextUnit - p.paidHours));
-            }
-            b.buildHours = Math.min(Math.min(c.sliceCap, s), remainingWork);
-        }
-        double spare = Math.max(0, s - b.buildHours);
-        // Roads are public works: they may only consume labour left after the
-        // current building slice, and never delay a funded house or project.
-        double roads = city.pendingRoadHours();
-        if (roads > 1e-9 && spare > 1e-9) {
-            double cap = p == null ? c.sliceCap * 3 : c.sliceCap;
-            b.roadHours = Math.min(Math.min(cap, spare), roads);
-            spare -= b.roadHours;
-        }
-        b.surplusHours = spare; // 剩余转储备粮（物资预留思想的 V1 简化）
+        b.surplusHours = s;
         return b;
     }
 
@@ -278,61 +310,149 @@ public class PlannerCycle {
     // ================= 步骤 7：验收与解锁 =================
 
     static void payConstruction(CityLedger city, double buildHours) {
-        payConstruction(city, buildHours, null);
+        invest(city, buildHours, null, -1, false);
     }
 
-    private static boolean requiresSite(CityLedger.Project project, IntPredicate reservedSites) {
-        return reservedSites != null && project.targetId < 0 && DevelopmentPolicy.ordinary(project.kind);
+    /** Sizes the ready-work window by workforce and preserves the v6 project's prepaid progress. */
+    public static void prepareConstruction(CityLedger city) {
+        double labor = city.workforce() * city.config.hoursPerCitizenPerCycle;
+        for (var project : city.constructionProjects()) prepareUnits(city, project, labor, true);
     }
 
-    private static boolean hasSite(CityLedger.Project project, IntPredicate reservedSites) {
-        return !requiresSite(project, reservedSites)
-                || project.reservedBuildingId >= 0 && reservedSites.test(project.reservedBuildingId);
+    private static double unitCapacity(CityLedger city, CityLedger.Project project) {
+        var definition = BuildingDefinitions.get(project.kind);
+        double area = definition == null ? 16 : (double) definition.width() * definition.depth();
+        return Math.max(1, Math.sqrt(area) * city.config.constructionCrewEfficiency);
     }
 
-    private static void payConstruction(CityLedger city, double buildHours, IntPredicate reservedSites) {
-        CityLedger.Project p = city.activeProject;
-        if (p == null || p.paused || !hasSite(p, reservedSites)) return;
-        if (buildHours <= 1e-12 && p.remaining() > 1e-9) {
-            p.starvedCycles++;
-            if (p.starvedCycles == city.config.starvationWarnCycles)
-                city.chronicle.log(city.dayCount,
-                        "警告：工程连续 " + p.starvedCycles + " 周期未获预算（死锁风险）");
-        } else {
-            p.starvedCycles = 0;
+    private static void prepareUnits(CityLedger city, CityLedger.Project project, double labor, boolean bounded) {
+        int unfinished = Math.max(0, project.n - project.delivered);
+        if (unfinished == 0 || project.paused) return;
+        double cost = project.requiredHours / project.n;
+        if (!Double.isFinite(cost) || cost <= 0) return;
+        int limit = bounded ? Math.min((int) Math.ceil(labor / unitCapacity(city, project)),
+                materialCapacity(city, project.kind)) : unfinished;
+        var units = project.constructionUnits;
+        double prepaid = units.isEmpty() ? Math.max(0, project.paidHours - project.delivered * cost) : 0;
+        int prepaidUnits = (int) Math.ceil(prepaid / cost);
+        int wanted = Math.min(unfinished, Math.max(Math.max(1, limit), prepaidUnits));
+        for (int i = units.size() - 1; i >= wanted; i--) {
+            var deferred = units.get(i);
+            if (deferred.reservedBuildingId < 0 && deferred.paidHours == 0) units.remove(i);
         }
-        double prevPaid = p.paidHours;
-        p.paidHours += buildHours;
-        // 分期验收点：每付满一个完整切片（4 工时）到达一次验收点，允许换档重选
-        double slice = city.config.sliceCap;
-        if (Math.floor(p.paidHours / slice) > Math.floor(prevPaid / slice)) p.atCheckpoint = true;
-        double perUnit = p.targetId>=0 ? p.requiredHours : p.kind.buildHours(city.config);
-        // Old multi-unit projects may have prepaid work. Each unit still needs its own reservation.
-        while (p.delivered < p.n && p.paidHours >= (p.delivered + 1) * perUnit - 1e-9 && hasSite(p, reservedSites)) {
-            if (!city.payBuildingMaterials(p.kind)) break;
-            if(p.targetId>=0) {
-                for(var building:city.buildings)if(building.id==p.targetId && building.kind==p.kind) {
-                    int previous=building.level;building.level=Math.max(building.level,p.targetLevel);
-                    if(building.kind==BuildingKind.HOUSE)building.bedCount+=(building.level-previous)*city.config.houseBeds;
-                    city.chronicle.log(city.dayCount,building.kind.displayName+" #"+building.id+" 升至 "+building.level+" 级");
+        for (int i = units.size(); i < wanted; i++) {
+            var unit = new CityLedger.ConstructionUnit();
+            if (i == 0) {
+                unit.reservedBuildingId = project.reservedBuildingId;
+                project.reservedBuildingId = -1;
+            }
+            unit.paidHours = Math.min(cost, prepaid);
+            prepaid -= unit.paidHours;
+            units.add(unit);
+        }
+    }
+
+    private static int materialCapacity(CityLedger city, BuildingKind kind) {
+        int wood = timberCost(city, kind), stone = stoneCost(city, kind);
+        int availableWood = wood == 0 ? Integer.MAX_VALUE : (int) (city.timber / wood);
+        int availableStone = stone == 0 ? Integer.MAX_VALUE : (int) (city.stone / stone);
+        int gold = city.economy.enabled ? CityEconomy.constructionGold(kind) : 0;
+        int availableGold = gold == 0 ? Integer.MAX_VALUE
+                : (int) (city.economy.stock.count("minecraft:gold_ingot") / gold);
+        return Math.max(0, Math.min(Math.min(availableWood, availableStone), availableGold));
+    }
+
+    private static int timberCost(CityLedger city, BuildingKind kind) {
+        var definition = BuildingDefinitions.get(kind);
+        return city.economy.enabled && definition != null ? definition.planks()
+                : city.config.requireBuildingMaterials ? CityLedger.BUILD_TIMBER : 0;
+    }
+
+    private static int stoneCost(CityLedger city, BuildingKind kind) {
+        var definition = BuildingDefinitions.get(kind);
+        return city.economy.enabled && definition != null ? definition.stone()
+                : city.config.requireBuildingMaterials ? CityLedger.BUILD_STONE : 0;
+    }
+
+    private static double invest(CityLedger city, double available, IntPredicate reservedSites, int hardLayer, boolean bounded) {
+        double spent = 0;
+        double timber = city.timber, stone = city.stone;
+        long gold = city.economy.enabled ? city.economy.stock.count("minecraft:gold_ingot") : 0;
+        boolean stockChanged = false;
+        for (var project : city.constructionProjects()) {
+            if (project.paused || hardLayer == LayerId.FOOD && project.kind.primaryLayer() != hardLayer) continue;
+            prepareUnits(city, project, available, bounded);
+            var units = project.constructionUnits;
+            if (units.isEmpty()) continue;
+            int woodCost = timberCost(city, project.kind), stoneCost = stoneCost(city, project.kind);
+            int goldCost = city.economy.enabled ? CityEconomy.constructionGold(project.kind) : 0;
+            double cost = project.requiredHours / project.n;
+            double cap = bounded ? unitCapacity(city, project) : Double.POSITIVE_INFINITY;
+            boolean needsSite = reservedSites != null && project.targetId < 0 && DevelopmentPolicy.ordinary(project.kind);
+            double before = project.paidHours;
+            int kept = 0;
+            for (var unit : units) {
+                double use = 0;
+                boolean ready = !needsSite || unit.reservedBuildingId >= 0 && reservedSites.test(unit.reservedBuildingId);
+                boolean affordable = timber + 1e-9 >= woodCost && stone + 1e-9 >= stoneCost && gold >= goldCost;
+                if (ready && (affordable || !bounded)) {
+                    use = Math.min(Math.min(Math.max(0, available - spent), cap), Math.max(0, cost - unit.paidHours));
+                    unit.paidHours += use;
+                    project.paidHours += use;
+                    spent += use;
+                    if (use > 0 || unit.paidHours >= cost - 1e-9) {
+                        timber -= woodCost;
+                        stone -= stoneCost;
+                        gold -= goldCost;
+                    }
+                    if (unit.paidHours >= cost - 1e-9 && settleMaterials(city, project.kind)) {
+                        stockChanged = true;
+                        if (project.targetId >= 0) upgrade(city, project);
+                        else if (needsSite) deliver(city, project.kind, unit.reservedBuildingId);
+                        else deliver(city, project.kind);
+                        project.delivered++;
+                        continue;
+                    }
                 }
-            } else if (requiresSite(p, reservedSites)) {
-                deliver(city, p.kind, p.reservedBuildingId);
-                p.reservedBuildingId = -1;
-            } else deliver(city, p.kind);
-            p.delivered++;
+                units.set(kept++, unit);
+            }
+            units.subList(kept, units.size()).clear();
+            double checkpoint = city.config.sliceCap;
+            if (checkpoint > 0 && Math.floor(project.paidHours / checkpoint) > Math.floor(before / checkpoint)) {
+                project.atCheckpoint = true;
+            }
+            if (project.delivered == project.n) {
+                String status = city.config.deferBuildingActivation ? " 已备料" : " 落成";
+                city.chronicle.log(city.dayCount, project.kind.displayName + " ×" + project.n + status);
+                city.completeProject(project);
+            } else if (project.paidHours > before) project.starvedCycles = 0;
+            else if (++project.starvedCycles == city.config.starvationWarnCycles) {
+                city.chronicle.log(city.dayCount, project.kind.displayName + "待工时、材料或地块");
+            }
         }
-        if (p.delivered >= p.n) {
-            String status = city.config.deferBuildingActivation ? " 已备料" : " 落成";
-            city.chronicle.log(city.dayCount, p.kind.displayName + " ×" + p.n + status);
-            city.activeProject = null;
+        if (stockChanged) city.economy.refresh(city);
+        return spent;
+    }
+
+    private static boolean settleMaterials(CityLedger city, BuildingKind kind) {
+        return city.economy.enabled ? city.economy.payConstructionMaterials(kind) : city.payBuildingMaterials();
+    }
+
+    private static void upgrade(CityLedger city, CityLedger.Project project) {
+        for (var building : city.buildings) {
+            if (building.id != project.targetId || building.kind != project.kind || building.state != BuildingEntry.State.ACTIVE) continue;
+            int previous = building.level;
+            building.level = Math.max(building.level, project.targetLevel);
+            if (building.kind == BuildingKind.HOUSE) building.bedCount += (building.level - previous) * city.config.houseBeds;
+            city.chronicle.log(city.dayCount, building.kind.displayName + " #" + building.id + " 升至 " + building.level + " 级");
+            break;
         }
     }
 
     /** Road work is settled separately from the building project, once per order. */
     static void payRoad(CityLedger city, double budget) {
         if (budget > 1e-9) city.payRoads(budget);
-        else if (!city.roadOrders.isEmpty()) city.payRoads(0); // Retry material settlement for fully paid orders.
+        else if (!city.roadOrders.isEmpty()) city.payRoads(0);
     }
 
     static void deliver(CityLedger city, BuildingKind kind) {

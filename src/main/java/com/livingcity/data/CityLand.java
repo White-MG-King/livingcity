@@ -513,7 +513,7 @@ public final class CityLand {
                 if(world.getChunkManager().getWorldChunk(pos.getX()>>4,pos.getZ()>>4)!=null&&world.getBlockState(pos).isOf(com.livingcity.block.LivingCityBlocks.WAREHOUSE))world.breakBlock(pos,true);
                 else city.warehouse.breakCore(city,pos);
             } else {entry.state=BuildingEntry.State.RUIN;city.harness().city.economy.resize(city.harness().city,buildingId);}
-            if(city.harness().city.activeProject!=null&&city.harness().city.activeProject.targetId==buildingId)city.harness().city.activeProject=null;
+            cancelConstructionTarget(city.harness().city, buildingId);
             city.markDirty();return true;
         }
         var site = development.site(buildingId);
@@ -558,6 +558,12 @@ public final class CityLand {
         return false;
     }
 
+    private static void cancelConstructionTarget(citysim.CityLedger ledger, int id) {
+        if (ledger.activeProject != null && ledger.activeProject.targetId == id) ledger.activeProject = null;
+        if (ledger.deferredProject != null && ledger.deferredProject.targetId == id) ledger.deferredProject = null;
+        ledger.additionalProjects.removeIf(project -> project.targetId == id);
+    }
+
     private void finishDemolition(ServerWorld world, CityData city, int id, CityPlot plot, int preserved) {
         var ledger = city.harness().city;
         if (ledger.buildings.stream().anyMatch(b -> b.id == id && b.kind == BuildingKind.PORT)) {
@@ -566,6 +572,7 @@ public final class CityLand {
             ledger.portLocated = false;
             ledger.portWork = 0;
         }
+        cancelConstructionTarget(ledger, id);
         ledger.buildings.removeIf(building -> building.id == id);
         ledger.economy.resize(ledger,id);
         city.removeBuildingAnchor(id);
@@ -603,6 +610,8 @@ public final class CityLand {
         long key=CityData.xzKey(x,z);
         if(chunks.contains(key)) pendingSurveys.add(key);
     }
+    void discardSurvey(long chunk) { pendingSurveys.remove(chunk); }
+
     public boolean surveyPending() { return !pendingSurveys.isEmpty(); }
 
     public boolean occupied(BlockPos p, CityData city) {
@@ -836,27 +845,11 @@ public final class CityLand {
     }
 
     private List<Long> developmentClaims(CityData city, CityPlot plot, BlockPos entrance, BlockPos streetEdge) {
-        var added = new LinkedHashSet<Long>(plot.chunkKeys());
-        added.add(chunkKey(entrance));
-        added.add(chunkKey(streetEdge));
-        added.removeAll(chunks);
-        if (added.isEmpty()) return List.of();
-        var rules = city.registry.rules();
-        if (!rules.unlimited() && chunks.size() + added.size() > rules.territory()) return null;
-        for (long key : added) {
-            if (city.registry.owner(CityData.xOf(key), CityData.zOf(key)) != null
-                    || city.registry.nations().reserves(key)) return null;
-        }
-        // Only consider the requested chunks. Find a connected commit order without scanning territory.
-        var connected = new LinkedHashSet<Long>();
-        while (!added.isEmpty()) {
-            var next = added.stream().filter(key -> CityFrontier.adjoining(chunks, key) > 0
-                    || CityFrontier.adjoining(connected, key) > 0).findFirst();
-            if (next.isEmpty()) return null;
-            connected.add(next.get());
-            added.remove(next.get());
-        }
-        return List.copyOf(connected);
+        var requested = new LinkedHashSet<Long>(plot.chunkKeys());
+        requested.add(chunkKey(entrance));
+        requested.add(chunkKey(streetEdge));
+        var plan = city.registry.planDevelopment(city, requested);
+        return plan.refusal() == null ? plan.cells() : null;
     }
 
     boolean cancelUnstartedDevelopment(CityData city, int id, long tick) {

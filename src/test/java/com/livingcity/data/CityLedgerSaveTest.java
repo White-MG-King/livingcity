@@ -151,13 +151,30 @@ public final class CityLedgerSaveTest {
         return result;
     }
 
+    /** Reads the numeric rates offered by the shared web clock dropdown. */
+    private static String readClockRates() {
+        try {
+            var stream = CityLedgerSaveTest.class.getResourceAsStream("/livingcity-web/city-map.html");
+            require(stream != null, "The packaged web map is missing");
+            String html = new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            var select = html.substring(html.indexOf("<select id=\"simSpeed\""), html.indexOf("</select>"));
+            var matcher = java.util.regex.Pattern.compile("value=\"(\\d+)\"").matcher(select);
+            var rates = new java.util.ArrayList<String>();
+            while (matcher.find()) rates.add(matcher.group(1));
+            require(!rates.isEmpty(), "The clock dropdown offers no rate");
+            return String.join(",", rates);
+        } catch (IOException failure) {
+            throw new AssertionError("Could not read the packaged web map", failure);
+        }
+    }
+
     private static void require(boolean condition, String message) {
         if (!condition) throw new AssertionError(message);
     }
 
     private static void testClock() {
         NbtCompound baseline = null;
-        for (int speed : new int[]{1, 5, 10, 1000}) {
+        for (int speed : new int[]{1, 5, 10, CityClock.CYCLES_PER_SECOND, 100, 1000}) {
             CityData data = new CityData();
             data.harness().city.population = 8;
             data.harness().city.foodPoints = 2000;
@@ -217,6 +234,35 @@ public final class CityLedgerSaveTest {
         int waited = 0;
         while (!unbounded.tick() && waited < 5000) waited++;
         require(waited < CityClock.TICKS_PER_CYCLE + 2, "Cost cooldown could stall the clock for multiple cycles");
-        System.out.println("CLOCK PASS: four speeds, budget, persisted pause, single-step and resume without stale cooldown");
+        var batch = new CityClock();
+        batch.setSpeed(0);
+        require(batch.requestSteps(17) && !batch.requestStep(), "A second request replaced an active batch");
+        for (int i = 0; i < 17; i++) {
+            require(batch.decisionDue() && batch.decisionDue(), "A held decision lost an exact step");
+            require(batch.stepsRemaining() == 17 - i, "An unfinished decision consumed an extra step");
+            batch.finishDecision();
+        }
+        require(!batch.decisionDue() && batch.speed() == 0 && batch.stepsRemaining() == 0,
+                "Batch ran more than the requested number of cycles");
+        // The web map's clock dropdown is shared by the live and offline servers.
+        // Every rate it can send must be accepted, or selecting it fails with HTTP 400.
+        String dropdown = readClockRates();
+        for (String option : dropdown.split(",")) {
+            int rate = Integer.parseInt(option);
+            if (rate == 0 || rate == 18000) continue;
+            require(new CityClock().setSpeed(rate), "The clock rejected the offered rate " + rate);
+        }
+        require(dropdown.contains(String.valueOf(CityClock.CYCLES_PER_SECOND)),
+                "The clock dropdown does not offer the one-cycle-per-second rate");
+        CityClock onePerSecond = new CityClock();
+        require(onePerSecond.setSpeed(CityClock.CYCLES_PER_SECOND), "The one-cycle-per-second rate is not accepted");
+        int ticksPerCycle = 0;
+        boolean completed = false;
+        while (ticksPerCycle < 100 && !completed) {
+            completed = onePerSecond.tick();
+            ticksPerCycle++;
+        }
+        require(completed && ticksPerCycle == 20, "The one-cycle-per-second rate did not advance one cycle per second");
+        System.out.println("CLOCK PASS: six speeds, budget, saved pause, an exact 17-cycle batch and lease resumption");
     }
 }

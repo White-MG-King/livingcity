@@ -31,6 +31,7 @@ public final class CityGridPlanning {
     static final String BLOCK = "grid-block";
     private static final int SIDES_PER_BEARING = 2;
     private static final int REVIEWS_PER_TICK = 4;
+    private static final int GRID_CANDIDATES = 16;
     private static final int LINK_PROBES = 6;
     private static final int MAX_FREE_LOTS = 24;
     private static final int BLOCK_MARGIN = 72;
@@ -60,7 +61,7 @@ public final class CityGridPlanning {
      * Authoritative planning parameters of one city. The base grid itself is implicit, so only the
      * parameters are persisted; cells and spans are derived on demand.
      */
-    record GridSetting(int city, int originX, int originZ, int spacingX, int spacingZ, int redlineX, int redlineZ) {}
+    record GridSetting(int city, int originX, int originZ, int spacingX, int spacingZ, int redlineX, int redlineZ, boolean strict) {}
     public record Status(int city, int roads, int blocks, boolean testMode, String result, String reason) {}
     record Ground(long tick, int seaLevel, java.util.function.Predicate<Rect> inside,
                   java.util.function.BiFunction<Integer, Integer, LandSuitability.Evaluation> sample) {}
@@ -76,14 +77,14 @@ public final class CityGridPlanning {
     private static final class Search {
         final java.util.ArrayDeque<Intent> intents;
         final java.util.ArrayDeque<RoadGrowth.Patch> patches = new java.util.ArrayDeque<>();
-        final boolean administrative;
+        final boolean firstFeasible;
         RoadGrowth.Patch best;
         double score;
         String reason = "未找到可开发的街区边缘";
         Search(List<Intent> intents) { this(intents, false); }
-        Search(List<Intent> intents, boolean administrative) {
+        Search(List<Intent> intents, boolean firstFeasible) {
             this.intents = new java.util.ArrayDeque<>(intents);
-            this.administrative = administrative;
+            this.firstFeasible = firstFeasible;
         }
         boolean finished() { return intents.isEmpty() && patches.isEmpty(); }
     }
@@ -95,6 +96,7 @@ public final class CityGridPlanning {
     private final CityRegistry registry;
     private final Map<Integer, RoadGrid.Trait> traits = new LinkedHashMap<>();
     private final Map<Integer, citysim.PlanningGrid> grids = new LinkedHashMap<>();
+    private final Map<Integer, LayeredGridFrontier> layeredGrids = new HashMap<>();
     private final Map<Integer, LinkedHashSet<Long>> roadsByCity = new HashMap<>();
     private final Map<Integer, LinkedHashSet<Long>> blocksByCity = new HashMap<>();
     private final Map<Integer, java.util.NavigableSet<Long>> blockOrder = new HashMap<>();
@@ -225,13 +227,13 @@ public final class CityGridPlanning {
         // administrative ring was still the only intent. Reopen it once that state changes, or the
         // city would keep replaying stale intents and never get the block it now requires.
         var cached = searches.get(id);
-        if (cached != null && !cached.administrative && blocks(id).isEmpty()) searches.remove(id);
+        if (cached != null && !cached.firstFeasible && blocks(id).isEmpty()) searches.remove(id);
         var search = searches.computeIfAbsent(id, ignored -> {
-            var intents = intents(city, trait);
+            var intents = intents(city, trait, city.land.development.snapshotDemand());
             // The first intent is the administrative ring whenever the city has no block yet.
-            boolean administrative = blocks(id).isEmpty() && !intents.isEmpty()
+            boolean firstFeasible = layeredGrids.containsKey(id) || blocks(id).isEmpty() && !intents.isEmpty()
                     && intents.get(0) instanceof StartIntent start && start.first() && start.approach() == 0;
-            return new Search(intents, administrative);
+            return new Search(intents, firstFeasible);
         });
         for (int reviewed = 0; !search.finished() && reviewed < REVIEWS_PER_TICK && System.nanoTime() < deadline; reviewed++) {
             if (search.patches.isEmpty()) {
@@ -241,11 +243,9 @@ public final class CityGridPlanning {
             var patch = search.patches.remove();
             var candidate = review(ground, city, patch, trait, cache);
             if (candidate.reason() != null) search.reason = candidate.reason();
-            else if (search.administrative) {
-                // A newly founded city must not trade its administrative block for a higher score:
-                // the first ring that encloses the hall wins outright. The remaining fallback
-                // intents are dropped so the batch completes and commits this turn instead of
-                // deferring while it reconsiders candidates it no longer needs.
+            else if (search.firstFeasible) {
+                // The strict grid commits the first feasible inner-layer candidate. Historical
+                // cities still compare their legacy road alternatives.
                 search.best = patch;
                 search.score = candidate.score();
                 search.intents.clear();
@@ -274,14 +274,23 @@ public final class CityGridPlanning {
             missedBatches.remove(id);
             var frontier = frontiers.get(id);
             if (frontier != null) frontier.preferCentre();
+            var layered = layeredGrids.get(id);
+            if (layered != null) layered.restart();
         } else missedBatches.merge(id, 1, Integer::sum);
-        retryAt.put(id, ground.tick() + (accepted.accepted() ? 80 : 20));
+        int delay = accepted.accepted() ? (layeredGrids.containsKey(id) ? 1 : 80) : 20;
+        retryAt.put(id, ground.tick() + delay);
         return accepted;
     }
 
-    private List<Intent> intents(CityData city, RoadGrid.Trait trait) {
+    private List<Intent> intents(CityData city, RoadGrid.Trait trait, CityDevelopment.Demand demand) {
         var result = new ArrayList<Intent>();
         var hall = city.townHallPos();
+        var planning = grid(city);
+        var layered = layeredGrids.get(city.id);
+        if (layered != null) {
+            if (blocks(city.id).isEmpty()) return List.of(new GridIntent(0, 0, 1, 1, hall.getY()));
+            return layeredIntents(city, planning, layered, demand);
+        }
         // A newly founded grid city must be offered its administrative ring before any frontier or
         // legacy candidate can return early below. The fallbacks are appended after it, so a
         // refused ring still leaves the city able to grow.
@@ -299,7 +308,7 @@ public final class CityGridPlanning {
         // Grid-anchored candidates come first once the city has a block. Walls land on grid lines,
         // so every neighbour shares its boundary road exactly and growth stays two-dimensional
         // instead of following the nearest open side into a snake.
-        var gridCandidates = gridIntents(city, trait, city.land.development.demand(city, 0L));
+        var gridCandidates = gridIntents(city, trait, demand);
         if (!gridCandidates.isEmpty()) result.addAll(gridCandidates);
         if (frontier != null) {
             var sides = frontier.batch(SIDES_PER_BEARING);
@@ -389,10 +398,58 @@ public final class CityGridPlanning {
         int preferred = city.land.development.policy().gridSpacing();
         int spacing = Math.max(RoadGrowth.MIN_SIDE, Math.min(RoadGrowth.MAX_SIDE, preferred));
         var street = RoadGrid.growthStreet(trait(city.id), false);
-        var created = citysim.PlanningGrid.centeredOn(hall.getX(), hall.getZ(), spacing, spacing,
-                street.reserveWidth(), street.reserveWidth());
+        citysim.PlanningGrid created;
+        if (blocks(city.id).isEmpty()) {
+            // A new district derives its rectangular proportions and its long-axis orientation from
+            // a deterministic city seed, so two cities never share the same block shape and the
+            // same city always gets the same one.
+            long seed = CityData.xzKey(hall.getX(), hall.getZ()) ^ city.id * 0x9E3779B97F4A7C15L;
+            created = citysim.PlanningGrid.seeded(hall.getX(), hall.getZ(), spacing, street.reserveWidth(),
+                    city.land.development.policy().gridAspectRatios(), seed);
+            // A strict district develops inner layers first. Historical cities keep their own
+            // layout, so only a newly founded city joins the strict planner.
+            layeredGrids.put(city.id, new LayeredGridFrontier());
+            registry.markDirty();
+        } else {
+            created = citysim.PlanningGrid.centeredOn(hall.getX(), hall.getZ(), spacing, spacing,
+                    street.reserveWidth(), street.reserveWidth());
+        }
         grids.put(city.id, created);
         return created;
+    }
+
+    private List<Intent> layeredIntents(CityData city, citysim.PlanningGrid grid, LayeredGridFrontier layered,
+                                        CityDevelopment.Demand demand) {
+        var candidates = new ArrayList<Intent>();
+        int y = city.townHallPos().getY();
+        for (var cell : layered.nextBatch(GRID_CANDIDATES)) {
+            if (demand.minimumFrontage() > 0) {
+                var fitting = grid.fittingSpans(cell, demand.minimumFrontage(), demand.minimumDepth(), 0);
+                int max = city.land.development.policy().maximumAggregation();
+                for (var span : fitting) {
+                    if (span.single()) break;
+                    if (span.cellsX() > max || span.cellsZ() > max
+                            || span.cellsX() * grid.spacingX() > RoadGrowth.MAX_SIDE
+                            || span.cellsZ() * grid.spacingZ() > RoadGrowth.MAX_SIDE
+                            || span.cells().stream().anyMatch(layered::occupied)) continue;
+                    candidates.add(new GridIntent(span.i(), span.j(), span.cellsX(), span.cellsZ(), y));
+                    break;
+                }
+            }
+            candidates.add(new GridIntent(cell.i(), cell.j(), 1, 1, y));
+        }
+        return candidates;
+    }
+
+    private citysim.PlanningGrid.Span gridSpan(Block block, citysim.PlanningGrid grid) {
+        var ring = bounds(block.ring());
+        var corner = grid.cellAt(ring.x(), ring.z());
+        int width = (ring.width() - 1) / grid.spacingX(), depth = (ring.depth() - 1) / grid.spacingZ();
+        if (width < 1 || depth < 1 || width > citysim.PlanningGrid.MAX_SPAN_CELLS
+                || depth > citysim.PlanningGrid.MAX_SPAN_CELLS || grid.lineX(corner.i()) != ring.x()
+                || grid.lineZ(corner.j()) != ring.z() || grid.lineX(corner.i() + width) != ring.maxX()
+                || grid.lineZ(corner.j() + depth) != ring.maxZ()) return null;
+        return new citysim.PlanningGrid.Span(corner.i(), corner.j(), width, depth);
     }
 
     /** Grid cells adjacent to committed blocks, nearest the hall first, offered as block candidates. */
@@ -562,7 +619,8 @@ public final class CityGridPlanning {
         var depth = geometry.southLine() - geometry.northLine();
         if (depth < RoadGrowth.MIN_SIDE || depth > RoadGrowth.MAX_SIDE) return List.of();
         var patch = RoadGrowth.rectangle(a, b, Direction.SOUTH, depth, street, local);
-        if (patch == null) return List.of();
+        if (patch == null || layeredGrids.containsKey(city.id) && !blocks(city.id).isEmpty()
+                && patch.reused().isEmpty()) return List.of();
         // The grid's own interior is authoritative: a reused boundary may already reserve a wider
         // corridor than this candidate's street, and the block must report the land it really has.
         var land = geometry.interior();
@@ -692,9 +750,12 @@ public final class CityGridPlanning {
         }
         if (blocked != null) return new Review(blocked);
         if (waiting) return new Review("等待候选区块地形缓存");
+        var territory = registry.planDevelopment(city, grades.keySet());
+        if (territory.refusal() != null) return new Review(territory.refusal());
         if (!continuous(grades, registry.rules().land().maxEdgeDifference())) return new Review("区块边缘高差不连续");
         int free = lot == null ? 0 : freeLots(List.of(lot), MAX_FREE_LOTS);
         if (lot != null && free == 0) return new Review("街区内没有空闲地块");
+        if (lot != null && layeredGrids.containsKey(city.id)) return new Review(null, grades, 0);
         long area = lot == null ? 0 : (long) lot.width() * lot.depth();
         if (lot != null) {
             var occupied = spaces().query(lot).stream().anyMatch(hit -> switch (hit.claim().role()) {
@@ -751,6 +812,7 @@ public final class CityGridPlanning {
         for (var conflict : check.conflicts()) {
             switch (conflict.existing().purpose()) {
                 case "hall" -> hall = true;
+                case "player-protection" -> player = true;
                 case "building" -> building = true;
                 case "grid-road", "road-chunk", "network-road" -> road = true;
                 default -> { }
@@ -867,55 +929,112 @@ public final class CityGridPlanning {
                 && world.getWorldBorder().contains(new BlockPos(rect.maxX(), 0, rect.maxZ()));
     }
 
+    /** Signals a refused commit. The transaction rolls back and the reason reaches the caller. */
+    private static final class Refused extends RuntimeException {
+        Refused(String reason) { super(reason, null, false, false); }
+    }
+
     CityRoadNetwork.Result reserve(int city, List<RoadGrid.Edge> edges, List<Segment> reused, List<Rect> lots,
                                           java.util.function.Function<List<Rect>, Terrain> terrain, String reason) {
-        // Territory is a hard constraint for committed development. Acquire every chunk the new
-        // geometry touches before anything is reserved, so a refusal leaves no partial state.
+        // Territory is a hard constraint for committed development. The complete land request is
+        // validated before anything is published, so an illegal claim is refused without touching
+        // the reservation index, the road graph or the territory.
+        var owner = registry.byId(city);
         var required = new LinkedHashSet<Long>();
         for (var edge : edges) for (long key : chunkKeys(edge.footprint())) required.add(key);
         for (var lot : lots) for (long key : chunkKeys(lot)) required.add(key);
-        var refusal = registry.acquireForDevelopment(registry.byId(city), required);
-        if (refusal != null) return reject(refusal);
+        var plan = registry.planDevelopment(owner, required);
+        if (plan.refusal() != null) return reject(plan.refusal());
+
+        // The redline lease is reserved before the roads exist, so a competing reservation is
+        // detected while the transaction can still be abandoned cleanly.
+        var lease = 0L;
         if (!edges.isEmpty()) {
             var claims = edges.stream().map(edge -> claim(city, edge)).toList();
-            var lease = registry.spaces().reserve(claims, registry.worldCycle() + 1);
-            if (lease == null) return reject("红线预约冲突");
-            if (!registry.spaces().commit(lease.id())) {
-                registry.spaces().cancel(lease.id());
+            var held = registry.spaces().reserve(claims, registry.worldCycle() + 1);
+            if (held == null) return reject("红线预约冲突");
+            lease = held.id();
+            if (!registry.spaces().commit(lease)) {
+                registry.spaces().cancel(lease);
                 return reject("红线提交冲突");
             }
         }
         var added = new ArrayList<Segment>();
-        var owner = registry.byId(city);
-        for (var edge : edges) {
-            var segment = graph().addOrthogonal(city, edge.a(), edge.b(), edge.spec());
-            roadsByCity.computeIfAbsent(city, ignored -> new LinkedHashSet<>()).add(segment.id());
-            roadByKey.put(roadKey(city, edge.a(), edge.b()), segment.id());
-            registry.roadWorks().register(owner, segment);
-            added.add(segment);
-        }
-        var local = new ArrayList<>(added);
-        local.addAll(reused);
-        var faces = lots.isEmpty() ? List.<RoadFaces.Face>of() : RoadFaces.detect(local);
-        if (faces.size() != lots.size()) {
-            for (var edge : added) withdraw(edge, null);
-            return reject("无法验证规划街区围合");
-        }
         var verified = new ArrayList<RoadFaces.Face>();
-        for (var face : faces) {
-            var land = face.interior().stream().flatMap(rect -> lots.stream()
-                    .map(lot -> intersection(rect, lot)).filter(java.util.Objects::nonNull)).toList();
-            int area = land.stream().mapToInt(rect -> rect.width() * rect.depth()).sum();
-            if (area < RoadFaces.MIN_AREA) {
-                for (var edge : added) withdraw(edge, null);
-                return reject("经过地形验收的街区面积不足");
+        var installed = new ArrayList<Long>();
+        List<Long> acquired = List.of();
+        try {
+            for (var edge : edges) {
+                var segment = graph().addOrthogonal(city, edge.a(), edge.b(), edge.spec());
+                roadsByCity.computeIfAbsent(city, ignored -> new LinkedHashSet<>()).add(segment.id());
+                roadByKey.put(roadKey(city, edge.a(), edge.b()), segment.id());
+                added.add(segment);
+                registry.roadWorks().register(owner, segment);
             }
-            verified.add(new RoadFaces.Face(face.ring(), face.roads(), land, area));
+            var local = new ArrayList<>(added);
+            local.addAll(reused);
+            var faces = lots.isEmpty() ? List.<RoadFaces.Face>of() : RoadFaces.detect(local);
+            if (faces.size() != lots.size()) throw new Refused("无法验证规划街区围合");
+            for (var face : faces) {
+                var land = face.interior().stream().flatMap(rect -> lots.stream()
+                        .map(lot -> intersection(rect, lot)).filter(java.util.Objects::nonNull)).toList();
+                int area = land.stream().mapToInt(rect -> rect.width() * rect.depth()).sum();
+                if (area < RoadFaces.MIN_AREA) throw new Refused("经过地形验收的街区面积不足");
+                verified.add(new RoadFaces.Face(face.ring(), face.roads(), land, area));
+            }
+            // The enclosed face can reach further out than its redlines, so its chunks join the
+            // same request before any land is published.
+            for (var face : verified) required.addAll(chunkKeys(bounds(face.ring())));
+            plan = registry.planDevelopment(owner, required);
+            if (plan.refusal() != null) throw new Refused(plan.refusal());
+            var measured = verified.stream().map(face -> terrain.apply(face.interior())).toList();
+            acquired = plan.cells();
+            registry.addDevelopmentCells(owner, acquired);
+            for (int i = 0; i < verified.size(); i++) {
+                long id = nextBlock++;
+                installed.add(id);
+                install(city, verified.get(i), measured.get(i), id);
+            }
+        } catch (Refused refusal) {
+            rollback(city, owner, edges, added, installed, acquired, lease);
+            return reject(refusal.getMessage());
+        } catch (RuntimeException failure) {
+            rollback(city, owner, edges, added, installed, acquired, lease);
+            throw failure;
         }
-        for (var face : verified) install(city, face, terrain.apply(face.interior()), nextBlock++);
         registry.markDirty();
         long id = added.isEmpty() ? reused.get(0).id() : added.get(0).id();
         return new CityRoadNetwork.Result(true, id, reason + " · 红线已预约");
+    }
+
+    /**
+     * Undoes a failed commit in the reverse order of the commit.
+     *
+     * <p>Blocks leave first, then the land they needed, then the roads and their spatial claims.
+     * A rolled back development therefore leaves no half-published state behind.
+     */
+    private void rollback(int city, CityData owner, List<RoadGrid.Edge> edges, List<Segment> added,
+                          List<Long> installed, List<Long> cells, long lease) {
+        for (long id : installed) removeBlock(city, id, -1);
+        registry.releaseDevelopmentCells(owner, cells);
+        for (var edge : added) withdraw(edge, null);
+        if (lease != 0) for (var edge : edges) registry.spaces().release(roadKey(city, edge.a(), edge.b()));
+    }
+
+    private void removeBlock(int city, long id, long withdrawnRoad) {
+        var block = blocks.remove(id);
+        if (block == null) return;
+        blocksByCity.get(city).remove(id);
+        blockOrder.get(city).remove(id);
+        blockAreas.merge(city, -(long) block.area(), Long::sum);
+        registry.spaces().release(blockKey(city, block.id()));
+        var frontier = frontiers.get(city);
+        if (frontier != null) frontier.remove(block, withdrawnRoad);
+        var layered = layeredGrids.get(city);
+        if (layered != null) {
+            var span = gridSpan(block, grids.get(city));
+            if (span != null) layered.remove(span);
+        }
     }
 
     private static Rect intersection(Rect a, Rect b) {
@@ -958,6 +1077,11 @@ public final class CityGridPlanning {
         var hall = city.townHallPos();
         frontiers.computeIfAbsent(block.city(), ignored -> new CityStreetFrontier())
                 .add(block, new Point(hall.getX(), hall.getY(), hall.getZ()), graph());
+        var layered = layeredGrids.get(block.city());
+        if (layered != null) {
+            var span = gridSpan(block, grids.get(block.city()));
+            if (span != null) layered.add(span);
+        }
     }
 
     private void withdraw(Segment edge, ServerWorld world) {
@@ -994,14 +1118,7 @@ public final class CityGridPlanning {
         if (affected.stream().anyMatch(b -> registry.byId(city).land.development.used(b.id()) > 0))
             return reject("道路服务于已预约地块，须先取消地块或保留现有通道");
         withdraw(edge, world);
-        for (var block : affected) {
-            frontiers.get(city).remove(block, id);
-            blocks.remove(block.id());
-            blocksByCity.get(city).remove(block.id());
-            blockOrder.get(city).remove(block.id());
-            blockAreas.merge(city, -(long) block.area(), Long::sum);
-            registry.spaces().release(blockKey(city, block.id()));
-        }
+        for (var block : affected) removeBlock(city, block.id(), id);
         if (!affected.isEmpty() && rebuild(city, changed, affected, survey)) retry.accept(changed);
         resetSearch(city);
         registry.markDirty();
@@ -1284,7 +1401,8 @@ public final class CityGridPlanning {
         return new Save(nextBlock, roadsByCity.values().stream().flatMap(Set::stream).sorted().toList(), List.copyOf(blocks.values()),
                 traits.entrySet().stream().map(e -> new Settings(e.getKey(), e.getValue())).toList(), List.copyOf(testCities),
                 grids.entrySet().stream().map(e -> new GridSetting(e.getKey(), e.getValue().originX(), e.getValue().originZ(),
-                        e.getValue().spacingX(), e.getValue().spacingZ(), e.getValue().redlineX(), e.getValue().redlineZ())).toList());
+                        e.getValue().spacingX(), e.getValue().spacingZ(), e.getValue().redlineX(), e.getValue().redlineZ(),
+                        layeredGrids.containsKey(e.getKey()))).toList());
     }
 
     void restore(Save saved) {
@@ -1295,6 +1413,7 @@ public final class CityGridPlanning {
         for (var grid : saved.grids()) {
             grids.put(grid.city(), new citysim.PlanningGrid(grid.originX(), grid.originZ(), grid.spacingX(),
                     grid.spacingZ(), grid.redlineX(), grid.redlineZ()));
+            if (grid.strict()) layeredGrids.put(grid.city(), new LayeredGridFrontier());
         }
         for (long id : saved.roads()) {
             var segment = graph().segment(id);

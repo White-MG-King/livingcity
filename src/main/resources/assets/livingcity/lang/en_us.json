@@ -1,9 +1,9 @@
 {
 	"itemGroup.livingcity": "My World Box",
 	"item.livingcity.hourglass": "City Hourglass",
-	"message.livingcity.speed": "City simulation %s× (last 20 ticks averaged %s×)",
+	"message.livingcity.speed": "City simulation %s× (measured %s×)",
 	"message.livingcity.speed_pending": "City simulation %s× (measuring effective rate)",
-	"message.livingcity.speed_values": "Available speeds are 0 (paused), 1, 5, 10 and 1000.",
+	"message.livingcity.speed_values": "Available speeds are 0 (paused), 1, 5, 10, 60, 100 and 1000.",
 	"message.livingcity.speed_permission": "Only the host or an operator can change city speed.",
 	"block.livingcity.elevator": "Elevator Block",
 	"block.livingcity.town_hall": "Town Hall",

@@ -1,9 +1,9 @@
 {
 	"itemGroup.livingcity": "我的世界盒子",
 	"item.livingcity.hourglass": "城市沙漏",
-	"message.livingcity.speed": "城市模拟 %s×（最近 20 游戏刻平均 %s×）",
+	"message.livingcity.speed": "城市模拟 %s×（实测 %s×）",
 	"message.livingcity.speed_pending": "城市模拟 %s×（正在测量实际倍率）",
-	"message.livingcity.speed_values": "可用倍率为 0（暂停）、1、5、10、1000。",
+	"message.livingcity.speed_values": "可用倍率为 0（暂停）、1、5、10、60、100、1000。",
 	"message.livingcity.speed_permission": "调整城市速度需要房主或管理员权限。",
 	"block.livingcity.elevator": "电梯方块",
 	"block.livingcity.town_hall": "市政厅方块",

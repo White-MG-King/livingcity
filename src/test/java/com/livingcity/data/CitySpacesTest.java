@@ -28,6 +28,7 @@ public final class CitySpacesTest {
         gridPlansSurviveReload();
         gridPlanningResumesAcrossColdTerrain();
         initialBlockContainsTheCityHall();
+        strictGridKeepsItsSeededDimensions();
         committedDevelopmentStaysInsideTerritory();
         aggregatedBlocksOmitInteriorRoads();
         developmentDemandAndSharedBoundary();
@@ -178,6 +179,22 @@ public final class CitySpacesTest {
      * past the border, but committing must acquire the land first and must refuse as a whole when
      * the land cannot be obtained. A refusal must leave the territory untouched.
      */
+    private static void strictGridKeepsItsSeededDimensions() {
+        var registry = new CityRegistry();
+        var aspectRatios = new java.util.HashSet<Double>();
+        for (int i = 0; i < 12; i++) {
+            var city = registry.found(new BlockPos(i * 128 + 8, 64, -i * 64 + 8));
+            var grid = registry.gridPlanning().grid(city);
+            require(grid.spacingX() != grid.spacingZ(), "The strict grid was square");
+            aspectRatios.add((double) Math.max(grid.spacingX(), grid.spacingZ()) / Math.min(grid.spacingX(), grid.spacingZ()));
+        }
+        require(aspectRatios.size() > 1, "Changing the seed produced the same rectangular proportions");
+        var copy = CityRegistry.read(registry.writeNbt(new NbtCompound()));
+        require(copy.gridPlanning().snapshot().grids().equals(registry.gridPlanning().snapshot().grids()),
+                "A reload changed grid spacing or orientation");
+        System.out.println("LAYERED GRID PASS: rectangular proportions vary by city and persist");
+    }
+
     private static void committedDevelopmentStaysInsideTerritory() {
         var registry = new CityRegistry();
         var city = registry.found(new BlockPos(8, 64, 8));
@@ -271,7 +288,6 @@ public final class CitySpacesTest {
         var spec = citysim.RoadGrid.growthStreet(citysim.RoadGrid.Trait.standard(), false);
         var terrain = new CityGridPlanning.Terrain(64, 64, 0, 1, 0);
         var planning = grid.grid(city);
-        int x = 16, z = 16;
         // A 2x2 span: four base cells, one block, and no road crossing the middle.
         var span = new citysim.PlanningGrid.Span(0, 0, 2, 2);
         var geometry = planning.geometry(span, 64);
@@ -289,9 +305,9 @@ public final class CitySpacesTest {
         var block = grid.getBlock(grid.drawings(view).get(0).id());
         require(block != null && block.interior().size() == 1, "an aggregated block must have one interior");
         var land = block.interior().get(0);
-        // Two cells of 32 with a redline of 4 leave 60 clear blocks, and no interior road consumes it.
-        require(land.width() == 60 && land.depth() == 60,
-                "a 2x2 span must leave 60x60 clear, got " + land);
+        require(land.width() == planning.spacingX() * 2 - planning.redlineX()
+                        && land.depth() == planning.spacingZ() * 2 - planning.redlineZ(),
+                "a 2x2 span lost clear land between the enclosing roads: " + land);
         // No committed road may cross the interior.
         for (var street : grid.streets(view)) {
             var line = street.redline();
@@ -333,9 +349,12 @@ public final class CitySpacesTest {
                 63, citysim.LandSuitability.Usage.ORDINARY, settings);
         var changes = new java.util.ArrayList<String>();
         var grid = registry.gridPlanning();
+        var planning = grid.grid(city);
+        int minZ = (planning.lineZ(0) - planning.redlineZ()) >> 4;
+        int maxZ = (planning.lineZ(1) + planning.redlineZ() - 2) >> 4;
         for (int turn = 0; turn < 640 && grid.status(city.id).blocks() < target; turn++) {
             var ground = new CityGridPlanning.Ground(turn * 80L, 63, rect -> true,
-                    (x, z) -> corridor && (z < 0 || z > 2) ? water : flat);
+                    (x, z) -> corridor && (z < minZ || z > maxZ) ? water : flat);
             var result = grid.plan(city, ground, Long.MAX_VALUE);
             if (result.accepted()) changes.add(result.reason());
         }
@@ -389,10 +408,14 @@ public final class CitySpacesTest {
         var blocks = grid.drawings(view);
         int west = blocks.stream().flatMap(b -> b.ring().stream()).mapToInt(p -> p.x()).min().orElseThrow();
         int east = blocks.stream().flatMap(b -> b.ring().stream()).mapToInt(p -> p.x()).max().orElseThrow();
-        require(east - west >= 128 && grid.streets(view).stream().allMatch(s -> s.redline().z() >= 0
-                        && s.redline().maxZ() < 48), "Street growth crossed the water instead of using the dry corridor");
-        System.out.printf("STREET OBSTACLE PASS: %d blocks grew along %d blocks of dry land within the 48-block corridor%n",
-                blocks.size(), east - west);
+        var planning = grid.grid(trial.city());
+        int minZ = ((planning.lineZ(0) - planning.redlineZ()) >> 4) << 4;
+        int maxZ = (((planning.lineZ(1) + planning.redlineZ() - 2) >> 4) + 1) << 4;
+        require(blocks.size() == 8 && east - west >= 128 && grid.streets(view).stream().allMatch(s ->
+                        s.redline().z() >= minZ && s.redline().maxZ() < maxZ),
+                "Street growth crossed the water or failed to follow the dry corridor");
+        System.out.printf("STREET OBSTACLE PASS: %d blocks grew %d blocks along dry land within a %d-block corridor%n",
+                blocks.size(), east - west, maxZ - minZ);
     }
 
     private static void gridPlansSurviveReload() {

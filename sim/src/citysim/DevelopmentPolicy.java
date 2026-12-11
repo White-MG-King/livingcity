@@ -2,9 +2,9 @@ package citysim;
 
 /** Development preferences apply to new requests without rewriting existing reservations. */
 public enum DevelopmentPolicy {
-    STANDARD(100, 3, new StreetWeights(5.6, 1.5, 1.0, 1.4, 2.0, 0.30), 32, 1),
-    COMPACT(65, 2, new StreetWeights(5.1, 2.3, 1.3, 1.7, 2.3, 0.50), 24, 1),
-    EXPANSIVE(145, 4, new StreetWeights(7.0, 1.0, 0.9, 1.2, 1.7, 0.18), 40, 1);
+    STANDARD(100, 3, new StreetWeights(5.6, 1.5, 1.0, 1.4, 2.0, 0.30), 32, 2),
+    COMPACT(65, 2, new StreetWeights(5.1, 2.3, 1.3, 1.7, 2.3, 0.50), 24, 2),
+    EXPANSIVE(145, 4, new StreetWeights(7.0, 1.0, 0.9, 1.2, 1.7, 0.18), 40, 2);
 
     public enum Zone { RESIDENTIAL, COMMERCIAL, PRODUCTION, CIVIC, RESERVE }
 
@@ -36,6 +36,14 @@ public enum DevelopmentPolicy {
      * affects new districts: changing policy never reorganizes an existing grid.
      */
     public int gridSpacing() { return gridSpacing; }
+
+    public double[] gridAspectRatios() {
+        return switch (this) {
+            case COMPACT -> new double[]{1.15, 1.25, 1.35};
+            case STANDARD -> new double[]{1.2, 1.35, 1.5};
+            case EXPANSIVE -> new double[]{1.25, 1.4, 1.6};
+        };
+    }
 
     /**
      * Largest aggregation a policy will request when a pending building does not fit one cell.

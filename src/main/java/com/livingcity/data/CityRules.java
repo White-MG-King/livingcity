@@ -107,6 +107,10 @@ public final class CityRules {
     public void nextTerritory() { territory = next(TERRITORIES, territory); }
     public void nextEntities() { entities = next(ENTITIES, entities); }
     public void nextConstruction() { construction = next(CONSTRUCTION, construction); }
+    public void pauseConstruction(boolean paused) {
+        if (paused) construction = 0;
+        else if (construction == 0) construction = 192;
+    }
 
     public static boolean isExpansionCycle(long cycle) {
         return cycle > 0 && cycle % EXPANSION_INTERVAL == 0;

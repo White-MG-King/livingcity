@@ -20,6 +20,7 @@ final class CityLogicalDeliveryTest {
         legacyBackfill();
         newDelivery(BuildingKind.HOUSE);
         newDelivery(BuildingKind.WAREHOUSE);
+        parallelDelivery();
         System.out.println("LOGICAL DELIVERY PASS: 178 legacy homes, zero entity writes, blocked and resumed cycles, house/warehouse payment, and NBT reload");
     }
 
@@ -110,16 +111,19 @@ final class CityLogicalDeliveryTest {
         block(registry, city, 24, 8);
         registry.claim(city, 1, 0);
         require(registry.deliveryCycle().prepare(List.of(city), 30, Long.MAX_VALUE, pos -> true)
-                && p.reservedBuildingId > 0 && city.land.displayPlots(city).isEmpty(), "prepared plot not reserved or exposed too early");
-        int id = p.reservedBuildingId;
+                && reservedId(p) > 0 && city.land.displayPlots(city).isEmpty(), "prepared plot not reserved or exposed too early");
+        int id = reservedId(p);
         registry = reload(registry);
         city = registry.byId(1);
         ledger = city.harness().city;
         ledger.config.cyclesPerDay = Integer.MAX_VALUE;
-        ledger.roadOrders.clear();
-        require(city.land.development.prepared(id) && ledger.activeProject.reservedBuildingId == id,
+        ledger.clearRoadOrders();
+        require(city.land.development.prepared(id) && reservedId(ledger.activeProject) == id,
                 "prepared plot or payment identity lost");
         ledger.activeProject.paidHours = ledger.activeProject.requiredHours;
+        if (!ledger.activeProject.constructionUnits.isEmpty()) {
+            ledger.activeProject.constructionUnits.get(0).paidHours = ledger.activeProject.requiredHours;
+        }
         registry.deliveryCycle().commit(city);
         BuildingEntry row = ledger.buildings.stream().filter(b -> b.id == id).findFirst().orElseThrow();
         var definition = citysim.BuildingDefinitions.get(kind);
@@ -134,13 +138,78 @@ final class CityLogicalDeliveryTest {
                 "a repeated cycle charged the same delivery twice");
     }
 
+    private static int reservedId(citysim.CityLedger.Project project) {
+        return project.constructionUnits.isEmpty() ? project.reservedBuildingId
+                : project.constructionUnits.get(0).reservedBuildingId;
+    }
+
+    private static void parallelDelivery() {
+        var registry = new CityRegistry();
+        var city = registry.found(new BlockPos(8, 64, 8));
+        for (int z = 0; z < 5; z++) for (int x = 0; x < 6; x++) require(registry.claim(city, x, z), "district fixture");
+        block(registry, city, 24, 8);
+        block(registry, city, 64, 8);
+        var ledger = city.harness().city;
+        ledger.population = 500;
+        stock(city);
+        require(ledger.requestBuilding(BuildingKind.HOUSE, -1), "legacy housing request");
+        for (long id : registry.gridPlanning().roadIds(city.id)) {
+            registry.roadWorks().register(city, registry.roadNetwork().graph().segment(id));
+        }
+        while (registry.rules().construction() != 0) registry.rules().nextConstruction();
+
+        var save = registry.writeNbt(new NbtCompound());
+        var oldLedger = save.getCompound("cities").getCompound("1").getCompound("ledger");
+        oldLedger.putInt("schemaVersion", 6);
+        var oldProject = oldLedger.getCompound("activeProject");
+        oldProject.putInt("n", 3);
+        oldProject.putDouble("requiredHours", ledger.config.houseBuildHours * 3);
+        oldProject.putDouble("paidHours", 12);
+
+        registry = CityRegistry.read(save);
+        city = registry.byId(1);
+        ledger = city.harness().city;
+        require(registry.deliveryCycle().prepare(List.of(city), 1, Long.MAX_VALUE, pos -> true), "parallel plot preparation");
+        var project = ledger.activeProject;
+        var ids = project.constructionUnits.stream().map(unit -> unit.reservedBuildingId)
+                .filter(city.land.development::prepared).toList();
+        require(ids.size() >= 2 && ids.stream().distinct().count() == ids.size(), "parallel units need distinct plots");
+        require(project.constructionUnits.get(0).paidHours == 12 && city.land.displayPlots(city).isEmpty(),
+                "legacy paid hours or hidden reservation changed");
+
+        registry = reload(registry);
+        city = registry.byId(1);
+        ledger = city.harness().city;
+        ledger.config.cyclesPerDay = Integer.MAX_VALUE;
+        var resumed = ledger.activeProject;
+        require(registry.rules().construction() == 0 && ids.stream().allMatch(city.land.development::prepared)
+                && resumed.constructionUnits.get(0).paidHours == 12, "parallel reservation or labor did not round-trip");
+        registry.deliveryCycle().commit(city);
+        long progressing = resumed.constructionUnits.stream().filter(unit -> unit.paidHours > 0).count();
+        require(progressing >= 2, "one logical round did not fund independent units");
+        long complete = 0;
+        for (int tick = 20; tick <= 1600 && complete < ids.size(); tick += 20) {
+            require(registry.deliveryCycle().prepare(List.of(city), tick, Long.MAX_VALUE, pos -> true), "round did not resolve");
+            registry.deliveryCycle().commit(city);
+            complete = ledger.buildings.stream().filter(row -> ids.contains(row.id)).count();
+        }
+        require(complete == ids.size() && ids.stream().allMatch(city.land.displayPlots(city)::containsKey)
+                && city.anchorCount() == 0, "legacy batch failed to deliver its distinct logical locations");
+        var view = new Rect(0, 0, 128, 128);
+        var roads = registry.gridPlanning().streets(view);
+        require(roads.stream().anyMatch(road -> road.state().equals("DELIVERED"))
+                && roads.stream().noneMatch(road -> road.phase().equals("BUILT")),
+                "Paid roads did not enter the logical graph independently of the writer");
+        System.out.printf("PARALLEL DELIVERY PASS: %d reserved homes, logical road delivery and save migration%n", complete);
+    }
+
     private static void stock(CityData city) {
         var ledger = city.harness().city;
         ledger.economy.setFood(200_000);
         ledger.economy.credit(Stockpile.stacks("minecraft:oak_planks", 256, 64), 0);
         ledger.economy.credit(Stockpile.stacks(CityEconomy.STONE, 256, 64), 0);
         ledger.economy.refresh(ledger);
-        ledger.roadOrders.clear();
+        ledger.clearRoadOrders();
     }
 
     private static void block(CityRegistry registry, CityData city, int x, int z) {
@@ -152,8 +221,9 @@ final class CityLogicalDeliveryTest {
         var edges = List.of(new RoadGrid.Edge(a,b,spec), new RoadGrid.Edge(b,c,spec),
                 new RoadGrid.Edge(c,d,spec), new RoadGrid.Edge(d,a,spec));
         var terrain = new CityGridPlanning.Terrain(64,64,0,1,0);
-        require(registry.gridPlanning().reserve(city.id, edges, List.of(), List.of(new Rect(x+1,z+1,31,31)),
-                area -> terrain, "fixed flat fixture").accepted(), "could not seed a district");
+        var result = registry.gridPlanning().reserve(city.id, edges, List.of(), List.of(new Rect(x+1,z+1,31,31)),
+                area -> terrain, "fixed flat fixture");
+        require(result.accepted(), "could not seed a district at " + x + "," + z + ": " + result.reason());
     }
 
     private static CityRegistry reload(CityRegistry registry) {

@@ -156,7 +156,7 @@ final class OfflineCheckpoint {
                 int building = Integer.parseInt(key);
                 long plot = prepared.getLong(key);
                 require(town.chunks.contains(plot) && !town.lots.contains(plot) && !town.preparedPlots.containsValue(plot)
-                        && (ownsPlot(ledger.activeProject, building) || ownsPlot(ledger.deferredProject, building)));
+                        && ledger.constructionProjects().stream().anyMatch(project -> ownsPlot(project, building)));
                 town.preparedPlots.put(building, plot);
             }
             for (long path : record.getLongArray("offlineRoads")) town.roads.add(Town.position(path));
@@ -190,7 +190,7 @@ final class OfflineCheckpoint {
     }
 
     private static boolean ownsPlot(CityLedger.Project project, int id) {
-        return project != null && project.reservedBuildingId == id;
+        return project.reservedBuildingId == id || project.constructionUnits.stream().anyMatch(unit -> unit.reservedBuildingId == id);
     }
 
     private static void restoreVoyages(NbtCompound root, OfflineWorld world) {

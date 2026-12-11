@@ -67,6 +67,7 @@ final class CityGridSave {
             row.putInt("city", grid.city());
             row.putIntArray("grid", new int[]{grid.originX(), grid.originZ(), grid.spacingX(), grid.spacingZ(),
                     grid.redlineX(), grid.redlineZ()});
+            if (grid.strict()) row.putBoolean("strict", true);
             grids.add(row);
         }
         tag.put("grids", grids);
@@ -138,7 +139,7 @@ final class CityGridSave {
             if (v.length != 6 || city < 1 || !gridCities.add(city)) {
                 throw new IllegalArgumentException("Invalid city planning grid");
             }
-            grids.add(new CityGridPlanning.GridSetting(city, v[0], v[1], v[2], v[3], v[4], v[5]));
+            grids.add(new CityGridPlanning.GridSetting(city, v[0], v[1], v[2], v[3], v[4], v[5], row.getBoolean("strict")));
         }
         return new CityGridPlanning.Save(next, roads, List.copyOf(blocks), List.copyOf(settings), tests, List.copyOf(grids));
     }

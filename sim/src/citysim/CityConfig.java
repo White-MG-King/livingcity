@@ -20,7 +20,8 @@ public class CityConfig {
     public double minLightHours = 0.0;           // 最低光照预留（V1 无头端为 0，MC 侧接入光照审计后启用）
 
     // ---- 分期切片（Kimi #12/#18 裁决） ----
-    public double sliceCap = 4.0;   // 分期切片上限 4 工时（是上限非入场门槛）
+    public double sliceCap = 4.0;   // 工程复核间隔（工时）
+    public double constructionCrewEfficiency = 1.5; // 科技或设备可调整单工地有效工效
     public double switchEpsilon = 0.10; // 换档需 10% 成本改善（ε10% 裁决）
 
     // ---- 三笔账（账 1 TCO） ----
@@ -72,6 +73,7 @@ public class CityConfig {
         p.setProperty("pointsPerWorkHour", Double.toString(pointsPerWorkHour));
         p.setProperty("hoursPerCitizenPerCycle", Double.toString(hoursPerCitizenPerCycle));
         p.setProperty("sliceCap", Double.toString(sliceCap));
+        p.setProperty("constructionCrewEfficiency", Double.toString(constructionCrewEfficiency));
         p.setProperty("switchEpsilon", Double.toString(switchEpsilon));
         p.setProperty("lifespanCycles", Integer.toString(lifespanCycles));
         p.setProperty("houseBuildHours", Double.toString(houseBuildHours));
@@ -100,6 +102,8 @@ public class CityConfig {
         pointsPerWorkHour = dblOf(p, "pointsPerWorkHour", pointsPerWorkHour);
         hoursPerCitizenPerCycle = dblOf(p, "hoursPerCitizenPerCycle", hoursPerCitizenPerCycle);
         sliceCap = dblOf(p, "sliceCap", sliceCap);
+        double efficiency = dblOf(p, "constructionCrewEfficiency", constructionCrewEfficiency);
+        if (Double.isFinite(efficiency) && efficiency > 0) constructionCrewEfficiency = efficiency;
         switchEpsilon = dblOf(p, "switchEpsilon", switchEpsilon);
         lifespanCycles = intOf(p, "lifespanCycles", lifespanCycles);
         houseBuildHours = dblOf(p, "houseBuildHours", houseBuildHours);

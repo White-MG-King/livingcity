@@ -78,7 +78,6 @@ public final class CityRoadWorks {
     private final Map<Long, String> builtJunctions = new HashMap<>();
     private final Map<Integer, Set<Integer>> connectedSites = new HashMap<>();
     private final Map<Integer, Long> connectorScanAt = new HashMap<>();
-    private final Map<Integer, Long> settleAt = new HashMap<>();
     private final Map<Integer, LinkedHashSet<Integer>> pendingConnectors = new HashMap<>();
     private final Map<Integer, String> status = new HashMap<>();
 
@@ -203,10 +202,6 @@ public final class CityRoadWorks {
     public void tick(ServerWorld world, CityData city, int budget, long deadline) {
         if (city == null || !city.isFounded() || budget <= 0) return;
         long now = world.getTime();
-        if (now >= settleAt.getOrDefault(city.id, 0L)) {
-            settle(city);
-            settleAt.put(city.id, now + 5);
-        }
         tickConnectors(world, city, budget, deadline, now);
         Work work = select(city, now);
         if (work == null) {
@@ -294,38 +289,43 @@ public final class CityRoadWorks {
 
     // ================= logical delivery and upgrades =================
 
-    /** Applies paid road orders to the logical graph. Safe without a loaded world. */
+    /** Applies paid road orders in the same logical turn, with no world access. */
+    void settlePaid(CityData city) {
+        for (long id : city.harness().city.drainPaidRoads()) settle(city, id);
+    }
+
+    /** Reconciles legacy saved payment with the restored graph. */
     public void settle(CityData city) {
-        var ledger = city.harness().city;
-        for (long id : registry.gridPlanning().roadIds(city.id)) {
-            var segment = graph().segment(id);
-            if (segment == null || segment.legacy() || segment.state() == RoadNetwork.State.CANCELLED) continue;
-            var order = ledger.roadOrder(id);
-            if (order == null) {
-                if (segment.state() == RoadNetwork.State.PLANNED && register(city, segment)) registry.markDirty();
-                continue;
+        for (long id : registry.gridPlanning().roadIds(city.id)) settle(city, id);
+    }
+
+    private void settle(CityData city, long id) {
+        var segment = graph().segment(id);
+        if (segment == null || segment.legacy() || segment.state() == RoadNetwork.State.CANCELLED) return;
+        var order = city.harness().city.roadOrder(id);
+        if (order == null) {
+            if (segment.state() == RoadNetwork.State.PLANNED && register(city, segment)) registry.markDirty();
+            return;
+        }
+        if (!order.delivered) return;
+        if (segment.state() == RoadNetwork.State.PLANNED) {
+            if (graph().deliver(city.id, id)) {
+                works.computeIfAbsent(id, Work::new);
+                status.put(city.id, "道路逻辑已交付，等待实体施工");
+                registry.markDirty();
             }
-            if (!order.delivered) continue;
-            if (segment.state() == RoadNetwork.State.PLANNED) {
-                if (graph().deliver(city.id, id)) {
-                    works.computeIfAbsent(id, Work::new);
-                    status.put(city.id, "道路逻辑已交付，等待实体施工");
-                    registry.markDirty();
-                }
-                continue;
-            }
-            if (segment.state() == RoadNetwork.State.DELIVERED && order.targetLevel > segment.spec().level()) {
-                int at = order.targetLevel - 1;
-                if (at < 0 || at >= RoadGrid.Level.values().length) continue;
-                var target = RoadGrid.upgraded(segment.spec(), RoadGrid.Level.values()[at]);
-                if (target != null && graph().upgradeDelivered(city.id, id, target)) {
-                    var work = works.computeIfAbsent(id, Work::new);
-                    work.cursor = 0;
-                    work.blocked = null;
-                    status.put(city.id, "道路断面升级开始施工");
-                    city.markDirty();
-                }
-            }
+            return;
+        }
+        if (segment.state() != RoadNetwork.State.DELIVERED || order.targetLevel <= segment.spec().level()) return;
+        int at = order.targetLevel - 1;
+        if (at < 0 || at >= RoadGrid.Level.values().length) return;
+        var target = RoadGrid.upgraded(segment.spec(), RoadGrid.Level.values()[at]);
+        if (target != null && graph().upgradeDelivered(city.id, id, target)) {
+            var work = works.computeIfAbsent(id, Work::new);
+            work.cursor = 0;
+            work.blocked = null;
+            status.put(city.id, "道路断面升级开始施工");
+            city.markDirty();
         }
     }
 

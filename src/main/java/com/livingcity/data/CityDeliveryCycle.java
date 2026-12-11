@@ -1,6 +1,5 @@
 package com.livingcity.data;
 
-import citysim.DevelopmentPolicy;
 import citysim.PlannerCycle;
 import net.minecraft.util.math.BlockPos;
 
@@ -10,46 +9,56 @@ import java.util.function.Predicate;
 
 /** Prepares necessary plot decisions before the ledger's single server-thread commit. */
 public final class CityDeliveryCycle {
-    private static final int MAX_WAIT_TICKS = 12;
-    private static final int CITY_SLICES = 4;
-    private final ArrayDeque<CityData> pending = new ArrayDeque<>();
+    private static final int MAX_IDLE_TICKS = 12;
+    private record Pending(CityData city, boolean primed) {}
+
+    private final ArrayDeque<Pending> pending = new ArrayDeque<>();
     private boolean open;
-    private long started, rotation;
+    private long lastProgress, rotation;
 
     public boolean prepare(List<CityData> cities, long tick, long deadline, Predicate<BlockPos> inside) {
         if (!open) {
             open = true;
-            started = tick;
+            lastProgress = tick;
             if (!cities.isEmpty()) {
                 int first = Math.floorMod(rotation++, cities.size());
                 for (int i = 0; i < cities.size(); i++) {
                     var city = cities.get((first + i) % cities.size());
-                    if (needsPlot(city)) pending.add(city);
+                    if (city.isFounded() && !city.harness().city.constructionProjects().isEmpty()) {
+                        pending.add(new Pending(city, false));
+                    }
                 }
             }
         }
-        int slices = Math.min(CITY_SLICES, pending.size());
-        for (int i = 0; i < slices && System.nanoTime() < deadline; i++) {
-            var city = pending.removeFirst();
+        while (!pending.isEmpty() && System.nanoTime() < deadline) {
+            var entry = pending.removeFirst();
+            var city = entry.city();
+            if (!entry.primed()) {
+                PlannerCycle.prepareConstruction(city.harness().city);
+                if (!city.land.development.needsPlot(city, tick)) {
+                    lastProgress = tick;
+                    continue;
+                }
+            }
+            long progress = city.land.development.searchProgress();
             var result = city.land.development.prepareProject(city, tick, deadline, inside);
-            if (result == CityDevelopment.Preparation.IN_PROGRESS) pending.addLast(city);
+            if (result != CityDevelopment.Preparation.IN_PROGRESS
+                    || city.land.development.searchProgress() != progress) lastProgress = tick;
+            if (result == CityDevelopment.Preparation.IN_PROGRESS
+                    || result == CityDevelopment.Preparation.SUCCEEDED && city.land.development.needsPlot(city, tick)) {
+                pending.addLast(new Pending(city, true));
+            }
         }
-        if (!pending.isEmpty() && tick - started < MAX_WAIT_TICKS) return false;
-        while (!pending.isEmpty()) pending.removeFirst().land.development.deferProject();
+        if (!pending.isEmpty() && tick - lastProgress < MAX_IDLE_TICKS) return false;
+        while (!pending.isEmpty()) pending.removeFirst().city().land.development.deferProject();
         open = false;
         return true;
-    }
-
-    private static boolean needsPlot(CityData city) {
-        var project = city.harness().city.activeProject;
-        return city.isFounded() && !city.land.hallMissing && project != null && !project.paused
-                && project.targetId < 0 && DevelopmentPolicy.ordinary(project.kind)
-                && !city.land.development.prepared(project.reservedBuildingId);
     }
 
     public void commit(CityData city) {
         PlannerCycle.step(city.harness().city, city.land.development::prepared);
         city.land.development.afterCycle(city);
+        city.registry.roadWorks().settlePaid(city);
     }
 
     public void backfill(CityData city, long tick, long deadline, Predicate<BlockPos> inside) {
@@ -58,7 +67,7 @@ public final class CityDeliveryCycle {
 
     public String status(CityData city) {
         var development = city.land.development;
-        return (open && pending.contains(city) ? "核心回合等待选址 · " : "")
+        return (open && pending.stream().anyMatch(entry -> entry.city() == city) ? "核心回合等待选址 · " : "")
                 + development.decisionReason(city) + " · 待物化 " + development.materializationCount();
     }
 }

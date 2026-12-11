@@ -140,6 +140,14 @@ tasks.named('ledgerSaveTest', JavaExec) {
     jvmArgumentProviders.add(namedMinecraftAccess)
 }
 
+tasks.register('constructionScaleBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Compare fixed construction workloads across city populations'
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'com.livingcity.data.ConstructionScaleBenchmark'
+}
+
 tasks.register('growthMeasurement', JavaExec) {
     group = 'verification'
     description = 'Measure flat-terrain growth quality: road length per area, boundary sharing and two-dimensional growth'

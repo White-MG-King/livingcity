@@ -15,7 +15,12 @@ import java.util.Set;
  */
 public class CityLedger {
 
-    /** 在建工程（分期切片，沉没工时不迁移——换档只在验收点）。 */
+    public static final class ConstructionUnit {
+        public int reservedBuildingId = -1;
+        public double paidHours;
+    }
+
+    /** 一个批次中的单栋工程可以独立预约、付工时和交付。 */
     public static class Project {
         public final BuildingKind kind;
         public final int n;               // 本档数量 N=⌈gap/capacity⌉
@@ -28,6 +33,7 @@ public class CityLedger {
         public int targetId = -1, targetLevel = 1;
         /** Identity of the next new building and its prepared logical plot, if required by the adapter. */
         public int reservedBuildingId = -1;
+        public final List<ConstructionUnit> constructionUnits = new ArrayList<>();
 
         Project(BuildingKind kind, int n, double requiredHours) {
             this.kind = kind; this.n = n; this.requiredHours = requiredHours;
@@ -116,14 +122,18 @@ public class CityLedger {
     }
     public void enableEconomy() { economy.enable(this); }
     public boolean requestBuilding(BuildingKind kind,int target) {
-        if(!economy.enabled || activeProject!=null || !BuildingDefinitions.exists(kind) || kind==BuildingKind.PORT)return false;
+        if (!economy.enabled || !BuildingDefinitions.exists(kind) || kind == BuildingKind.PORT) return false;
+        for (var project : constructionProjects()) if (project.kind == kind && project.targetId == target) return false;
         var p=new Project(kind,1,target>=0?40:kind.buildHours(config));
         if(target>=0) {
             var entry=buildings.stream().filter(b->b.id==target && b.kind==kind && b.state==BuildingEntry.State.ACTIVE).findFirst().orElse(null);
             if(entry==null||entry.level>=BuildingDefinitions.get(kind).maxLevel())return false;
             p.targetId=target;p.targetLevel=entry.level+1;
         }
-        activeProject=p;chronicle.log(dayCount,kind.displayName+(target>=0?"升级":"建设")+"已入队");return true;
+        if (activeProject == null) activeProject = p;
+        else additionalProjects.add(p);
+        chronicle.log(dayCount, kind.displayName + (target >= 0 ? "升级" : "建设") + "已入队");
+        return true;
     }
 
     /**
@@ -136,7 +146,7 @@ public class CityLedger {
         if (existing != null) {
             if (!existing.delivered || targetLevel <= existing.targetLevel) return false;
         }
-        roadOrders.put(id, new RoadOrder(id, targetLevel, requiredHours, timber, stone));
+        restoreRoadOrder(new RoadOrder(id, targetLevel, requiredHours, timber, stone));
         return true;
     }
 
@@ -146,19 +156,40 @@ public class CityLedger {
         if (existing == null || existing.delivered) return false;
         var replaced = new RoadOrder(id, existing.targetLevel, requiredHours, timber, stone);
         replaced.paidHours = Math.min(existing.paidHours, requiredHours);
-        roadOrders.put(id, replaced);
+        restoreRoadOrder(replaced);
         return true;
     }
 
     public RoadOrder roadOrder(long id) { return roadOrders.get(id); }
 
     public boolean cancelRoad(long id) {
-        return roadOrders.remove(id) != null;
+        pendingRoadPayments.remove(id);
+        newlyPaidRoads.remove(id);
+        return roadOrderIndex.remove(id) != null;
+    }
+
+    public void restoreRoadOrder(RoadOrder order) {
+        roadOrderIndex.put(order.id, order);
+        if (order.delivered) pendingRoadPayments.remove(order.id);
+        else pendingRoadPayments.add(order.id);
+    }
+
+    public void clearRoadOrders() {
+        roadOrderIndex.clear();
+        pendingRoadPayments.clear();
+        newlyPaidRoads.clear();
+    }
+
+    public List<Long> drainPaidRoads() {
+        if (newlyPaidRoads.isEmpty()) return List.of();
+        var paid = List.copyOf(newlyPaidRoads);
+        newlyPaidRoads.clear();
+        return paid;
     }
 
     /** Hours still needed by the next order in the sequential payment queue. */
     public double pendingRoadHours() {
-        for (var order : roadOrders.values()) if (!order.delivered) return order.remaining();
+        for (var id : pendingRoadPayments) return roadOrders.get(id).remaining();
         return 0;
     }
 
@@ -169,20 +200,32 @@ public class CityLedger {
      *
      * @return hours actually spent
      */
-    public double payRoads(double hours) {
+    public double payRoads(double hours) { return payRoads(hours, false); }
+
+    double payRoads(double hours, boolean perSiteCapacity) {
         double available = Math.max(0, hours), spent = 0;
-        for (var order : List.copyOf(roadOrders.values())) {
-            if (order.delivered) continue;
+        for (var iterator = pendingRoadPayments.iterator(); iterator.hasNext();) {
+            var order = roadOrders.get(iterator.next());
+            if (perSiteCapacity && (timber < order.timber || stone < order.stone)) continue;
             if (order.paidHours < order.requiredHours - 1e-9) {
-                if (available <= 1e-9) break;
-                double use = Math.min(available, order.requiredHours - order.paidHours);
+                if (available <= 1e-9) {
+                    if (perSiteCapacity) continue;
+                    break;
+                }
+                double capacity = perSiteCapacity ? config.constructionCrewEfficiency * Math.sqrt(Math.max(1, order.requiredHours))
+                        : Double.POSITIVE_INFINITY;
+                double use = Math.min(Math.min(available, capacity), order.remaining());
                 order.paidHours += use;
                 available -= use;
                 spent += use;
             }
-            if (order.paidHours < order.requiredHours - 1e-9) break;
-            if (!payRoadMaterials(order)) break;
+            if (order.paidHours < order.requiredHours - 1e-9 || !payRoadMaterials(order)) {
+                if (perSiteCapacity) continue;
+                break;
+            }
             order.delivered = true;
+            iterator.remove();
+            newlyPaidRoads.add(order.id);
             chronicle.log(dayCount, "道路 #" + order.id + (order.targetLevel > 0 ? " 段升级" : "") + "逻辑交付");
         }
         return spent;
@@ -273,9 +316,31 @@ public class CityLedger {
     public Project activeProject = null;
     /** 住房应急工程和原工地交替施工；让位的一方保留已付款与逐栋交付进度。 */
     public Project deferredProject = null;
+    public final List<Project> additionalProjects = new ArrayList<>();
+
+    public List<Project> constructionProjects() {
+        if (additionalProjects.isEmpty()) {
+            if (activeProject == null) return deferredProject == null ? List.of() : List.of(deferredProject);
+            return deferredProject == null ? List.of(activeProject) : List.of(activeProject, deferredProject);
+        }
+        var projects = new ArrayList<Project>(additionalProjects.size() + 2);
+        if (activeProject != null) projects.add(activeProject);
+        if (deferredProject != null) projects.add(deferredProject);
+        projects.addAll(additionalProjects);
+        return projects;
+    }
+
+    void completeProject(Project project) {
+        if (activeProject == project) activeProject = null;
+        else if (deferredProject == project) deferredProject = null;
+        else additionalProjects.remove(project);
+    }
     public HardEvent hardEvent = null;
-    /** Order of first payment; roads use surplus labour only and never displace a building project. */
-    public final LinkedHashMap<Long, RoadOrder> roadOrders = new LinkedHashMap<>();
+    /** Road history remains in the save; only outstanding orders are considered each round. */
+    private final LinkedHashMap<Long, RoadOrder> roadOrderIndex = new LinkedHashMap<>();
+    private final Set<Long> pendingRoadPayments = new java.util.LinkedHashSet<>();
+    private final List<Long> newlyPaidRoads = new ArrayList<>();
+    public final java.util.Map<Long, RoadOrder> roadOrders = java.util.Collections.unmodifiableMap(roadOrderIndex);
 
     public final Chronicle chronicle = new Chronicle();
 
@@ -288,6 +353,7 @@ public class CityLedger {
     public double totalFarmHours = 0;
     public double totalOpsHours = 0;
     public double totalBuildHours = 0;
+    public double lastConstructionCapacity, lastBuildingHours, lastRoadHours;
     public double totalIdleHours = 0;
 
     /** 事件通道（V1 桩：严冬已接，其余 M3）。 */

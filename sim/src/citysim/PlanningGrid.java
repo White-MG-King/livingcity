@@ -110,6 +110,48 @@ public final class PlanningGrid {
         return redline;
     }
 
+    /**
+     * Creates a rectangular grid whose proportions and orientation are derived from a city seed.
+     *
+     * <p>The aspect ratio is drawn from a configurable list, so different cities show visibly
+     * different rectangular proportions instead of sharing a square default. The long axis
+     * orientation is drawn from the same seed. Only the resulting X/Z spacing is persisted, which
+     * keeps the layout stable for the whole life of the city.
+     *
+     * <p>The geometric mean of the two sides stays at the requested spacing, so a district keeps
+     * the intended block size while gaining a rectangular proportion. Both sides stay inside the
+     * road geometry limits, so a seeded grid can always be committed as an ordinary block.
+     *
+     * @param aspectRatios candidate long/short ratios, each strictly above one
+     */
+    public static PlanningGrid seeded(int x, int z, int spacing, int redline, double[] aspectRatios, long seed) {
+        if (aspectRatios == null || aspectRatios.length == 0) {
+            throw new IllegalArgumentException("Missing grid aspect ratios");
+        }
+        var random = new java.util.SplittableRandom(seed);
+        double ratio = aspectRatios[Math.floorMod(random.nextInt(), aspectRatios.length)];
+        if (!Double.isFinite(ratio) || ratio <= 1) throw new IllegalArgumentException("Expected a rectangular grid");
+        int minSide = Math.max(RoadGrowth.MIN_SIDE, redline + 10);
+        if (minSide > RoadGrowth.MAX_SIDE - 4) throw new IllegalArgumentException("Redline too wide for street blocks");
+        int shortSide = clamp((int) Math.round(spacing / Math.sqrt(ratio)), minSide, RoadGrowth.MAX_SIDE - 4);
+        int longSide = clamp((int) Math.round(shortSide * ratio), shortSide + 2, RoadGrowth.MAX_SIDE);
+        boolean longX = random.nextBoolean();
+        return centeredOn(x, z, longX ? longSide : shortSide, longX ? shortSide : longSide, redline, redline);
+    }
+
+    private static int clamp(int value, int low, int high) {
+        return Math.max(low, Math.min(high, value));
+    }
+
+    /** The Chebyshev distance from the administrative cell. */
+    public static int layer(Cell cell) { return Math.max(Math.abs(cell.i()), Math.abs(cell.j())); }
+
+    /** The four side-adjacent cells of a base cell, in a stable order. */
+    public static List<Cell> neighbors(Cell cell) {
+        return List.of(new Cell(cell.i() - 1, cell.j()), new Cell(cell.i() + 1, cell.j()),
+                new Cell(cell.i(), cell.j() - 1), new Cell(cell.i(), cell.j() + 1));
+    }
+
     public int originX() { return originX; }
     public int originZ() { return originZ; }
     public int spacingX() { return spacingX; }

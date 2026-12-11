@@ -97,12 +97,25 @@ public final class CityEconomy {
         refresh(city);return used;
     }
     public int costPlanks(CityLedger city,BuildingKind kind) { return BuildingDefinitions.get(kind).planks(); }
+    static int constructionGold(BuildingKind kind) { return kind == BuildingKind.CASTLE ? 8 : 0; }
+
     public boolean pay(CityLedger city, BuildingKind kind) {
-        var def=BuildingDefinitions.get(kind);if(def==null)return false;
-        int gold=kind==BuildingKind.CASTLE?8:0;
-        if(planks()<def.planks() || stone()<def.stone() || stock.count("minecraft:gold_ingot")<gold)return false;
-        stock.take(plankTypes(),def.planks());stock.take(STONE,def.stone());stock.take("minecraft:gold_ingot",gold);
-        refresh(city);return true;
+        if (!payConstructionMaterials(kind)) return false;
+        refresh(city);
+        return true;
+    }
+
+    /** Building batches refresh projected stock once before road orders are considered. */
+    boolean payConstructionMaterials(BuildingKind kind) {
+        var definition = BuildingDefinitions.get(kind);
+        if (definition == null) return false;
+        int wood = definition.planks(), stone = definition.stone(), gold = constructionGold(kind);
+        if (wood > 0 && planks() < wood || stone > 0 && stone() < stone
+                || gold > 0 && stock.count("minecraft:gold_ingot") < gold) return false;
+        if (wood > 0) stock.take(plankTypes(), wood);
+        if (stone > 0) stock.take(STONE, stone);
+        if (gold > 0) stock.take("minecraft:gold_ingot", gold);
+        return true;
     }
     public double runIndustry(CityLedger city,double budget) {
         resize(city,0);
