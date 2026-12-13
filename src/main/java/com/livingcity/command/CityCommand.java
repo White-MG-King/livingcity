@@ -120,6 +120,13 @@ public final class CityCommand {
 									.then(CommandManager.argument("value", IntegerArgumentType.integer(0, 100000))
 											.executes(ctx -> debugPopulation(ctx.getSource(),
 													IntegerArgumentType.getInteger(ctx, "value")))))
+							.then(CommandManager.literal("territory")
+									.executes(ctx -> debugTerritory(ctx.getSource(), null, null))
+									.then(CommandManager.literal("unlimited")
+											.executes(ctx -> debugTerritory(ctx.getSource(), null, Boolean.TRUE)))
+									.then(CommandManager.argument("value", IntegerArgumentType.integer(32, 4096))
+											.executes(ctx -> debugTerritory(ctx.getSource(),
+													IntegerArgumentType.getInteger(ctx, "value"), null))))
 							.then(CommandManager.literal("food")
 									.then(CommandManager.argument("points", IntegerArgumentType.integer(0, 100_000_000))
 											.executes(ctx -> debugFood(ctx.getSource(),
@@ -471,6 +478,21 @@ public final class CityCommand {
 		registry.rules().pauseConstruction(paused);
 		registry.markDirty();
 		source.sendFeedback(() -> Text.literal("[调试] 实体方块写入 " + (paused ? "暂停" : "启用")), false);
+		return 1;
+	}
+
+	private static int debugTerritory(ServerCommandSource source, Integer value, Boolean unlimited) {
+		var registry = CityRegistry.get(source.getServer());
+		var rules = registry.rules();
+		String before = rules.unlimited() ? "无限" : Integer.toString(rules.territory());
+		if (unlimited != null) {
+			rules.setTerritoryUnlimited(unlimited);
+		} else if (value != null) {
+			rules.setTerritory(value);
+		}
+		registry.markDirty();
+		String after = rules.unlimited() ? "无限" : Integer.toString(rules.territory());
+		source.sendFeedback(() -> Text.literal("[调试] 领地上限 " + before + " → " + after), false);
 		return 1;
 	}
 

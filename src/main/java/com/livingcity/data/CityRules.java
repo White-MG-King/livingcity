@@ -101,6 +101,14 @@ public final class CityRules {
 
     public boolean mayExpand(int owned) { return unlimited || owned < territory; }
     public void toggleUnlimited() { unlimited = !unlimited; }
+
+    /** Debug/testing hook: sets a finite territory limit and clears the unlimited flag. */
+    public void setTerritory(int limit) {
+        territory = Math.max(32, Math.min(4096, limit));
+        unlimited = false;
+    }
+
+    public void setTerritoryUnlimited(boolean on) { unlimited = on; }
     public void toggleTimedExpansion() { timedExpansion = !timedExpansion; }
     public void toggleAutomaticAdmissions() { automaticAdmissions = !automaticAdmissions; }
     public void setAutomaticColonization(boolean enabled) { automaticColonization = enabled; }
@@ -146,7 +154,7 @@ public final class CityRules {
         timedExpansion = readTimedExpansion(nbt);
         automaticAdmissions = nbt.getBoolean("automaticAdmissions");
         automaticColonization = nbt.getBoolean("automaticColonization");
-        if (nbt.contains("territory")) territory = Math.max(32, Math.min(512, nbt.getInt("territory")));
+        if (nbt.contains("territory")) territory = Math.max(32, Math.min(4096, nbt.getInt("territory")));
         if (nbt.contains("entities")) entities = Math.max(0, Math.min(200, nbt.getInt("entities")));
         if (nbt.contains("construction")) {
             int saved = nbt.getInt("construction");
