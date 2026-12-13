@@ -912,6 +912,7 @@ public final class CityMapTerrain {
         var m = new java.util.LinkedHashMap<String, Object>();
         String code;
         if (zh.contains("核心回合等待选址")) code = "AWAITING_SITE";
+        else if (zh.contains("等待空间需求")) code = "WAITING_SPACE_DEMAND";
         else if (zh.contains("等待建设需求")) code = "WAITING_DEMAND";
         else if (zh.contains("建筑已落成")) code = "BUILDINGS_COMPLETE";
         else if (zh.contains("没有合法临街地块")) code = "BLOCKED_NO_FRONTAGE";
@@ -963,6 +964,48 @@ public final class CityMapTerrain {
         counters.put("retries", diagRetries.get());
         counters.put("unknownRefresh", diagUnknownRefresh.get());
         terrain.put("counters", counters);
+        // Phase 4 audit: age/priority/load/city breakdown of every incomplete land task.
+        var audit = landWork.audit();
+        var buckets = new java.util.LinkedHashMap<String, Object>();
+        int[] ages = new int[5]; // <1s, <10s, <60s, <10m, >=10m
+        var perPriority = new java.util.LinkedHashMap<String, Object>();
+        int flight = 0;
+        for (var entry : audit) {
+            if (entry.inFlight()) { flight++; continue; }
+            long sec = entry.ageNanos() / 1_000_000_000L;
+            ages[sec < 1 ? 0 : sec < 10 ? 1 : sec < 60 ? 2 : sec < 600 ? 3 : 4]++;
+            var p = perPriority.computeIfAbsent(entry.priority().name(), k -> new int[2]);
+            ((int[]) p)[0]++;
+        }
+        var ageHistogram = new java.util.LinkedHashMap<String, Object>();
+        ageHistogram.put("<1s", ages[0]);
+        ageHistogram.put("<10s", ages[1]);
+        ageHistogram.put("<60s", ages[2]);
+        ageHistogram.put("<10m", ages[3]);
+        ageHistogram.put(">=10m", ages[4]);
+        buckets.put("queuedAges", ageHistogram);
+        buckets.put("perPriority", perPriority);
+        buckets.put("inFlight", flight);
+        buckets.put("background", landWork.background());
+        buckets.put("coalescedTotal", landWork.metrics().coalesced());
+        var oldestList = new java.util.ArrayList<Map<String, Object>>();
+        var sorted = new java.util.ArrayList<>(audit);
+        sorted.sort((a, b) -> Long.compare(b.ageNanos(), a.ageNanos()));
+        for (int i = 0; i < sorted.size() && i < 8; i++) {
+            var entry = sorted.get(i);
+            var req = entry.key();
+            var owner = registry.owner(req.x(), req.z());
+            var m = new java.util.LinkedHashMap<String, Object>();
+            m.put("chunk", List.of(req.x(), req.z()));
+            m.put("priority", entry.priority().name());
+            m.put("ageSec", entry.ageNanos() / 1_000_000_000L);
+            m.put("inFlight", entry.inFlight());
+            m.put("city", owner == null ? 0 : owner.id);
+            m.put("loaded", world.getChunkManager().getWorldChunk(req.x(), req.z()) != null);
+            oldestList.add(m);
+        }
+        buckets.put("oldest", oldestList);
+        terrain.put("audit", buckets);
         payload.put("terrain", terrain);
         var vanilla = new java.util.HashMap<Integer, Integer>();
         for (var entity : world.iterateEntities()) {

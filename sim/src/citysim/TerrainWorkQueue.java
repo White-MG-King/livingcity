@@ -133,4 +133,25 @@ public final class TerrainWorkQueue<K, V> {
     public boolean contains(K key) {
         return queued.containsKey(key) || inFlight.containsKey(key);
     }
+
+    /** One queued or in-flight task as seen by the audit. Read-only. */
+    public record AuditEntry<K>(K key, Priority priority, long ageNanos, boolean inFlight) {}
+
+    /** Read-only audit snapshot of every incomplete task. Server-thread only. */
+    public java.util.List<AuditEntry<K>> audit() {
+        long now = System.nanoTime();
+        var out = new java.util.ArrayList<AuditEntry<K>>(queuedAt.size());
+        for (var entry : queuedAt.entrySet()) {
+            boolean flight = inFlight.containsKey(entry.getKey());
+            var token = flight ? inFlight.get(entry.getKey()) : queued.get(entry.getKey());
+            if (token == null) continue;
+            out.add(new AuditEntry<>(entry.getKey(), token.priority(), now - entry.getValue(), flight));
+        }
+        return out;
+    }
+
+    /** Read-only: current count of dispatched non-P0 tasks sharing the background slot. */
+    public int background() {
+        return background;
+    }
 }
