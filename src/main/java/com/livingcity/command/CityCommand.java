@@ -524,6 +524,21 @@ public final class CityCommand {
 				+ " | 可扩张=" + registry.rules().mayExpand(city.land.chunkCount())), false);
 		source.sendFeedback(() -> Text.literal("[规划] 开发=" + dev), false);
 		source.sendFeedback(() -> Text.literal("[规划] 市政厅=" + city.townHallPos().toShortString()), false);
+		var required = grid.reviewChunks(city.id);
+		if (!required.isEmpty()) {
+			source.sendFeedback(() -> {
+				var sb = new StringBuilder();
+				int shown = 0;
+				for (var entry : required) {
+					if (shown >= 24) { sb.append(" …共").append(required.size()).append("块"); break; }
+					if (shown > 0) sb.append(" ");
+					sb.append("(").append(CityData.xOf(entry[0])).append(",").append(CityData.zOf(entry[0])).append(")");
+					if (entry[1] != 0) sb.append("#").append(entry[1]);
+					shown++;
+				}
+				return Text.literal("[规划] 最近候选区块=" + sb);
+			}, false);
+		}
 		var blocks = grid.drawings(new citysim.SpatialIndex.Rect(
 				city.townHallPos().getX() - 512, city.townHallPos().getZ() - 512, 1024, 1024));
 		for (var block : blocks) {

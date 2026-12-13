@@ -125,12 +125,19 @@ public final class CityMapTerrain {
     private final java.util.concurrent.atomic.AtomicLong diagPrepDropped = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong diagPrepCompleted = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong diagSampleSaved = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagLoads = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagUnloads = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagEdits = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagRetries = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagUnknownRefresh = new java.util.concurrent.atomic.AtomicLong();
     private static final class WaitNote {
         long requests;
         long lastTick;
         final java.util.LinkedHashMap<Long, Long> recent = new java.util.LinkedHashMap<>();
     }
     private final Map<Integer, WaitNote> waitNotes = new ConcurrentHashMap<>();
+    private final Map<Long, long[]> editHeat = new ConcurrentHashMap<>();
+    private static final int EDIT_HEAT_LIMIT = 4096;
 
     private void trace(long chunk, String kind) {
         synchronized (trace) {
@@ -228,13 +235,15 @@ public final class CityMapTerrain {
 
     public static void register() {
         ServerTickEvents.END_SERVER_TICK.register(server -> get(server).tick(server));
+        // Loading a chunk is not a change: the persisted terrain evaluation and the prepared
+        // ground stand. Only an actual block change (surfaceChanged) invalidates them.
         ServerChunkEvents.CHUNK_LOAD.register((world, chunk) -> {
             var service = SERVICES.get(world.getServer());
-            if (service != null && service.world == world) service.changed(chunk.getPos().toLong());
+            if (service != null && service.world == world) service.diagLoads.incrementAndGet();
         });
         ServerChunkEvents.CHUNK_UNLOAD.register((world, chunk) -> {
             var service = SERVICES.get(world.getServer());
-            if (service != null && service.world == world) service.registry.groundPreparation().invalidate(chunk.getPos().toLong());
+            if (service != null && service.world == world) service.diagUnloads.incrementAndGet();
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             LiveCityMap.closeWorld(server);
@@ -286,6 +295,10 @@ public final class CityMapTerrain {
         var result = service.atlas.construction.ready(x, z);
         if (result == null) {
             service.requestLand(x, z, priority);
+            service.noteTerrainWait(x, z);
+        } else if (result.classification() == LandSuitability.Classification.UNKNOWN) {
+            // A cached UNKNOWN is retryable, not a verdict: schedule a bounded re-analysis.
+            service.refreshUnknown(x, z);
             service.noteTerrainWait(x, z);
         }
         return result;
@@ -378,6 +391,57 @@ public final class CityMapTerrain {
         if (dirtyLand.containsKey(packed) && toSample.size() < SAMPLE_QUEUE_LIMIT) toSample.add(packed);
     }
 
+    private record LandRetry(LandRequest request, Priority priority, long atTick, int attempts) {}
+    private final Map<Long, LandRetry> landRetries = new ConcurrentHashMap<>();
+
+    /** Schedules a bounded, deduplicated retry for work whose prerequisites were not ready. */
+    private void scheduleLandRetry(long packed, LandRequest request, int delayTicks) {
+        var existing = landRetries.get(packed);
+        int attempts = existing == null ? 0 : existing.attempts();
+        if (attempts >= 5) return; // bounded; planning demand can still re-offer later
+        if (existing == null && landRetries.size() >= 2048) return;
+        landRetries.put(packed, new LandRetry(request, Priority.P1, serverTick + delayTicks, attempts + 1));
+        diagRetries.incrementAndGet();
+        trace(packed, "retry-scheduled");
+    }
+
+    private record UnknownRefresh(long atTick, int attempts) {}
+    private final Map<Long, UnknownRefresh> unknownRefreshes = new ConcurrentHashMap<>();
+    private static final int UNKNOWN_REFRESH_LIMIT = 5;
+
+    /** Bounded, backoff re-analysis for chunks cached as UNKNOWN (never a permanent verdict). */
+    private void refreshUnknown(int x, int z) {
+        long key = ChunkPos.toLong(x, z);
+        var current = unknownRefreshes.get(key);
+        int attempts = current == null ? 0 : current.attempts();
+        if (attempts >= UNKNOWN_REFRESH_LIMIT) return;
+        if (current != null && serverTick < current.atTick()) return;
+        if (current == null && unknownRefreshes.size() >= 2048) return;
+        unknownRefreshes.put(key, new UnknownRefresh(serverTick + 100, attempts + 1));
+        atlas.construction.invalidate(x, z);
+        requestLand(x, z, Priority.P0);
+        diagUnknownRefresh.incrementAndGet();
+        trace(key, "unknown-refresh");
+    }
+
+    /** Re-offers due retries; bounded per tick, inside the same TPS-guarded region as dispatch. */
+    private void sweepLandRetries(long deadline) {
+        if (landRetries.isEmpty()) return;
+        int checked = 0;
+        var iterator = landRetries.entrySet().iterator();
+        while (iterator.hasNext() && checked < 32 && System.nanoTime() < deadline) {
+            var entry = iterator.next();
+            checked++;
+            if (serverTick < entry.getValue().atTick()) continue;
+            iterator.remove();
+            var retry = entry.getValue();
+            if (!landWork.contains(retry.request())) {
+                landWork.offer(retry.request(), retry.request(), retry.priority());
+                trace(entry.getKey(), "retry-reoffer");
+            }
+        }
+    }
+
     private void syncLandSettings() {
         var thresholds = registry.rules().land();
         if (!thresholds.equals(landSettings)) {
@@ -424,15 +488,26 @@ public final class CityMapTerrain {
         var thresholds = landSettings;
         long packed = ChunkPos.toLong(request.x(), request.z());
         trace(packed, "dispatch");
+        boolean dirty = dirtyLand.containsKey(packed);
         var loaded = request.width() == 0 ? world.getChunkManager().getWorldChunk(request.x(), request.z()) : null;
-        boolean awaitingGround = loaded != null && !registry.groundPreparation().isReady(loaded);
-        if (request.width() == 0 && (awaitingGround || dirtyLand.containsKey(ChunkPos.toLong(request.x(), request.z())))) {
+        // Live preparation is only needed for the first capture of a chunk: once a persisted
+        // observation carrying ground exists, analysis proceeds without waiting for the bounded
+        // in-memory preparation, which may be evicted at any time.
+        boolean groundDeferred = false;
+        if (request.width() == 0 && !dirty && loaded != null && !registry.groundPreparation().isReady(loaded)) {
+            var known = atlas.known(request.x(), request.z());
+            groundDeferred = known == null || known.ground().isEmpty();
+        }
+        final boolean awaitingGround = groundDeferred;
+        if (request.width() == 0 && (awaitingGround || dirty)) {
             if (awaitingGround) {
                 diagSkipsGround.incrementAndGet();
                 trace(packed, "skip-ground");
+                scheduleLandRetry(packed, request, 40);
             } else {
                 diagSkipsDirty.incrementAndGet();
                 trace(packed, "skip-dirty");
+                scheduleLandRetry(packed, request, 100);
             }
             landWork.complete(task);
             return false;
@@ -609,6 +684,20 @@ public final class CityMapTerrain {
     }
 
     private void changed(long chunk) {
+        diagEdits.incrementAndGet();
+        var heat = editHeat.get(chunk);
+        if (heat == null) {
+            if (editHeat.size() < EDIT_HEAT_LIMIT) {
+                heat = new long[]{0, 0};
+                editHeat.put(chunk, heat);
+            }
+        }
+        if (heat != null) {
+            synchronized (heat) {
+                heat[0]++;
+                heat[1] = serverTick;
+            }
+        }
         registry.groundPreparation().invalidate(chunk);
         // Invalidate even when the bounded observation queue is already full.
         if (!dirtyLand.containsKey(chunk)) atlas.construction.invalidate(ChunkPos.getPackedX(chunk), ChunkPos.getPackedZ(chunk));
@@ -702,6 +791,11 @@ public final class CityMapTerrain {
         counters.put("sampleSaved", diagSampleSaved.get());
         counters.put("prepDropped", diagPrepDropped.get());
         counters.put("prepCompleted", diagPrepCompleted.get());
+        counters.put("loads", diagLoads.get());
+        counters.put("unloads", diagUnloads.get());
+        counters.put("edits", diagEdits.get());
+        counters.put("retries", diagRetries.get());
+        counters.put("unknownRefresh", diagUnknownRefresh.get());
         payload.put("counters", counters);
         payload.put("prepare", registry.groundPreparation().diag());
         var cities = new ArrayList<Map<String, Object>>();
@@ -718,6 +812,10 @@ public final class CityMapTerrain {
             w.put("inPrepare", toPrepare.contains(key));
             w.put("inSample", toSample.contains(key));
             w.put("queuedWork", landWork.contains(new LandRequest(watchX, watchZ, 0, 0)));
+            w.put("dirtyRevision", dirtyLand.get(key));
+            w.put("saving", saving.contains(key));
+            var heat = editHeat.get(key);
+            w.put("editCount", heat == null ? 0 : heat[0]);
             var evaluation = atlas.construction.ready(watchX, watchZ);
             w.put("known", atlas.known(watchX, watchZ) != null);
             w.put("evaluation", evaluation == null ? null : Map.of(
@@ -746,6 +844,15 @@ public final class CityMapTerrain {
             }
         }
         payload.put("recent", recent);
+        var hot = new ArrayList<Map.Entry<Long, long[]>>(editHeat.entrySet());
+        hot.sort((a, b) -> Long.compare(b.getValue()[0], a.getValue()[0]));
+        var heatTop = new ArrayList<Map<String, Object>>();
+        for (int i = 0; i < hot.size() && i < 8; i++) {
+            var entry = hot.get(i);
+            heatTop.add(Map.of("chunk", List.of(CityData.xOf(entry.getKey()), CityData.zOf(entry.getKey())),
+                    "edits", entry.getValue()[0], "lastTick", entry.getValue()[1]));
+        }
+        payload.put("editHeat", heatTop);
         return payload;
     }
 
@@ -1072,6 +1179,7 @@ public final class CityMapTerrain {
             changedTiles.remove(key);
             toPaint.add(key);
         }
+        sweepLandRetries(deadline);
         dispatch(deadline);
         borderLeft = borderCheck.size();
         refreshBatch(System.nanoTime());
@@ -1115,16 +1223,22 @@ public final class CityMapTerrain {
                 if (toSample.size() < SAMPLE_QUEUE_LIMIT) toSample.add(key);
             }
         }
-        for (int count = 0; count < 3 && System.nanoTime() < deadline && toSave.size() < SAVE_QUEUE_LIMIT && !toSample.isEmpty(); count++) {
+        int sampled = 0, examined = 0;
+        while (sampled < 3 && examined < 12 && System.nanoTime() < deadline
+                && toSave.size() < SAVE_QUEUE_LIMIT && !toSample.isEmpty()) {
             long key = first(toSample);
+            examined++;
             var pos = new ChunkPos(key);
             var chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
             if (chunk == null) {
+                // An unloaded chunk must not consume the sampling quota; it returns through the
+                // player-neighbourhood refresh once it is loaded again.
                 constructionSamples.remove(key);
                 diagSampleUnloaded.incrementAndGet();
                 trace(key, "sample-unloaded");
                 continue;
             }
+            sampled++;
             List<CityMapSnapshot.Tile> measured;
             try (var timing = diagnostics.measure(MapDiagnostics.Stage.SURFACE, 256)) { measured = CityMapSnapshot.terrain(chunk); }
             var ground = registry.groundPreparation().snapshot(chunk);
@@ -1205,7 +1319,10 @@ public final class CityMapTerrain {
                 submit(() -> {
                     try {
                         saveObservation(sample.observation());
-                        if (!sample.observation().ground().isEmpty() && sample.revision() != null) dirtyLand.remove(key, sample.revision());
+                        // The surface was captured at this revision, so the dirty flag can clear
+                        // even when the ground could not be attached (an evicted preparation is
+                        // not evidence the chunk is still stale).
+                        if (sample.revision() != null) dirtyLand.remove(key, sample.revision());
                     } finally { saving.remove(key); }
                 });
                 continue;

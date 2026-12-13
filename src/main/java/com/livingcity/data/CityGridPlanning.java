@@ -97,6 +97,18 @@ public final class CityGridPlanning {
     private final Map<Integer, RoadGrid.Trait> traits = new LinkedHashMap<>();
     private final Map<Integer, citysim.PlanningGrid> grids = new LinkedHashMap<>();
     private final Map<Integer, LayeredGridFrontier> layeredGrids = new HashMap<>();
+    private final Map<Integer, List<long[]>> lastReviewChunks = new HashMap<>();
+
+    private void storeReviewChunks(int city, Map<Long, Integer> required) {
+        var packed = new ArrayList<long[]>(required.size());
+        for (var entry : required.entrySet()) packed.add(new long[]{entry.getKey(), entry.getValue()});
+        lastReviewChunks.put(city, List.copyOf(packed));
+    }
+
+    /** Read-only diagnostic: last deferred candidate's chunks as (packed xz, owner id; 0 = unowned). */
+    public List<long[]> reviewChunks(int city) {
+        return lastReviewChunks.getOrDefault(city, List.of());
+    }
     private final Map<Integer, LinkedHashSet<Long>> roadsByCity = new HashMap<>();
     private final Map<Integer, LinkedHashSet<Long>> blocksByCity = new HashMap<>();
     private final Map<Integer, java.util.NavigableSet<Long>> blockOrder = new HashMap<>();
@@ -719,6 +731,7 @@ public final class CityGridPlanning {
         if (!overlap.available()) return new Review(conflictReason(overlap));
 
         var grades = new LinkedHashMap<Long, LandSuitability.Evaluation>();
+        var required = new LinkedHashMap<Long, Integer>();
         String blocked = null;
         boolean waiting = false;
         // Prime every profile in this bounded candidate, then let the existing queue finish the work.
@@ -732,12 +745,19 @@ public final class CityGridPlanning {
                 // the border and stays uncommitted until reserve() legally acquires the territory.
                 if (owner != null && owner != city) return new Review("候选范围进入其他城市领地");
                 if (registry.nations().reserves(CityData.xzKey(x, z))) return new Review("候选范围进入国家保留区");
+                required.putIfAbsent(CityData.xzKey(x, z), owner == null ? 0 : owner.id);
                 var value = sample(ground, x, z, cache);
                 // A missing evaluation is genuinely unknown. Partial coverage is the classifier's
                 // concern and must not be re-tested as "zero unknowns" here: the city's own paving
                 // and roofs are excluded from the fit, so demanding a perfect chunk deadlocks
                 // expansion on any chunk a city has already touched.
                 if (value == null || value.profile() == null) {
+                    waiting = true;
+                    continue;
+                }
+                // A cached UNKNOWN (insufficient coverage) is retryable survey data, never a
+                // permanent prohibition: wait for more data instead of rejecting the candidate.
+                if (value.classification() == LandSuitability.Classification.UNKNOWN) {
                     waiting = true;
                     continue;
                 }
@@ -748,8 +768,14 @@ public final class CityGridPlanning {
                 grades.put(CityData.xzKey(x, z), value);
             }
         }
-        if (blocked != null) return new Review(blocked);
-        if (waiting) return new Review("等待候选区块地形缓存");
+        if (blocked != null) {
+            storeReviewChunks(city.id, required);
+            return new Review(blocked);
+        }
+        if (waiting) {
+            storeReviewChunks(city.id, required);
+            return new Review("等待候选区块地形缓存");
+        }
         var territory = registry.planDevelopment(city, grades.keySet());
         if (territory.refusal() != null) return new Review(territory.refusal());
         if (!continuous(grades, registry.rules().land().maxEdgeDifference())) return new Review("区块边缘高差不连续");

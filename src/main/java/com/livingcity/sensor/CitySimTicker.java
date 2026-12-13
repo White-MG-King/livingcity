@@ -76,7 +76,9 @@ public final class CitySimTicker {
             }
             long deadline = com.livingcity.web.CityMapTerrain.workDeadline(server, 4);
             int remaining = registry.rules().construction() * 4;
-            if (running && writes) {
+            // Logical planning must keep advancing even when physical writes are paused: a paused
+            // writer must not freeze the decision layer (tickPlanning runs with budget 0).
+            if (running) {
                 var city = server.getTicks() % 2 == 0 ? registry.construction().planningCity() : null;
                 if (city == null) city = cities.get(work.nextPlanner(cities.size()));
                 city.land.tickPlanning(world, city, Math.min(deadline, System.nanoTime() + 2_000_000));

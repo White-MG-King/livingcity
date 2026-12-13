@@ -30,8 +30,9 @@ public final class GroundPreparation {
 
     public boolean advance(WorldChunk chunk, long deadline) {
         long key = chunk.getPos().toLong();
-        var done = ready.get(key);
-        if (done != null && done.chunk == chunk) return true;
+        // A prepared surface is position-keyed: it survives the chunk object being unloaded and
+        // recreated, and is only dropped when the chunk's blocks actually change (invalidate).
+        if (ready.containsKey(key)) return true;
         if (active == null || active.chunk != chunk) {
             if (active != null) {
                 // The scheduler finished another chunk first: any partial columns of the previous
@@ -74,7 +75,7 @@ public final class GroundPreparation {
     /** Copies an already prepared height surface. No column search is performed here. */
     public java.util.List<CityMapSnapshot.Tile> snapshot(WorldChunk chunk) {
         var entry = ready.get(chunk.getPos().toLong());
-        if (entry == null || entry.chunk != chunk) return java.util.List.of();
+        if (entry == null) return java.util.List.of();
         var result = new java.util.ArrayList<CityMapSnapshot.Tile>(256);
         for (int i = 0; i < 256; i++) {
             int x = chunk.getPos().getStartX() + (i & 15);
@@ -89,13 +90,12 @@ public final class GroundPreparation {
     }
 
     public boolean isReady(WorldChunk chunk) {
-        var entry = ready.get(chunk.getPos().toLong());
-        return entry != null && entry.chunk == chunk;
+        return ready.containsKey(chunk.getPos().toLong());
     }
 
     CitySurface.Column column(WorldChunk chunk, int x, int z) {
         Prepared entry = ready.get(chunk.getPos().toLong());
-        return entry != null && entry.chunk == chunk ? entry.ground[(z & 15) * 16 + (x & 15)]
+        return entry != null ? entry.ground[(z & 15) * 16 + (x & 15)]
                 : CitySurface.constructionColumn(chunk, x, z);
     }
 
