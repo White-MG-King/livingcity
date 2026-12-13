@@ -203,6 +203,13 @@ public final class LiveCityMap {
                         requireMethod(exchange, "GET");
                         response = mapTerrain.status(0, 0);
                     }
+                    case "/api/map/prep" -> {
+                        requireMethod(exchange, "GET");
+                        var fields = parameters(exchange);
+                        int x = number(fields, "x", Integer.MIN_VALUE), z = number(fields, "z", Integer.MIN_VALUE);
+                        boolean watch = fields.containsKey("x") && fields.containsKey("z");
+                        response = onServer(() -> mapTerrain.prepDiag(x, z, watch));
+                    }
                     case "/api/map/batch" -> {
                         requireMethod(exchange, "GET");
                         response = mapTerrain.batchStatus();

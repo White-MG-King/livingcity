@@ -13,7 +13,7 @@ public final class TerrainWorkQueue<K, V> {
     public record Token<K, V>(K key, V value, Priority priority) {}
 
     public record Metrics(int queued, int inFlight, long offered, long dispatched, long completed,
-                          long coalesced, long promoted, long dropped) {}
+                          long coalesced, long promoted, long dropped, long oldestQueuedNanos) {}
 
     private static final Priority[] PRIORITIES = Priority.values();
     private static final int CAPACITY = 1024;
@@ -120,6 +120,17 @@ public final class TerrainWorkQueue<K, V> {
     }
 
     public Metrics metrics() {
-        return new Metrics(queued.size(), inFlight.size(), offered, dispatched, completed, coalesced, promoted, dropped);
+        long now = System.nanoTime();
+        long oldest = 0;
+        for (long at : queuedAt.values()) {
+            long age = now - at;
+            if (age > oldest) oldest = age;
+        }
+        return new Metrics(queued.size(), inFlight.size(), offered, dispatched, completed, coalesced, promoted, dropped, oldest);
+    }
+
+    /** Read-only diagnostic: whether this key is queued or in flight. */
+    public boolean contains(K key) {
+        return queued.containsKey(key) || inFlight.containsKey(key);
     }
 }

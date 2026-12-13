@@ -27,6 +27,7 @@ import net.minecraft.world.gen.noise.NoiseConfig;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -110,6 +111,47 @@ public final class CityMapTerrain {
     private final Set<Long> saving = ConcurrentHashMap.newKeySet();
     private long landChangeSequence;
     private record LandRequest(int x, int z, int width, int depth) {}
+
+    // ---- Read-only pipeline diagnostics. Counters and a bounded trace only; no scheduling use. ----
+    private static final int TRACE_LIMIT = 1024;
+    private record TraceEvent(long tick, long chunk, String kind) {}
+    private final ArrayDeque<TraceEvent> trace = new ArrayDeque<>(TRACE_LIMIT);
+    private volatile long serverTick;
+    private final java.util.concurrent.atomic.AtomicLong diagRequests = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagSkipsGround = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagSkipsDirty = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagAnalyzed = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagSampleUnloaded = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagPrepDropped = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagPrepCompleted = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong diagSampleSaved = new java.util.concurrent.atomic.AtomicLong();
+    private static final class WaitNote {
+        long requests;
+        long lastTick;
+        final java.util.LinkedHashMap<Long, Long> recent = new java.util.LinkedHashMap<>();
+    }
+    private final Map<Integer, WaitNote> waitNotes = new ConcurrentHashMap<>();
+
+    private void trace(long chunk, String kind) {
+        synchronized (trace) {
+            if (trace.size() >= TRACE_LIMIT) trace.removeFirst();
+            trace.addLast(new TraceEvent(serverTick, chunk, kind));
+        }
+    }
+
+    /** Records that core planning sampled a chunk whose terrain answer is still unknown. */
+    private void noteTerrainWait(int x, int z) {
+        var owner = registry.owner(x, z);
+        if (owner == null) return;
+        var note = waitNotes.computeIfAbsent(owner.id, ignored -> new WaitNote());
+        long key = ChunkPos.toLong(x, z);
+        synchronized (note) {
+            note.requests++;
+            note.lastTick = serverTick;
+            if (note.recent.size() > 4096) note.recent.clear();
+            note.recent.put(key, serverTick);
+        }
+    }
     private final TerrainWorkQueue<LandRequest, LandRequest> landWork = new TerrainWorkQueue<>();
     private final java.util.Queue<TerrainWorkQueue.Token<LandRequest, LandRequest>> landCompleted =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
@@ -238,10 +280,14 @@ public final class CityMapTerrain {
         service.syncLandSettings();
         if (service.dirtyLand.containsKey(ChunkPos.toLong(x, z))) {
             service.requestLand(x, z, priority);
+            service.noteTerrainWait(x, z);
             return null;
         }
         var result = service.atlas.construction.ready(x, z);
-        if (result == null) service.requestLand(x, z, priority);
+        if (result == null) {
+            service.requestLand(x, z, priority);
+            service.noteTerrainWait(x, z);
+        }
         return result;
     }
 
@@ -320,8 +366,13 @@ public final class CityMapTerrain {
     private void requestLand(int x, int z, Priority priority) {
         if (Math.abs((long) x) >= TerrainAtlas.WORLD_LIMIT || Math.abs((long) z) >= TerrainAtlas.WORLD_LIMIT) return;
         var request = new LandRequest(x, z, 0, 0);
-        landWork.offer(request, request, priority);
         long packed = ChunkPos.toLong(x, z);
+        boolean fresh = !landWork.contains(request);
+        landWork.offer(request, request, priority);
+        if (fresh) {
+            diagRequests.incrementAndGet();
+            trace(packed, "request");
+        }
         var chunk = world.getChunkManager().getWorldChunk(x, z);
         if (chunk != null && !registry.groundPreparation().isReady(chunk) && toPrepare.size() < SAMPLE_QUEUE_LIMIT) toPrepare.add(packed);
         if (dirtyLand.containsKey(packed) && toSample.size() < SAMPLE_QUEUE_LIMIT) toSample.add(packed);
@@ -371,9 +422,18 @@ public final class CityMapTerrain {
         diagnostics.finish(MapDiagnostics.Stage.QUEUE, landWork.queuedAt(task));
         var request = task.value();
         var thresholds = landSettings;
+        long packed = ChunkPos.toLong(request.x(), request.z());
+        trace(packed, "dispatch");
         var loaded = request.width() == 0 ? world.getChunkManager().getWorldChunk(request.x(), request.z()) : null;
         boolean awaitingGround = loaded != null && !registry.groundPreparation().isReady(loaded);
         if (request.width() == 0 && (awaitingGround || dirtyLand.containsKey(ChunkPos.toLong(request.x(), request.z())))) {
+            if (awaitingGround) {
+                diagSkipsGround.incrementAndGet();
+                trace(packed, "skip-ground");
+            } else {
+                diagSkipsDirty.incrementAndGet();
+                trace(packed, "skip-dirty");
+            }
             landWork.complete(task);
             return false;
         }
@@ -388,9 +448,12 @@ public final class CityMapTerrain {
                 if (request.width() > 0) {
                     atlas.construction.regions(request.x(), request.z(), request.width(), request.depth(), thresholds.maxEdgeDifference());
                 } else if (!awaitingGround && !dirtyLand.containsKey(ChunkPos.toLong(request.x(), request.z()))) {
+                    diagAnalyzed.incrementAndGet();
+                    trace(packed, "analyze");
                     var observed = atlas.observation(request.x(), request.z());
                     atlas.construction.analyze(token, observed,
                             (x, z) -> seed(x, z, parallelSeed), generator.seaLevel(), thresholds);
+                    trace(packed, "analyzed");
                 }
             } finally { landCompleted.add(task); }
         });
@@ -615,6 +678,75 @@ public final class CityMapTerrain {
         return new Status(settings, MapSettings.MAX_WORKERS, mspt, busy.get(), deferred, parallelSeed,
                 fine, total, borderLeft, job == null ? new ImportState(false, 0, 0, 0, 0, 0, "idle") : job.status(),
                 batchStatus, diagnostics.snapshot());
+    }
+
+    /**
+     * Server-thread read-only snapshot of the land sampling pipeline: queue sizes, the preparation
+     * cursor, reset counters and a bounded event trace. No scheduling or planning behaviour is touched.
+     */
+    Map<String, Object> prepDiag(int watchX, int watchZ, boolean watch) {
+        var payload = new java.util.LinkedHashMap<String, Object>();
+        payload.put("tick", serverTick);
+        payload.put("toPrepare", toPrepare.size());
+        payload.put("toPrepareHead", toPrepare.isEmpty() ? null
+                : List.of(CityData.xOf(toPrepare.iterator().next()), CityData.zOf(toPrepare.iterator().next())));
+        payload.put("toSample", toSample.size());
+        payload.put("dirtyLand", dirtyLand.size());
+        payload.put("landQueue", landQueueStats);
+        var counters = new java.util.LinkedHashMap<String, Object>();
+        counters.put("requests", diagRequests.get());
+        counters.put("skipsGround", diagSkipsGround.get());
+        counters.put("skipsDirty", diagSkipsDirty.get());
+        counters.put("analyzed", diagAnalyzed.get());
+        counters.put("sampleUnloaded", diagSampleUnloaded.get());
+        counters.put("sampleSaved", diagSampleSaved.get());
+        counters.put("prepDropped", diagPrepDropped.get());
+        counters.put("prepCompleted", diagPrepCompleted.get());
+        payload.put("counters", counters);
+        payload.put("prepare", registry.groundPreparation().diag());
+        var cities = new ArrayList<Map<String, Object>>();
+        for (var entry : waitNotes.entrySet()) {
+            var note = entry.getValue();
+            cities.add(Map.of("city", entry.getKey(), "requests", note.requests,
+                    "recentChunks", note.recent.size(), "lastTick", note.lastTick));
+        }
+        payload.put("cities", cities);
+        if (watch) {
+            long key = ChunkPos.toLong(watchX, watchZ);
+            var w = new java.util.LinkedHashMap<String, Object>();
+            w.put("chunk", List.of(watchX, watchZ));
+            w.put("inPrepare", toPrepare.contains(key));
+            w.put("inSample", toSample.contains(key));
+            w.put("queuedWork", landWork.contains(new LandRequest(watchX, watchZ, 0, 0)));
+            var evaluation = atlas.construction.ready(watchX, watchZ);
+            w.put("known", atlas.known(watchX, watchZ) != null);
+            w.put("evaluation", evaluation == null ? null : Map.of(
+                    "classification", evaluation.classification().name(),
+                    "reason", evaluation.reason().name(),
+                    "source", evaluation.source().name(),
+                    "revision", evaluation.revision()));
+            var events = new ArrayList<Map<String, Object>>();
+            synchronized (trace) {
+                for (var event : trace) {
+                    if (event.chunk() == key) events.add(Map.of("tick", event.tick(), "kind", event.kind()));
+                }
+            }
+            w.put("trace", events);
+            payload.put("watch", w);
+        }
+        var recent = new ArrayList<Map<String, Object>>();
+        synchronized (trace) {
+            int skip = Math.max(0, trace.size() - 48);
+            int i = 0;
+            for (var event : trace) {
+                if (i++ < skip) continue;
+                recent.add(Map.of("tick", event.tick(),
+                        "chunk", List.of(CityData.xOf(event.chunk()), CityData.zOf(event.chunk())),
+                        "kind", event.kind()));
+            }
+        }
+        payload.put("recent", recent);
+        return payload;
     }
 
     BatchStatus batchStatus() { return batchStatus; }
@@ -902,6 +1034,7 @@ public final class CityMapTerrain {
     }
 
     private void tick(MinecraftServer server) {
+        serverTick = server.getTicks();
         configure(registry.rules().map());
         syncLandSettings();
         for (var completed = landCompleted.poll(); completed != null; completed = landCompleted.poll()) landWork.complete(completed);
@@ -971,9 +1104,14 @@ public final class CityMapTerrain {
             long key = toPrepare.iterator().next();
             var pos = new ChunkPos(key);
             var chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
-            if (chunk == null) toPrepare.remove(key);
-            else if (registry.groundPreparation().advance(chunk, Math.min(deadline, System.nanoTime() + 300_000))) {
+            if (chunk == null) {
                 toPrepare.remove(key);
+                diagPrepDropped.incrementAndGet();
+                trace(key, "prep-drop");
+            } else if (registry.groundPreparation().advance(chunk, Math.min(deadline, System.nanoTime() + 300_000))) {
+                toPrepare.remove(key);
+                diagPrepCompleted.incrementAndGet();
+                trace(key, "prep-done");
                 if (toSample.size() < SAMPLE_QUEUE_LIMIT) toSample.add(key);
             }
         }
@@ -981,7 +1119,12 @@ public final class CityMapTerrain {
             long key = first(toSample);
             var pos = new ChunkPos(key);
             var chunk = world.getChunkManager().getWorldChunk(pos.x, pos.z);
-            if (chunk == null) { constructionSamples.remove(key); continue; }
+            if (chunk == null) {
+                constructionSamples.remove(key);
+                diagSampleUnloaded.incrementAndGet();
+                trace(key, "sample-unloaded");
+                continue;
+            }
             List<CityMapSnapshot.Tile> measured;
             try (var timing = diagnostics.measure(MapDiagnostics.Stage.SURFACE, 256)) { measured = CityMapSnapshot.terrain(chunk); }
             var ground = registry.groundPreparation().snapshot(chunk);
@@ -989,7 +1132,10 @@ public final class CityMapTerrain {
             var known = atlas.known(pos.x, pos.z);
             if (shouldCapture(known, measured, ground, dirtyLand.containsKey(key), saving.contains(key))) {
                 toSave.put(key, new Capture(new TerrainAtlas.Observation(pos.x, pos.z, world.getTime(), true, measured, List.of(), ground), dirtyLand.get(key)));
+                diagSampleSaved.incrementAndGet();
+                trace(key, "sample-saved");
             } else if (!ground.isEmpty()) dirtyLand.remove(key);
+            if (ground.isEmpty()) trace(key, "sample-ground-empty");
             if (ground.isEmpty() && toPrepare.size() < SAMPLE_QUEUE_LIMIT
                     && (nearCity(pos.x, pos.z) || dirtyLand.containsKey(key))) toPrepare.add(key);
         }
