@@ -261,6 +261,14 @@ public final class CityMapTerrain {
         if (service != null && service.world == world && world.getServer().isOnThread()) service.changed(chunk.toLong());
     }
 
+    private static final java.util.concurrent.atomic.AtomicLong PROPERTY_FLIPS = new java.util.concurrent.atomic.AtomicLong();
+
+    /** Counts block-state flips that keep block and fluid unchanged (machines, redstone). */
+    public static void surfacePropertyFlip(ServerWorld world) {
+        var service = SERVICES.get(world.getServer());
+        if (service != null && service.world == world) PROPERTY_FLIPS.incrementAndGet();
+    }
+
     public static Boolean recordedDrySurface(ServerWorld world, int chunkX, int chunkZ) {
         var service = SERVICES.get(world.getServer());
         if (service == null || service.world != world) return null;
@@ -796,6 +804,7 @@ public final class CityMapTerrain {
         counters.put("edits", diagEdits.get());
         counters.put("retries", diagRetries.get());
         counters.put("unknownRefresh", diagUnknownRefresh.get());
+        counters.put("propertyFlips", PROPERTY_FLIPS.get());
         payload.put("counters", counters);
         payload.put("prepare", registry.groundPreparation().diag());
         var cities = new ArrayList<Map<String, Object>>();
