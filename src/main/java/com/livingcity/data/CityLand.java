@@ -250,6 +250,9 @@ public final class CityLand {
     }
 
     public int chunkCount() { return chunks.size(); }
+
+    /** Read-only copy of the claimed territory chunk keys (CityData.xzKey packing). */
+    public java.util.Set<Long> chunkSnapshot() { return java.util.Set.copyOf(chunks); }
     List<BlockPos> roadPoints(long chunk) { return roads.getOrDefault(chunk, List.of()); }
     Set<Long> roadChunks() { return Collections.unmodifiableSet(roads.keySet()); }
     /** A stable token for the latest logical building demand; roads extend once per new building. */

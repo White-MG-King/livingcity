@@ -98,6 +98,22 @@ public final class CityGridPlanning {
     private final Map<Integer, citysim.PlanningGrid> grids = new LinkedHashMap<>();
     private final Map<Integer, LayeredGridFrontier> layeredGrids = new HashMap<>();
     private final Map<Integer, List<long[]>> lastReviewChunks = new HashMap<>();
+    private final Map<Integer, Long> lastAcceptedTick = new HashMap<>();
+
+    /** Read-only: world tick of the last accepted (committed) plan for this city, or -1. */
+    public long lastAcceptedTick(int city) {
+        return lastAcceptedTick.getOrDefault(city, -1L);
+    }
+
+    /** Read-only: bounding rect of each committed block's ring, in block coordinates. */
+    public List<Rect> blockRingBounds(int city) {
+        var result = new ArrayList<Rect>();
+        for (long id : blocks(city)) {
+            var block = blocks.get(id);
+            if (block != null) result.add(bounds(block.ring()));
+        }
+        return result;
+    }
 
     private void storeReviewChunks(int city, Map<Long, Integer> required) {
         var packed = new ArrayList<long[]>(required.size());
@@ -283,6 +299,7 @@ public final class CityGridPlanning {
         var accepted = reserve(city.id, chosen.added(), chosen.reused(), lots,
                 area -> summarize(lotTerrain(area, review.terrain())), formName(chosen.form()));
         if (accepted.accepted()) {
+            lastAcceptedTick.put(id, ground.tick());
             missedBatches.remove(id);
             var frontier = frontiers.get(id);
             if (frontier != null) frontier.preferCentre();

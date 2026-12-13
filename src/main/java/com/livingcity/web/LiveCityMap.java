@@ -210,6 +210,10 @@ public final class LiveCityMap {
                         boolean watch = fields.containsKey("x") && fields.containsKey("z");
                         response = onServer(() -> mapTerrain.prepDiag(x, z, watch));
                     }
+                    case "/api/test/state" -> {
+                        requireMethod(exchange, "GET");
+                        response = onServer(mapTerrain::testState);
+                    }
                     case "/api/map/batch" -> {
                         requireMethod(exchange, "GET");
                         response = mapTerrain.batchStatus();

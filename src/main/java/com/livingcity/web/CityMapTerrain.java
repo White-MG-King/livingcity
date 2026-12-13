@@ -865,6 +865,161 @@ public final class CityMapTerrain {
         return payload;
     }
 
+    // ---- Debug & Testing Toolkit T3: read-only test state with stable codes. ----
+
+    /** Machine-readable planning result code mapped from the planner's Chinese reason text. */
+    private static Map<String, Object> planningState(com.livingcity.data.CityGridPlanning.Status status) {
+        var m = new java.util.LinkedHashMap<String, Object>();
+        String resultCode = switch (status.result()) {
+            case "规划成功" -> "SUBMITTED";
+            case "未运行" -> "NOT_RUN";
+            default -> "NOT_SUBMITTED";
+        };
+        m.put("result", resultCode);
+        m.put("reason", reasonCode(status.reason()));
+        m.put("zh", status.result() + " · " + status.reason());
+        return m;
+    }
+
+    private static String reasonCode(String reason) {
+        if (reason == null || reason.isEmpty()) return "NONE";
+        if (reason.contains("等待候选区块地形缓存")) return "WAITING_TERRAIN";
+        if (reason.contains("计算预算")) return "BUDGET_EXHAUSTED";
+        if (reason.contains("领地已达上限")) return "TERRITORY_CAP";
+        if (reason.contains("其他城市领地")) return "OTHER_CITY_TERRITORY";
+        if (reason.contains("国家保留区")) return "NATIONAL_RESERVE";
+        if (reason.contains("已有足够待整备街区")) return "ENOUGH_BLOCKS";
+        if (reason.contains("当前没有新增土地需求")) return "NO_DEMAND";
+        if (reason.contains("既有街区可承接空间需求")) return "EXISTING_CAPACITY";
+        if (reason.contains("没有空闲地块")) return "NO_FREE_LOT";
+        if (reason.contains("备选土地")) return "ALTERNATIVE_LAND";
+        if (reason.contains("重叠") || reason.contains("侵入")) return "OVERLAP";
+        if (reason.contains("同向路段")) return "DUPLICATE_DIRECTION";
+        if (reason.contains("世界边界")) return "WORLD_BORDER";
+        if (reason.contains("地形禁止普通开发")) return "TERRAIN_REJECTED";
+        if (reason.contains("水域") || reason.contains("岩浆")) return "WATER_OR_LAVA";
+        if (reason.contains("纵坡") || reason.contains("高差") || reason.contains("高程")) return "GRADE_REJECTED";
+        if (reason.contains("不连续")) return "EDGE_DISCONTINUITY";
+        if (reason.contains("共享道路已经变更")) return "SHARED_ROAD_CHANGED";
+        if (reason.contains("地形整备")) return "GRADING_CONFLICT";
+        if (reason.contains("市政厅")) return "HALL_ISSUE";
+        if (reason.contains("尚未实现")) return "STYLE_UNSUPPORTED";
+        return "OTHER";
+    }
+
+    /** Machine-readable construction/delivery state mapped from its Chinese description. */
+    private static Map<String, Object> constructionState(String zh, int projects) {
+        var m = new java.util.LinkedHashMap<String, Object>();
+        String code;
+        if (zh.contains("核心回合等待选址")) code = "AWAITING_SITE";
+        else if (zh.contains("等待建设需求")) code = "WAITING_DEMAND";
+        else if (zh.contains("建筑已落成")) code = "BUILDINGS_COMPLETE";
+        else if (zh.contains("没有合法临街地块")) code = "BLOCKED_NO_FRONTAGE";
+        else if (zh.contains("等待道路围合")) code = "AWAITING_ROADS";
+        else if (zh.contains("受阻")) code = "BLOCKED";
+        else if (zh.contains("施工") || zh.contains("铺设") || zh.contains("整备")) code = "CONSTRUCTING";
+        else code = "OTHER";
+        m.put("state", code);
+        m.put("projects", projects);
+        m.put("zh", zh);
+        return m;
+    }
+
+    /**
+     * Server-thread read-only test state for automated verification: stable English codes plus the
+     * Chinese display text. Assembles existing getters only; no simulation logic runs here.
+     */
+    Map<String, Object> testState() {
+        var payload = new java.util.LinkedHashMap<String, Object>();
+        payload.put("protocol", 1);
+        payload.put("world", world.getServer().getSaveProperties().getLevelName());
+        payload.put("tick", serverTick);
+        var clock = CityData.get(world.getServer()).clock();
+        var clockMap = new java.util.LinkedHashMap<String, Object>();
+        clockMap.put("speed", clock.speed());
+        clockMap.put("effective", clock.running() ? clock.effectiveSpeed() : 0);
+        clockMap.put("running", clock.running());
+        clockMap.put("stepsRemaining", clock.stepsRemaining());
+        payload.put("clock", clockMap);
+        var rules = registry.rules();
+        var rulesMap = new java.util.LinkedHashMap<String, Object>();
+        rulesMap.put("territory", rules.territory());
+        rulesMap.put("unlimited", rules.unlimited());
+        rulesMap.put("construction", rules.construction());
+        rulesMap.put("entities", rules.entities());
+        payload.put("rules", rulesMap);
+        var terrain = new java.util.LinkedHashMap<String, Object>();
+        terrain.put("toPrepare", toPrepare.size());
+        terrain.put("toSample", toSample.size());
+        terrain.put("dirty", dirtyLand.size());
+        terrain.put("queue", landQueueStats);
+        var counters = new java.util.LinkedHashMap<String, Object>();
+        counters.put("edits", diagEdits.get());
+        counters.put("propertyFlips", PROPERTY_FLIPS.get());
+        counters.put("requests", diagRequests.get());
+        counters.put("analyzed", diagAnalyzed.get());
+        counters.put("skipsGround", diagSkipsGround.get());
+        counters.put("sampleUnloaded", diagSampleUnloaded.get());
+        counters.put("retries", diagRetries.get());
+        counters.put("unknownRefresh", diagUnknownRefresh.get());
+        terrain.put("counters", counters);
+        payload.put("terrain", terrain);
+        var vanilla = new java.util.HashMap<Integer, Integer>();
+        for (var entity : world.iterateEntities()) {
+            if (entity instanceof net.minecraft.entity.passive.VillagerEntity && entity.isAlive()) {
+                var owner = registry.owner(entity.getBlockPos());
+                if (owner != null) vanilla.merge(owner.id, 1, Integer::sum);
+            }
+        }
+        var grid = registry.gridPlanning();
+        var cities = new ArrayList<Map<String, Object>>();
+        for (var city : registry.cities()) {
+            if (!city.isFounded()) continue;
+            var ledger = city.harness().city;
+            var status = grid.status(city.id);
+            var c = new java.util.LinkedHashMap<String, Object>();
+            c.put("id", city.id);
+            c.put("townHall", city.townHallPos().toShortString());
+            c.put("population", ledger.population);
+            c.put("beds", ledger.totalBeds());
+            c.put("availableWorkers", ledger.workforce());
+            c.put("vanillaVillagers", vanilla.getOrDefault(city.id, 0));
+            c.put("citizenEntities", city.citizenEntityCount());
+            c.put("pendingMaterialization", Math.max(0, ledger.materializationPool.size() - city.citizenEntityCount()));
+            c.put("roads", status.roads());
+            c.put("blocks", status.blocks());
+            c.put("territory", city.land.chunkCount());
+            c.put("reservedTerritory", reservedTerritory(city, grid));
+            c.put("mayExpand", rules.mayExpand(city.land.chunkCount()));
+            c.put("food", (long) ledger.foodPoints);
+            c.put("timber", (long) ledger.timber);
+            c.put("stone", (long) ledger.stone);
+            c.put("planning", planningState(status));
+            c.put("construction", constructionState(registry.deliveryCycle().status(city),
+                    ledger.constructionProjects().size()));
+            c.put("lastProgressTick", grid.lastAcceptedTick(city.id));
+            c.put("development", registry.developmentStatus(city.id));
+            cities.add(c);
+        }
+        payload.put("cities", cities);
+        return payload;
+    }
+
+    /** Territory chunks not yet covered by any committed block ring (reserved-but-unbuilt land). */
+    private int reservedTerritory(CityData city, com.livingcity.data.CityGridPlanning grid) {
+        var chunks = city.land.chunkSnapshot();
+        if (chunks.isEmpty()) return 0;
+        var covered = new java.util.HashSet<Long>();
+        for (var ring : grid.blockRingBounds(city.id)) {
+            for (int cz = ring.z() >> 4; cz <= ring.maxZ() >> 4; cz++) {
+                for (int cx = ring.x() >> 4; cx <= ring.maxX() >> 4; cx++) covered.add(CityData.xzKey(cx, cz));
+            }
+        }
+        int reserved = 0;
+        for (long key : chunks) if (!covered.contains(key)) reserved++;
+        return reserved;
+    }
+
     BatchStatus batchStatus() { return batchStatus; }
 
     boolean startBatch(String scope, int x, int z, int width, int depth, int radius,
