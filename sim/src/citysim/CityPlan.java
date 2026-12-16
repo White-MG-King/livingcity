@@ -1,41 +1,48 @@
 package citysim;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.TreeMap;
-import java.util.TreeSet;
 
 /**
- * In-memory logical state of one city in the v2 spatial model (Stage A prototype).
+ * In-memory logical state of one city in the v2 spatial model (Stage A.1 prototype, with
+ * hierarchical cell promotion).
  *
- * <p>Persistent state: the {@link SpatialConfig} (seed, origin, strategy, base size, road
- * hierarchy, generator version), the committed units (cells with their zones and parcels), and
- * nothing else. Streets, corridors, clear areas, frontier and statistics are all derived on
- * demand and never written.
+ * <p>Persistent state: the {@link SpatialConfig} and the committed units. A unit is either
+ * - a base unit at L0, owning its single base cell and its parcels; or
+ * - a promoted unit at some level L>0, the result of {@link Promotion#promote}: it owns the
+ *   4^L base cells of its cell, its internal L0 units are removed from the table, and its
+ *   interior roads (any street line strictly inside the frontier of the promoted block) are
+ *   no longer generated.
  *
- * <p>Transactions: {@link #commit} inserts one unit and its parcels in a single mutation after
- * the settlement engine has accepted the candidate. A refusal leaves no unit, no parcel and no
- * reservation behind.
+ * <p>Road geometry is derived on demand from the set of committed units' *boundary* lines:
+ * the boundary of a unit is its cell's outer walls. A promoted parent's boundary lines are
+ * exactly the outer walls of the 2x2 child block, so promotion simply drops the four child
+ * cells' wall contributions and adds the parent's; the two middle lines (which used to be
+ * L0 walls, level 2) are no longer in the network at all — not cancelled, not downgraded,
+ * simply no longer generated, because the network is derived, never stored.
  */
 public final class CityPlan {
     private static final class Unit {
         final long id;
         final Zone zone;
-        final List<HierarchicalGrid.Cell> cells; // base cells covered by this unit (L0: itself)
+        final HierarchicalGrid.Cell cell; // the unit's own level cell; cells below are implied
+        final boolean rebuilt;
         final List<Parcel> parcels = new ArrayList<>();
 
-        Unit(long id, Zone zone, List<HierarchicalGrid.Cell> cells) {
-            this.id = id; this.zone = zone; this.cells = List.copyOf(cells);
+        Unit(long id, Zone zone, HierarchicalGrid.Cell cell, boolean rebuilt) {
+            this.id = id; this.zone = zone; this.cell = cell; this.rebuilt = rebuilt;
         }
     }
 
     private final SpatialConfig config;
     private final HierarchicalGrid grid;
     private final ArrayList<Unit> units = new ArrayList<>();
+    private final Map<Long, Parcel> parcelById = new HashMap<>();
     private long nextUnitId = 1, nextParcelId = 1;
     private long revision;
 
@@ -48,27 +55,50 @@ public final class CityPlan {
     public HierarchicalGrid grid() { return grid; }
     public long revision() { return revision; }
     public int unitCount() { return units.size(); }
+
     public List<PlanningUnit> units() {
         var out = new ArrayList<PlanningUnit>();
-        for (var u : units) out.add(new PlanningUnit(u.id, u.zone, u.cells, List.copyOf(u.parcels)));
+        for (var u : units) out.add(view(u));
         return List.copyOf(out);
     }
+
+    private static PlanningUnit view(Unit u) {
+        return new PlanningUnit(u.id, u.zone, u.cell, List.copyOf(u.parcels), u.rebuilt);
+    }
+
     public PlanningUnit unit(long id) {
-        for (var u : units) if (u.id == id) return new PlanningUnit(u.id, u.zone, u.cells, List.copyOf(u.parcels));
+        for (var u : units) if (u.id == id) return view(u);
         return null;
     }
+
     public List<Parcel> parcels() {
         var out = new ArrayList<Parcel>();
         for (var u : units) out.addAll(u.parcels);
         return List.copyOf(out);
     }
 
-    /** Committed base cells (every committed L0 cell), sorted. */
+    /**
+     * Base-level cells covered by committed development: for a promoted parent, the 4^L cells of
+     * its rectangle. Sorted, and one entry per base cell (no duplicates thanks to the
+     * non-overlap invariant of {@link #occupied}).
+     */
     public List<HierarchicalGrid.Cell> committedCells() {
         var out = new ArrayList<HierarchicalGrid.Cell>();
-        for (var u : units) out.addAll(u.cells);
-        out.sort(java.util.Comparator.comparingInt(HierarchicalGrid.Cell::i).thenComparingInt(HierarchicalGrid.Cell::j));
+        for (var u : units) {
+            if (u.cell.level() == 0) out.add(u.cell);
+            else out.addAll(baseCells(u.cell));
+        }
+        out.sort(Comparator.comparingInt(HierarchicalGrid.Cell::i).thenComparingInt(HierarchicalGrid.Cell::j));
         return out;
+    }
+
+    /** The L0 cells covered by a cell of any level: 1 at L0, 4 at L1, 16 at L2. */
+    public static List<HierarchicalGrid.Cell> baseCells(HierarchicalGrid.Cell cell) {
+        if (cell.level() == 0) return List.of(cell);
+        int span = 1 << cell.level();
+        var out = new ArrayList<HierarchicalGrid.Cell>(span * span);
+        for (int dj = 0; dj < span; dj++) for (int di = 0; di < span; di++) out.add(new HierarchicalGrid.Cell(0, cell.i() * span + di, cell.j() * span + dj));
+        return List.copyOf(out);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -84,22 +114,20 @@ public final class CityPlan {
         var vertical = new TreeMap<Long, int[]>();
         var horizontal = new TreeMap<Long, int[]>();
         for (var unit : units) {
-            for (var c : unit.cells) {
-                if (c.level() != 0) continue; // prototype commits L0 only; higher levels are deferred
-                int z0 = grid.north(c), z1 = grid.south(c), x0 = grid.west(c), x1 = grid.east(c);
-                collect(vertical, c.lowLineX(), z0, z1);
-                collect(vertical, c.highLineX(), z0, z1);
-                collect(horizontal, c.lowLineZ(), x0, x1);
-                collect(horizontal, c.highLineZ(), x0, x1);
-            }
+            // Only a unit's own boundary lines exist in the network. A promoted L1's boundary is
+            // its 4x4 lattice rectangle: the three interior lines (the old L0 walls and the old
+            // middle road) are gone from the derivation.
+            var c = unit.cell;
+            int z0 = grid.north(c), z1 = grid.south(c), x0 = grid.west(c), x1 = grid.east(c);
+            collect(vertical, c.lowLineX(), z0, z1);
+            collect(vertical, c.highLineX(), z0, z1);
+            collect(horizontal, c.lowLineZ(), x0, x1);
+            collect(horizontal, c.highLineZ(), x0, x1);
         }
-        // A line that is a high-level boundary inside the developed region extends its span to
-        // the full development extent on that line; this keeps the corridor continuous (a level-3
-        // line running along a row of cells must not stop where one unit ends and the next starts).
         var out = new ArrayList<Street>();
         for (var e : vertical.entrySet()) out.add(build(true, e.getKey(), e.getValue()[0], e.getValue()[1]));
         for (var e : horizontal.entrySet()) out.add(build(false, e.getKey(), e.getValue()[0], e.getValue()[1]));
-        out.sort(java.util.Comparator.comparingLong(Street::id));
+        out.sort(Comparator.comparingLong(Street::id));
         var byId = new HashMap<Long, Street>();
         for (var s : out) byId.put(s.id(), s);
         cachedStreets = List.copyOf(out);
@@ -138,105 +166,16 @@ public final class CityPlan {
     public Street streetOn(boolean vertical, long line) { ensureDerived(); return cachedById.get(streetId(vertical, line)); }
 
     /**
-     * The reserved corridor of one wall of a cell, clipped to the cell's own span: west or east
-     * (vertical) or north or south (horizontal). Its inner edge lies exactly at the clear area.
+     * The reserved corridor of one wall of a cell, clipped to the cell's own span: west/east
+     * (vertical) or north/south (horizontal). Its inner edge lies at the clear area.
      */
     public SpatialIndex.Rect wallCorridor(HierarchicalGrid.Cell cell, boolean vertical, boolean low) {
         long line = vertical ? (low ? cell.lowLineX() : cell.highLineX()) : (low ? cell.lowLineZ() : cell.highLineZ());
-        int width = config.roadSpec().reserved(HierarchicalGrid.roadLevel(line));
-        int before = (width - 1) / 2;
-        if (vertical) return new SpatialIndex.Rect(grid.lineX(line) - before, grid.north(cell), width, cell.size());
-        return new SpatialIndex.Rect(grid.west(cell), grid.lineZ(line) - before, cell.size(), width);
+        if (vertical) return grid.verticalCorridor(line, grid.north(cell), grid.south(cell));
+        return grid.horizontalCorridor(line, grid.west(cell), grid.east(cell));
     }
 
-    // ------------------------------------------------------------------------------------------
-    // Commit
-    // ------------------------------------------------------------------------------------------
-
-    /** A parcel to commit with its unit: rectangle, frontage side, street and frontage length. */
-    public record ParcelDraft(SpatialIndex.Rect rect, Parcel.Side frontage, long roadId, int frontageLength) {}
-
-    /**
-     * Atomically commits one developed unit. Callers must have accepted the candidate already;
-     * validity guards are repeated here. Returns the inserted unit or throws (without mutating
-     * anything) when a guard fails.
-     */
-    public PlanningUnit commit(HierarchicalGrid.Cell cell, Zone zone, List<ParcelDraft> drafts) {
-        Objects.requireNonNull(cell);
-        Objects.requireNonNull(zone);
-        if (zone == Zone.UNZONED) throw new IllegalArgumentException("developed unit needs a zone");
-        if (occupied(cell)) throw new IllegalArgumentException("cell already developed: " + cell);
-        long unitId = nextUnitId;
-        var unit = new Unit(unitId, zone, unitBaseCells(cell));
-        long pid = nextParcelId;
-        for (var d : drafts) {
-            if (d.rect() == null || d.frontage() == null || d.frontageLength() < 1)
-                throw new IllegalArgumentException("invalid parcel draft");
-            unit.parcels.add(new Parcel(pid++, unitId, zone, d.rect(), d.frontage(), d.roadId(), d.frontageLength()));
-        }
-        units.add(unit);
-        nextUnitId++;
-        nextParcelId = pid;
-        revision++;
-        cachedStreets = null;
-        return new PlanningUnit(unitId, zone, unit.cells, List.copyOf(unit.parcels));
-    }
-
-    /** The base (L0) cells covered by a cell of any level: 1 cell at L0, 4 at L1, 16 at L2. */
-    private static List<HierarchicalGrid.Cell> unitBaseCells(HierarchicalGrid.Cell cell) {
-        var out = new ArrayList<HierarchicalGrid.Cell>();
-        int span = 1 << cell.level();
-        for (int dj = 0; dj < span; dj++) for (int di = 0; di < span; di++) out.add(new HierarchicalGrid.Cell(0, cell.i() * span + di, cell.j() * span + dj));
-        return List.copyOf(out);
-    }
-
-    /** Load-time restore of a committed unit without re-validation; ids are taken as given. */
-    public void restoreUnit(long unitId, Zone zone, List<HierarchicalGrid.Cell> cells, List<Parcel> unitParcels) {
-        var unit = new Unit(unitId, zone, cells);
-        unit.parcels.addAll(unitParcels);
-        units.add(unit);
-        nextUnitId = Math.max(nextUnitId, unitId + 1);
-        for (var p : unitParcels) nextParcelId = Math.max(nextParcelId, p.id() + 1);
-        revision++;
-        cachedStreets = null;
-    }
-
-    // ------------------------------------------------------------------------------------------
-    // Geometry queries
-    // ------------------------------------------------------------------------------------------
-
-    public SpatialIndex.Rect clearArea(HierarchicalGrid.Cell cell) { return grid.clearArea(cell); }
-
-    /** Whether any committed unit covers the given base cell. */
-    public boolean baseOccupied(HierarchicalGrid.Cell base) {
-        for (var u : units) for (var c : u.cells) if (c.equals(base)) return true;
-        return false;
-    }
-
-    /** Whether any committed unit covers or overlaps {@code cell} at any level. */
-    public boolean occupied(HierarchicalGrid.Cell cell) {
-        for (var u : units) for (var c : u.cells) {
-            if (c.equals(cell)) return true;
-        }
-        return false;
-    }
-
-    /** The street on a given side of a cell, or null when that boundary is not yet in the network. */
-    public Street streetForSide(HierarchicalGrid.Cell cell, Parcel.Side side) {
-        return switch (side) {
-            case WEST -> streetOn(true, cell.lowLineX());
-            case EAST -> streetOn(true, cell.highLineX());
-            case NORTH -> streetOn(false, cell.lowLineZ());
-            case SOUTH -> streetOn(false, cell.highLineZ());
-        };
-    }
-
-    /**
-     * The street of a wall of a cell, available even before the cell is committed: the boundary
-     * line's level is a pure function of its index, so a candidate cell can generate its parcels
-     * against the very street the commit will create. This is a read-only projection and adds
-     * nothing to the committed network.
-     */
+    /** The street of a wall of a cell, available even before the cell is committed (read-only projection). */
     public Street projectedStreet(HierarchicalGrid.Cell cell, Parcel.Side side) {
         long line = switch (side) {
             case WEST -> cell.lowLineX();
@@ -247,6 +186,164 @@ public final class CityPlan {
         boolean vertical = side == Parcel.Side.WEST || side == Parcel.Side.EAST;
         return build(vertical, line, vertical ? grid.north(cell) : grid.west(cell), vertical ? grid.south(cell) : grid.east(cell));
     }
+
+    // ------------------------------------------------------------------------------------------
+    // Commit
+    // ------------------------------------------------------------------------------------------
+
+    /** A parcel to commit with its unit: rectangle, frontage side, street and frontage length. */
+    public record ParcelDraft(SpatialIndex.Rect rect, Parcel.Side frontage, long roadId, int frontageLength) {}
+
+    /**
+     * Atomically commits one developed unit of any level. Callers must have accepted the
+     * candidate already; the decisive guards are repeated here. Returns the inserted unit or
+     * throws without mutating anything when a guard fails.
+     */
+    public PlanningUnit commit(HierarchicalGrid.Cell cell, Zone zone, List<ParcelDraft> drafts) {
+        return commit(cell, zone, drafts, false);
+    }
+
+    PlanningUnit commit(HierarchicalGrid.Cell cell, Zone zone, List<ParcelDraft> drafts, boolean rebuilt) {
+        Objects.requireNonNull(cell);
+        Objects.requireNonNull(zone);
+        if (zone == Zone.UNZONED) throw new IllegalArgumentException("developed unit needs a zone");
+        if (occupied(cell)) throw new IllegalArgumentException("cell already developed: " + cell);
+        long unitId = nextUnitId;
+        var unit = new Unit(unitId, zone, cell, rebuilt);
+        long pid = nextParcelId;
+        for (var d : drafts) {
+            if (d.rect() == null || d.frontage() == null || d.frontageLength() < 1)
+                throw new IllegalArgumentException("invalid parcel draft");
+            var parcel = new Parcel(pid++, unitId, zone, d.rect(), d.frontage(), d.roadId(), d.frontageLength());
+            unit.parcels.add(parcel);
+            parcelById.put(parcel.id(), parcel);
+        }
+        units.add(unit);
+        nextUnitId++;
+        nextParcelId = pid;
+        revision++;
+        cachedStreets = null;
+        return view(unit);
+    }
+
+    /**
+     * Attaches freshly generated parcels to an existing unit (a promoted unit starts with none).
+     * Returns the created parcels. Parcel ids continue from the global sequence.
+     */
+    public List<Parcel> attachParcels(long unitId, List<ParcelDraft> drafts) {
+        Unit unit = null;
+        for (var u : units) if (u.id == unitId) { unit = u; break; }
+        if (unit == null) throw new IllegalArgumentException("unknown unit " + unitId);
+        var out = new ArrayList<Parcel>(drafts.size());
+        for (var d : drafts) {
+            var p = new Parcel(nextParcelId++, unitId, unit.zone, d.rect(), d.frontage(), d.roadId(), d.frontageLength());
+            unit.parcels.add(p);
+            parcelById.put(p.id(), p);
+            out.add(p);
+        }
+        revision++;
+        cachedStreets = null;
+        return List.copyOf(out);
+    }
+
+    /**
+     * Drops all parcels from a unit (used while cascading promotions: intermediate parents only
+     * exist to be promoted further, and their parcels would block the parent promotion check).
+     */
+    void discardParcelsOf(long unitId) {
+        for (var u : units) if (u.id == unitId) {
+            for (var p : u.parcels) parcelById.remove(p.id());
+            u.parcels.clear();
+            revision++;
+            cachedStreets = null;
+            return;
+        }
+    }
+
+    /** Load-time restore without re-validation; ids are taken as given. */
+    public void restoreUnit(long unitId, Zone zone, HierarchicalGrid.Cell cell, List<Parcel> unitParcels, boolean rebuilt) {
+        var unit = new Unit(unitId, zone, cell, rebuilt);
+        unit.parcels.addAll(unitParcels);
+        units.add(unit);
+        for (var p : unitParcels) parcelById.put(p.id(), p);
+        nextUnitId = Math.max(nextUnitId, unitId + 1);
+        for (var p : unitParcels) nextParcelId = Math.max(nextParcelId, p.id() + 1);
+        revision++;
+        cachedStreets = null;
+    }
+
+    /** Remove a unit (used only by promotion, which replaces its children atomically). */
+    Unit removeUnit(long unitId) {
+        for (int i = 0; i < units.size(); i++) if (units.get(i).id == unitId) {
+            return units.remove(i);
+        }
+        return null;
+    }
+
+    /** Re-add a previously removed unit (promotion rollback path). */
+    void addBack(Unit unit) {
+        units.add(unit);
+        units.sort(Comparator.comparingLong(u -> u.id));
+    }
+
+    void bumpRevision() { revision++; cachedStreets = null; }
+
+    /**
+     * Atomic promotion swap: removes the four child units and inserts one parent unit in their
+     * place. The caller (Promotion) has validated all preconditions. Parent parcels start empty;
+     * the settlement engine regenerates them for the parent's clear area.
+     */
+    long promoteChildren(List<PlanningUnit> childUnits, HierarchicalGrid.Cell parent, Zone zone) {
+        for (var cu : childUnits) {
+            var removed = removeUnit(cu.id());
+            if (removed == null) throw new IllegalStateException("promotion child vanished: " + cu.id());
+            for (var p : removed.parcels) parcelById.remove(p.id());
+        }
+        long unitId = nextUnitId++;
+        var unit = new Unit(unitId, zone, parent, true);
+        units.add(unit);
+        revision++;
+        cachedStreets = null;
+        return unitId;
+    }
+
+    /** A snapshot handle so Promotion can perform an atomic multi-unit swap. */
+    List<Unit> rawUnits() { return units; }
+    long nextUnitId() { return nextUnitId; }
+    long nextParcelId() { return nextParcelId; }
+    void restoreCounters(long nextUnit, long nextParcel) { this.nextUnitId = nextUnit; this.nextParcelId = nextParcel; }
+
+    // ------------------------------------------------------------------------------------------
+    // Geometry queries
+    // ------------------------------------------------------------------------------------------
+
+    public SpatialIndex.Rect clearArea(HierarchicalGrid.Cell cell) { return grid.clearArea(cell); }
+
+    /** Whether any committed unit covers the given base cell. */
+    public boolean baseOccupied(HierarchicalGrid.Cell base) {
+        for (var u : units) for (var c : baseCells(u.cell)) if (c.equals(base)) return true;
+        return false;
+    }
+
+    /** Whether any committed unit covers or overlaps {@code cell} at any level. */
+    public boolean occupied(HierarchicalGrid.Cell cell) {
+        for (var u : units) {
+            var c = u.cell;
+            if (c.level() == cell.level()) {
+                if (c.equals(cell)) return true;
+            } else if (c.level() < cell.level()) {
+                // committed unit is finer: it occupies `cell` iff it lies inside it
+                if (c.upTo(cell.level()).equals(cell)) return true;
+            } else {
+                // committed unit is coarser: it occupies `cell` iff cell lies inside it
+                if (cell.upTo(c.level()).equals(c)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** The street on a given side of a cell, or null when that boundary is not yet in the network. */
+    public Street streetForSide(HierarchicalGrid.Cell cell, Parcel.Side side) { return projectedStreet(cell, side); }
 
     /** Shared boundary length (blocks) between a rectangle and a street's reserved corridor. */
     public static int contact(Street street, SpatialIndex.Rect rect) {
@@ -260,19 +357,5 @@ public final class CityPlan {
 
     private static int overlap(int aLo, int aHi, int bLo, int bHi) {
         return Math.max(0, Math.min(aHi, bHi) - Math.max(aLo, bLo) + 1);
-    }
-
-    /** The street on the chosen wall of a cell (same as {@link #streetForSide}). */
-    public Street streetOnSide(HierarchicalGrid.Cell cell, Parcel.Side side) { return streetForSide(cell, side); }
-
-    /** The street on the chosen wall of a cell, if the cell's boundary line is part of the
-     * committed network. */
-    public Street streetOnSideLegacy(HierarchicalGrid.Cell cell, Parcel.Side side) {
-        return switch (side) {
-            case WEST -> streetOn(true, cell.lowLineX());
-            case EAST -> streetOn(true, cell.highLineX());
-            case NORTH -> streetOn(false, cell.lowLineZ());
-            case SOUTH -> streetOn(false, cell.highLineZ());
-        };
     }
 }

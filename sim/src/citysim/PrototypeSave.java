@@ -37,8 +37,9 @@ public final class PrototypeSave {
             for (var u : units) {
                 out.writeLong(u.id());
                 out.writeUTF(u.zone().name());
-                out.writeInt(u.cells().size());
-                for (var c : u.cells()) { out.writeInt(c.level()); out.writeInt(c.i()); out.writeInt(c.j()); }
+                out.writeInt(1); // one own-level cell per unit; base coverage is derived from its level
+                out.writeInt(u.cell().level()); out.writeInt(u.cell().i()); out.writeInt(u.cell().j());
+                out.writeBoolean(u.rebuilt());
                 out.writeInt(u.parcels().size());
                 for (var p : u.parcels()) {
                     out.writeLong(p.id());
@@ -68,6 +69,7 @@ public final class PrototypeSave {
                 int cellCount = in.readInt();
                 var cells = new ArrayList<HierarchicalGrid.Cell>(cellCount);
                 for (int k = 0; k < cellCount; k++) cells.add(new HierarchicalGrid.Cell(in.readInt(), in.readInt(), in.readInt()));
+                boolean rebuilt = in.readBoolean();
                 int parcelCount = in.readInt();
                 var parcels = new ArrayList<Parcel>(parcelCount);
                 for (int i = 0; i < parcelCount; i++) {
@@ -78,7 +80,7 @@ public final class PrototypeSave {
                     int length = in.readInt();
                     parcels.add(new Parcel(pid, id, zone, rect, side, road, length));
                 }
-                plan.restoreUnit(id, zone, cells, parcels);
+                plan.restoreUnit(id, zone, cells.get(0), parcels, rebuilt);
             }
             return plan;
         }
