@@ -52,7 +52,9 @@ public final class HierarchyMultiScaleTest {
         check(cells >= target, "city " + side + "x" + side + " reached " + cells + " base cells (target " + target + ") in " + cycles + " cycles, " + ms + " ms");
         // representative units/parcels
         long parcels = e.plan().parcels().size();
-        check(parcels >= cells / 2, "parcels created for the city: " + parcels);
+        // Since A.2, narrow slivers are adopted as OPEN_SPACE (kept in the footprint, no parcel),
+        // so only the remaining units carry parcels: require at least one parcel per three cells.
+        check(parcels >= cells / 3, "parcels created for the city: " + parcels + " (cells=" + cells + ", openSpace=" + e.stats().openSpaceCommitted + ")");
         // Determinism: a second identical run produces the same cells.
         var e2 = new SettlementEngine(flat(1600), new SettlementEngine.Territory(), SettlementEngine.Rules.defaults());
         while (e2.plan().committedCells().size() < target && cycles-- > 0) e2.cycle();

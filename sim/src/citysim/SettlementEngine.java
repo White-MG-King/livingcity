@@ -79,6 +79,7 @@ public final class SettlementEngine {
         public long matchSuccess;
         public long matchFailure;
         public long coarseDevelopments;
+        public long openSpaceCommitted;
     }
 
     private final TerrainMap terrain;
@@ -88,6 +89,9 @@ public final class SettlementEngine {
     private final Promotion promotion;
     private final Stats stats = new Stats();
 
+    /** Player-protected (or otherwise blocked) base cells: candidates here are refused, never committed. */
+    private final java.util.HashSet<HierarchicalGrid.Cell> blocked = new java.util.HashSet<>();
+
     private long terrainEpoch = 1, ownershipEpoch = 1, rulesEpoch = 1;
     private final Map<String, Memory> memory = new LinkedHashMap<>();
 
@@ -95,6 +99,11 @@ public final class SettlementEngine {
 
     /** The building demand currently driving the planner, or null for default growth. */
     private Demand demand;
+
+    /** Marks a base cell as protected (player structure, landmark); no development may touch it. */
+    public void block(HierarchicalGrid.Cell base) { blocked.add(base); }
+
+    public java.util.Set<HierarchicalGrid.Cell> blockedCells() { return java.util.Set.copyOf(blocked); }
 
     public SettlementEngine(TerrainMap terrain, Territory territory, Rules rules) {
         this.terrain = Objects.requireNonNull(terrain);
@@ -116,48 +125,62 @@ public final class SettlementEngine {
     public void terrainChanged(int x, int z) { terrainEpoch++; }
     public void ownershipChanged() { ownershipEpoch++; }
     public void rulesChanged() { rulesEpoch++; }
-
     // ------------------------------------------------------------------------------------------
-    // Frontier
+    // Frontier (Stage A.2: connected, scored, promotion-aware)
     // ------------------------------------------------------------------------------------------
-
-    /** A frontier candidate: an undeveloped L0 cell adjacent to committed development. */
-    public record Candidate(HierarchicalGrid.Cell cell, int sharedEdges, int ring) {}
 
     /**
-     * Frontier derived on demand from committed base cells (a promoted unit's whole base square is
-     * occupied). Undeveloped four-neighbours of committed cells, ordered inner ring first, then
-     * most shared edges, then coordinates. Before the first commit the administrative cell (0,0)
-     * is the candidate.
+     * A frontier candidate: an undeveloped L0 cell sharing an edge with committed development.
      *
-     * <p>When every adjacent cell is unusable (the wide-road "narrow residual slivers" of the
-     * lattice), the frontier reaches one ring further, up to {@link #MAX_REACH} rings, so a city
-     * does not stop merely because its border cells are too thin to build on. The reach is
-     * bounded and deterministic.
+     * @param cell        the candidate cell
+     * @param sharedEdges how many of its 4 sides touch committed base cells
+     * @param ring        ring it came from (1 = side-adjacent; larger only for bounded skip over
+     *                    permanently unusable sliver rows)
+     * @param score       shape/promotion score (higher first)
+     */
+    public record Candidate(HierarchicalGrid.Cell cell, int sharedEdges, int ring, double score) {}
+
+    /**
+     * The connected frontier: undeveloped L0 cells that share a side with a committed base cell
+     * (so development can only proceed from the city's effective boundary outward — no jumping
+     * over usable land). Candidates are ordered by a light score:
+     * <ul>
+     *   <li>shared edges (adjacency to the city);</li>
+     *   <li>completing a nearly-full 2×2 promotion window (promotion-guided growth);</li>
+     *   <li>being inside the city's bounding rectangle and filling a gap (shape quality);</li>
+     *   <li>lower squared distance to the administrative origin;</li>
+     *   <li>deterministic coordinates as tie-break.</li>
+     * </ul>
      */
     public List<Candidate> frontier() { return frontier(1); }
 
     /**
-     * Frontier at exactly {@code ring} (1 = side-adjacent; ring 2 = cells at Chebyshev distance 2
-     * from the occupied set, etc.). Ordering is by shared edges, then coordinates.
+     * Frontier at exactly {@code ring} (1 = side-adjacent; ring 2+ = Chebyshev distance from the
+     * occupied set, used only when the immediate ring consists solely of cells that can never
+     * hold a parcel — the wide-road slivers — so that such slivers never stop a city).
      */
     public List<Candidate> frontier(int ring) {
-        var occupied = new java.util.HashSet<HierarchicalGrid.Cell>();
-        for (var u : plan.units()) for (var c : CityPlan.baseCells(u.cell())) occupied.add(c);
-        if (occupied.isEmpty()) return ring == 1 ? List.of(new Candidate(new HierarchicalGrid.Cell(0, 0, 0), 0, 0)) : List.of();
-        var reached = new java.util.HashSet<HierarchicalGrid.Cell>(occupied);
-        var current = new ArrayList<HierarchicalGrid.Cell>(occupied);
+        var occupied = occupiedBase();
+        if (occupied.isEmpty()) return ring == 1 ? List.of(new Candidate(new HierarchicalGrid.Cell(0, 0, 0), 0, 0, 0)) : List.of();
         var out = new ArrayList<Candidate>();
-        for (int r = 1; r <= ring; r++) {
-            var next = new ArrayList<HierarchicalGrid.Cell>();
-            for (var c : current) {
-                for (var n : HierarchicalGrid.neighbors(c)) {
+        if (ring == 1) {
+            var seen = new java.util.HashSet<HierarchicalGrid.Cell>();
+            for (var c : occupied) for (var n : HierarchicalGrid.neighbors(c)) {
+                if (occupied.contains(n) || blocked.contains(n) || !seen.add(n)) continue;
+                out.add(score(occupied, n, 1));
+            }
+        } else {
+            var reached = new java.util.HashSet<HierarchicalGrid.Cell>(occupied);
+            var current = new ArrayList<HierarchicalGrid.Cell>(occupied);
+            for (int r = 1; r <= ring; r++) {
+                var next = new ArrayList<HierarchicalGrid.Cell>();
+                for (var c : current) for (var n : HierarchicalGrid.neighbors(c)) {
                     if (!reached.add(n)) continue;
                     next.add(n);
-                    if (r == ring && !occupied.contains(n)) out.add(candidateAt(n, occupied));
+                    if (r == ring && !occupied.contains(n) && !blocked.contains(n)) out.add(score(occupied, n, ring));
                 }
+                current = next;
             }
-            current = next;
         }
         out.sort(ORDER);
         return List.copyOf(out);
@@ -165,25 +188,70 @@ public final class SettlementEngine {
 
     /** Undeveloped cells further out are only offered when the immediate ring is unusable. */
     public static final int MAX_REACH = 4;
-    private static final Comparator<Candidate> ORDER = Comparator.comparingInt(Candidate::ring)
+
+    private static final Comparator<Candidate> ORDER = Comparator.comparingDouble(Candidate::score).reversed()
+            .thenComparingInt(Candidate::ring)
             .thenComparing(Comparator.comparingInt(Candidate::sharedEdges).reversed())
             .thenComparingInt(c -> c.cell().i()).thenComparingInt(c -> c.cell().j());
 
-    private static Candidate candidateAt(HierarchicalGrid.Cell n, java.util.Set<HierarchicalGrid.Cell> occupied) {
+    private java.util.HashSet<HierarchicalGrid.Cell> occupiedBase() {
+        if (occupiedCache != null && occupiedCacheRevision == plan.revision()) return occupiedCache;
+        var occupied = new java.util.HashSet<HierarchicalGrid.Cell>();
+        int mi = Integer.MAX_VALUE, ma = Integer.MIN_VALUE, mj = Integer.MAX_VALUE, mJ = Integer.MIN_VALUE;
+        for (var u : plan.units()) for (var c : CityPlan.baseCells(u.cell())) {
+            occupied.add(c);
+            mi = Math.min(mi, c.i()); ma = Math.max(ma, c.i()); mj = Math.min(mj, c.j()); mJ = Math.max(mJ, c.j());
+        }
+        occupiedCache = occupied; occupiedCacheRevision = plan.revision();
+        bboxMinI = mi; bboxMaxI = ma; bboxMinJ = mj; bboxMaxJ = mJ;
+        return occupied;
+    }
+
+    private java.util.HashSet<HierarchicalGrid.Cell> occupiedCache;
+    private long occupiedCacheRevision = -1;
+    private int bboxMinI, bboxMaxI, bboxMinJ, bboxMaxJ;
+
+    /**
+     * Light scoring function of one frontier candidate (higher is better):
+     * <pre>
+     *   score = 4*sharedEdges + 3*completesWindow + 2*insideBoundingBox + 1*gapFill - 0.25*distance
+     * </pre>
+     * Completing a window means the cell is one of the missing children of a 2×2 window that
+     * already has 2–3 committed children. "Inside bounding box" and "gap fill" reward turning the
+     * footprint into a fuller rectangle (reducing perimeter). Terrain suitability is applied in
+     * evaluation (rejecting or deferring); this score only orders viable candidates.
+     */
+    private Candidate score(java.util.Set<HierarchicalGrid.Cell> occupied, HierarchicalGrid.Cell n, int ring) {
         int shared = 0;
         for (var m : HierarchicalGrid.neighbors(n)) if (occupied.contains(m)) shared++;
-        return new Candidate(n, shared, Math.max(Math.abs(n.i()), Math.abs(n.j())));
+        // promotion window completion
+        var parent = n.upTo(1);
+        int inWindow = 0;
+        for (var k : parent.children()) if (occupied.contains(k)) inWindow++;
+        double completes = (inWindow >= 2 && inWindow <= 3) ? 1 : 0;
+        // bounding box of occupied set (cached by occupiedBase())
+        int minI = bboxMinI, maxI = bboxMaxI, minJ = bboxMinJ, maxJ = bboxMaxJ;
+        int inside = (n.i() >= minI && n.i() <= maxI && n.j() >= minJ && n.j() <= maxJ) ? 1 : 0;
+        // gap fill: a cell inside the bounding box that rests in a concavity (both opposite sides occupied)
+        int gap = 0;
+        if (inside == 1) {
+            boolean ns = occupied.contains(new HierarchicalGrid.Cell(0, n.i(), n.j() - 1)) && occupied.contains(new HierarchicalGrid.Cell(0, n.i(), n.j() + 1));
+            boolean ew = occupied.contains(new HierarchicalGrid.Cell(0, n.i() - 1, n.j())) && occupied.contains(new HierarchicalGrid.Cell(0, n.i() + 1, n.j()));
+            if (ns || ew) gap = 1;
+        }
+        double dist = Math.sqrt((double) n.i() * n.i() + (double) n.j() * n.j());
+        double s = 4.0 * shared + 3.0 * completes + 2.0 * inside + 1.0 * gap - 0.25 * dist - 0.5 * (ring - 1);
+        return new Candidate(n, shared, ring, s);
     }
 
     /**
      * Frontier at a chosen level: undeveloped cells of {@code level} that touch committed
-     * development (any of the cell's base cells is adjacent to an occupied base cell). Used after
+     * development (any of the cell's base cells is adjacent to an occupied base cell). Used when
      * the L0 frontier is exhausted, so a city that has promoted can keep expanding at coarser
      * scale rather than stopping at the L0 cap.
      */
     public List<Candidate> frontierAt(int level) {
-        var occupied = new java.util.HashSet<HierarchicalGrid.Cell>();
-        for (var u : plan.units()) for (var c : CityPlan.baseCells(u.cell())) occupied.add(c);
+        var occupied = occupiedBase();
         if (occupied.isEmpty()) return List.of();
         var seen = new java.util.HashSet<HierarchicalGrid.Cell>();
         var out = new ArrayList<Candidate>();
@@ -192,16 +260,15 @@ public final class SettlementEngine {
                 if (occupied.contains(n)) continue;
                 var cell = n.upTo(level);
                 if (plan.occupied(cell) || !seen.add(cell)) continue;
-                // must not contain any committed base cell
                 boolean free = true;
-                for (var b : CityPlan.baseCells(cell)) if (occupied.contains(b)) { free = false; break; }
+                for (var b : CityPlan.baseCells(cell)) if (occupied.contains(b) || blocked.contains(b)) { free = false; break; }
                 if (!free) continue;
                 int shared = 0;
                 for (var b : CityPlan.baseCells(cell)) for (var m : HierarchicalGrid.neighbors(b)) if (occupied.contains(m)) shared++;
-                out.add(new Candidate(cell, shared, Math.max(Math.abs(cell.i()), Math.abs(cell.j()))));
+                out.add(new Candidate(cell, shared, 1, shared));
             }
         }
-        out.sort(Comparator.comparingInt(Candidate::ring).thenComparing(Comparator.comparingInt(Candidate::sharedEdges).reversed())
+        out.sort(Comparator.comparingInt(Candidate::sharedEdges).reversed()
                 .thenComparingInt(c -> c.cell().i()).thenComparingInt(c -> c.cell().j()));
         return List.copyOf(out);
     }
@@ -211,34 +278,63 @@ public final class SettlementEngine {
     // ------------------------------------------------------------------------------------------
 
     /**
-     * Runs one planning cycle: settle a frontier candidate (L0 first, then coarser frontier
-     * cells when L0 is exhausted), or promote blocks of committed units and expand at their
-     * scale. Returns the unit committed (new or promoted), or null when nothing could be done.
+     * Runs one planning cycle. Returns the unit committed (new, open-space sliver, or promoted),
+     * or null when nothing could be done.
      */
     public PlanningUnit cycle() {
-        // 1. Ordinary growth over the L0 frontier. Ring 1 first; when every adjacent cell is an
-        //    unusable sliver, reach further out in bounded rings (never whole-city search).
-        for (int reach = 1; reach <= MAX_REACH; reach++) {
-            boolean any = false;
-            for (var candidate : frontier(reach)) {
-                stats.candidateEvaluations++;
-                var verdict = evaluate(candidate.cell(), demand);
-                if (verdict == null) continue;
-                var unit = plan.commit(candidate.cell(), verdict.zone, verdict.drafts);
+        // 1. Connected frontier: ring 1 only — side-adjacent to committed development.
+        var ring1 = frontier(1);
+        for (var candidate : ring1) {
+            stats.candidateEvaluations++;
+            var verdict = evaluate(candidate.cell(), demand);
+            if (verdict == null) continue;
+            var unit = plan.commit(candidate.cell(), verdict.zone, verdict.drafts);
+            stats.accepted++;
+            stats.commits++;
+            stats.parcelsCreated += verdict.drafts.size();
+            rejectedStaleCleanup(unit);
+            return unit;
+        }
+        // 2. No ring-1 cell could take a parcel. If the ring-1 frontier is all permanently
+        //    unusable slivers (clear area cannot hold any parcel), adopt them as OPEN_SPACE so the
+        //    city's footprint stays continuous, then ring 1 opens again beyond them.
+        if (!ring1.isEmpty() && allUnusable(ring1)) {
+            for (var sliver : ring1) {
+                // Only geometric slivers (clear area too small for any parcel) may be adopted as
+                // open space; terrain-invalid cells (cliff/water) are never "adopted".
+                if (parcelFits(sliver.cell())) continue;
+                if (!sliverClearance(sliver.cell())) continue;
+                var unit = plan.commit(sliver.cell(), Zone.OPEN_SPACE, List.of());
+                stats.openSpaceCommitted++;
                 stats.accepted++;
                 stats.commits++;
-                stats.parcelsCreated += verdict.drafts.size();
                 rejectedStaleCleanup(unit);
                 return unit;
             }
-            // If ring 1 produced candidates but none was accepted, try the next ring.
         }
-        // 2. Frontier exhausted at L0: try promotions for a demand.
+        // 3. Ring-1 cells exist but none accepted (terrain/protection/pending). Only if ring-1
+        //    contains no cell that could ever hold a parcel may we reach further out (bounded).
+        if (ring1.isEmpty() || allUnusable(ring1)) {
+            for (int reach = 2; reach <= MAX_REACH; reach++) {
+                for (var candidate : frontier(reach)) {
+                    stats.candidateEvaluations++;
+                    var verdict = evaluate(candidate.cell(), demand);
+                    if (verdict == null) continue;
+                    var unit = plan.commit(candidate.cell(), verdict.zone, verdict.drafts);
+                    stats.accepted++;
+                    stats.commits++;
+                    stats.parcelsCreated += verdict.drafts.size();
+                    rejectedStaleCleanup(unit);
+                    return unit;
+                }
+            }
+        }
+        // 4. Promotion for a demand.
         if (demand != null) {
             var promoted = promoteForDemand(demand);
             if (promoted != null) return promoted;
         }
-        // 3. Expand at coarser level: cells larger than L0 adjacent to committed development.
+        // 5. Expand at coarser level when L0 can no longer be developed.
         for (int level = 1; level <= HierarchicalGrid.MAX_LEVEL; level++) {
             for (var candidate : frontierAt(level)) {
                 stats.candidateEvaluations++;
@@ -254,6 +350,68 @@ public final class SettlementEngine {
             }
         }
         return null;
+    }
+
+    /** True when every candidate's clear area is too small to hold the configured parcel spec. */
+    /**
+     * True when no candidate could ever be developed: either its clear area is too small for any
+     * parcel, or its terrain is confirmed unsuitable (water/lava/steep). Missing observations are
+     * treated as "potentially usable" (deferrable) so pending data never triggers a jump or an
+     * open-space adoption.
+     */
+    private boolean allUnusable(List<Candidate> candidates) {
+        for (var c : candidates) if (parcelUsable(c.cell())) return false;
+        return true;
+    }
+
+    /** A candidate can hold a parcel now: clear area fits the spec and terrain is buildable. */
+    private boolean parcelUsable(HierarchicalGrid.Cell cell) {
+        if (!parcelFits(cell)) return false;
+        var clear = plan.clearArea(cell);
+        int lim = rules.foundation().maxLocalSlope();
+        for (int z = clear.z(); z <= clear.maxZ(); z++) for (int x = clear.x(); x <= clear.maxX(); x++) {
+            var s = terrain.at(x, z);
+            if (s == null) return true; // unknown: defer, do not treat as unusable
+            if (s.surface() != TerrainSample.Surface.DRY) return false;
+            var w = terrain.at(x - 1, z); if (w != null && w.y() != null && Math.abs(s.y() - w.y()) > lim) return false;
+            var n = terrain.at(x, z - 1); if (n != null && n.y() != null && Math.abs(s.y() - n.y()) > lim) return false;
+        }
+        return true;
+    }
+
+    private boolean parcelFits(HierarchicalGrid.Cell cell) {
+        if (!plan.grid().hasClearArea(cell)) return false;
+        var clear = plan.clearArea(cell);
+        var spec = rules.parcels();
+        // A parcel could also face any side; check the clear rectangle against the spec.
+        return clear.width() >= spec.frontage() && clear.depth() >= spec.depth();
+    }
+
+    /** Terrain must be fully observed, dry and within slope limits before a sliver can become open space. */
+    private boolean sliverClearance(HierarchicalGrid.Cell cell) {
+        var grid = grid();
+        if (!grid.hasClearArea(cell)) {
+            // No buildable land at all (the cell is entirely road corridor). Adopting it claims
+            // nothing buildable, but the cell must still lie on sane terrain: check its rectangle.
+            int lim = rules.foundation().maxLocalSlope();
+            int x0 = grid.west(cell), z0 = grid.north(cell), side = cell.size();
+            for (int z = z0; z < z0 + side; z++) for (int x = x0; x < x0 + side; x++) {
+                var s = terrain.at(x, z);
+                if (s == null || s.surface() != TerrainSample.Surface.DRY || s.y() == null) return false;
+                var w = terrain.at(x - 1, z); if (w != null && w.y() != null && Math.abs(s.y() - w.y()) > lim) return false;
+                var n = terrain.at(x, z - 1); if (n != null && n.y() != null && Math.abs(s.y() - n.y()) > lim) return false;
+            }
+            return true;
+        }
+        var clear = plan.clearArea(cell);
+        int lim = rules.foundation().maxLocalSlope();
+        for (int z = clear.z(); z <= clear.maxZ(); z++) for (int x = clear.x(); x <= clear.maxX(); x++) {
+            var s = terrain.at(x, z);
+            if (s == null || s.surface() != TerrainSample.Surface.DRY || s.y() == null) return false;
+            var w = terrain.at(x - 1, z); if (w != null && w.y() != null && Math.abs(s.y() - w.y()) > lim) return false;
+            var n = terrain.at(x, z - 1); if (n != null && n.y() != null && Math.abs(s.y() - n.y()) > lim) return false;
+        }
+        return true;
     }
 
     /** Drops remembered verdicts for cells that have since been committed. */
@@ -432,12 +590,16 @@ public final class SettlementEngine {
         }
         var clear = plan.clearArea(cell);
         if (!grid().hasClearArea(cell) || clear.width() <= 0 || clear.depth() <= 0) { defer(cell, "街区净空为零", false); return null; }
+        // Player-protected / blocked cells: a candidate touching any of them is refused.
+        if (!blocked.isEmpty()) {
+            for (var b : CityPlan.baseCells(cell)) if (blocked.contains(b)) { defer(cell, "候选范围含玩家保护区", false); return null; }
+        }
         int minChunkX = Math.floorDiv(grid().west(cell), 16), maxChunkX = Math.floorDiv(grid().east(cell), 16);
         int minChunkZ = Math.floorDiv(grid().north(cell), 16), maxChunkZ = Math.floorDiv(grid().south(cell), 16);
         for (int cz = minChunkZ; cz <= maxChunkZ; cz++) for (int cx = minChunkX; cx <= maxChunkX; cx++) {
             if (territory.ownedByOther(cx, cz, 1)) { defer(cell, "候选范围进入其他城市领地", false); return null; }
         }
-        if (plan.occupied(cell)) { defer(cell, "街区已存在", false); return null; }
+        if (cell.level() == 0 ? occupiedBase().contains(cell) : plan.occupied(cell)) { defer(cell, "街区已存在", false); return null; }
         // terrain: missing defers only this candidate; confirmed bad rejects it.
         long missing = 0; long water = 0; long lava = 0;
         for (int z = clear.z(); z <= clear.maxZ(); z++) for (int x = clear.x(); x <= clear.maxX(); x++) {
@@ -453,8 +615,12 @@ public final class SettlementEngine {
         int maxLocalSlope = rules.foundation().maxLocalSlope();
         for (int z = clear.z(); z <= clear.maxZ(); z++) for (int x = clear.x(); x <= clear.maxX(); x++) {
             int y = terrain.at(x, z).y();
-            if (x > clear.x() && Math.abs(y - terrain.at(x - 1, z).y()) > maxLocalSlope) { defer(cell, "局部坡度过陡", false); return null; }
-            if (z > clear.z() && Math.abs(y - terrain.at(x, z - 1).y()) > maxLocalSlope) { defer(cell, "局部坡度过陡", false); return null; }
+            // Compare with the west/north neighbour even when that column lies just outside the
+            // clear area: a cliff face at the clear boundary must reject the candidate.
+            var w = terrain.at(x - 1, z);
+            if (w != null && w.y() != null && Math.abs(y - w.y()) > maxLocalSlope) { defer(cell, "局部坡度过陡", false); return null; }
+            var n = terrain.at(x, z - 1);
+            if (n != null && n.y() != null && Math.abs(y - n.y()) > maxLocalSlope) { defer(cell, "局部坡度过陡", false); return null; }
         }
         Zone zone = demand != null && demand.zone() != null ? demand.zone() : Zone.RESIDENTIAL;
         List<CityPlan.ParcelDraft> chosen = null;

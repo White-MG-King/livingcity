@@ -115,12 +115,10 @@ import java.util.Set;
             if (materialisation.isBuilt(CityPlan.streetId(line.vertical, line.line))) return Status.NOT_MATERIALISATION_ELIGIBLE;
         }
         // 5. parent's outer lines connected to the committed network
-        var have = new HashSet<Long>();
-        for (var s : plan.streets()) have.add(s.id());
         long[] vLines = {parent.lowLineX(), parent.highLineX()};
         long[] hLines = {parent.lowLineZ(), parent.highLineZ()};
-        for (long l : vLines) if (!have.contains(CityPlan.streetId(true, l))) return Status.DISCONNECTED;
-        for (long l : hLines) if (!have.contains(CityPlan.streetId(false, l))) return Status.DISCONNECTED;
+        for (long l : vLines) if (plan.streetOn(true, l) == null) return Status.DISCONNECTED;
+        for (long l : hLines) if (plan.streetOn(false, l) == null) return Status.DISCONNECTED;
         return Status.PROMOTED;
     }
 
@@ -170,10 +168,11 @@ import java.util.Set;
      * (it may still exist on either side of the block, serving neighbours that were not promoted).
      */
     public static boolean interiorCancelled(CityPlan plan, HierarchicalGrid.Cell parent, InteriorLine line) {
-        var street = plan.streetOn(line.vertical(), line.line());
-        if (street == null) return true;
         int from = line.vertical() ? plan.grid().north(parent) : plan.grid().west(parent);
         int to = line.vertical() ? plan.grid().south(parent) : plan.grid().east(parent);
-        return street.to() <= from || street.from() >= to;
+        for (var street : plan.streetsOn(line.vertical(), line.line())) {
+            if (street.to() > from && street.from() < to) return false;
+        }
+        return true;
     }
 }

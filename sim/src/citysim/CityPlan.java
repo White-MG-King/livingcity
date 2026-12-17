@@ -111,12 +111,13 @@ public final class CityPlan {
 
     private void ensureDerived() {
         if (cachedStreets != null && cachedRevision == revision) return;
-        var vertical = new TreeMap<Long, int[]>();
-        var horizontal = new TreeMap<Long, int[]>();
+        // Collect wall intervals per line from every unit's own boundary lines only. Intervals
+        // are merged only when they overlap or touch: a promoted parent's interior cancels the
+        // line there, so the street on that line is split into separate segments on either side
+        // (a line may have several segments with a gap in the middle).
+        var vertical = new TreeMap<Long, java.util.List<int[]>>();
+        var horizontal = new TreeMap<Long, java.util.List<int[]>>();
         for (var unit : units) {
-            // Only a unit's own boundary lines exist in the network. A promoted L1's boundary is
-            // its 4x4 lattice rectangle: the three interior lines (the old L0 walls and the old
-            // middle road) are gone from the derivation.
             var c = unit.cell;
             int z0 = grid.north(c), z1 = grid.south(c), x0 = grid.west(c), x1 = grid.east(c);
             collect(vertical, c.lowLineX(), z0, z1);
@@ -125,8 +126,8 @@ public final class CityPlan {
             collect(horizontal, c.highLineZ(), x0, x1);
         }
         var out = new ArrayList<Street>();
-        for (var e : vertical.entrySet()) out.add(build(true, e.getKey(), e.getValue()[0], e.getValue()[1]));
-        for (var e : horizontal.entrySet()) out.add(build(false, e.getKey(), e.getValue()[0], e.getValue()[1]));
+        for (var e : vertical.entrySet()) for (var seg : merge(e.getValue())) out.add(build(true, e.getKey(), seg[0], seg[1], seg[2]));
+        for (var e : horizontal.entrySet()) for (var seg : merge(e.getValue())) out.add(build(false, e.getKey(), seg[0], seg[1], seg[2]));
         out.sort(Comparator.comparingLong(Street::id));
         var byId = new HashMap<Long, Street>();
         for (var s : out) byId.put(s.id(), s);
@@ -135,24 +136,37 @@ public final class CityPlan {
         cachedRevision = revision;
     }
 
-    private static void collect(Map<Long, int[]> into, long line, int lo, int hi) {
-        var span = into.get(line);
-        if (span == null) into.put(line, new int[]{lo, hi});
-        else { span[0] = Math.min(span[0], lo); span[1] = Math.max(span[1], hi); }
+    private static void collect(Map<Long, java.util.List<int[]>> into, long line, int lo, int hi) {
+        into.computeIfAbsent(line, k -> new ArrayList<>()).add(new int[]{lo, hi});
     }
 
-    private Street build(boolean vertical, long line, int from, int to) {
+    /** Merges overlapping/touching intervals and returns {from, to, index} rows in ascending order. */
+    private static java.util.List<int[]> merge(java.util.List<int[]> input) {
+        input.sort(Comparator.comparingInt(a -> a[0]));
+        var out = new ArrayList<int[]>();
+        int lo = input.get(0)[0], hi = input.get(0)[1];
+        for (int i = 1; i < input.size(); i++) {
+            int[] s = input.get(i);
+            if (s[0] <= hi) hi = Math.max(hi, s[1]);
+            else { out.add(new int[]{lo, hi, out.size()}); lo = s[0]; hi = s[1]; }
+        }
+        out.add(new int[]{lo, hi, out.size()});
+        return out;
+    }
+
+    private Street build(boolean vertical, long line, int from, int to, int index) {
         int level = HierarchicalGrid.roadLevel(line);
         int reserved = config.roadSpec().reserved(level), built = config.roadSpec().built(level);
         int before = (reserved - 1) / 2, bBefore = (built - 1) / 2;
+        long id = index == 0 ? streetId(vertical, line) : streetId(vertical, line) + ((long) index << 48);
         if (vertical) {
             int x = grid.lineX(line);
-            return new Street(streetId(true, line), true, line, level, from, to,
+            return new Street(id, true, line, level, from, to,
                     new SpatialIndex.Rect(x - before, from, reserved, to - from),
                     new SpatialIndex.Rect(x - bBefore, from, built, to - from), reserved, built);
         }
         int z = grid.lineZ(line);
-        return new Street(streetId(false, line), false, line, level, from, to,
+        return new Street(id, false, line, level, from, to,
                 new SpatialIndex.Rect(from, z - before, to - from, reserved),
                 new SpatialIndex.Rect(from, z - bBefore, to - from, built), reserved, built);
     }
@@ -163,7 +177,20 @@ public final class CityPlan {
     /** The street network implied by committed development; derived, never stored. */
     public List<Street> streets() { ensureDerived(); return cachedStreets; }
 
-    public Street streetOn(boolean vertical, long line) { ensureDerived(); return cachedById.get(streetId(vertical, line)); }
+    /** The first (lowest-coordinate) segment on a line, or null when the line has no street. */
+    public Street streetOn(boolean vertical, long line) {
+        ensureDerived();
+        for (var s : cachedStreets) if (s.vertical() == vertical && s.line() == line) return s;
+        return null;
+    }
+
+    /** All street segments on a line, in ascending span order. */
+    public List<Street> streetsOn(boolean vertical, long line) {
+        ensureDerived();
+        var out = new ArrayList<Street>();
+        for (var s : cachedStreets) if (s.vertical() == vertical && s.line() == line) out.add(s);
+        return List.copyOf(out);
+    }
 
     /**
      * The reserved corridor of one wall of a cell, clipped to the cell's own span: west/east
@@ -184,7 +211,7 @@ public final class CityPlan {
             case SOUTH -> cell.highLineZ();
         };
         boolean vertical = side == Parcel.Side.WEST || side == Parcel.Side.EAST;
-        return build(vertical, line, vertical ? grid.north(cell) : grid.west(cell), vertical ? grid.south(cell) : grid.east(cell));
+        return build(vertical, line, vertical ? grid.north(cell) : grid.west(cell), vertical ? grid.south(cell) : grid.east(cell), 0);
     }
 
     // ------------------------------------------------------------------------------------------

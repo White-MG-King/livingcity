@@ -13,7 +13,9 @@ public enum Zone {
     RESIDENTIAL(DevelopmentPolicy.Zone.RESIDENTIAL, "居住"),
     COMMERCIAL(DevelopmentPolicy.Zone.COMMERCIAL, "商业"),
     PRODUCTION(DevelopmentPolicy.Zone.PRODUCTION, "生产"),
-    CIVIC(DevelopmentPolicy.Zone.CIVIC, "市政");
+    CIVIC(DevelopmentPolicy.Zone.CIVIC, "市政"),
+    /** 窄边角地：不作为建筑地块使用，但可纳入城市空间（绿地、隔离带、预留）。 */
+    OPEN_SPACE(DevelopmentPolicy.Zone.RESERVE, "开放空间");
 
     private final DevelopmentPolicy.Zone internal;
     private final String label;
