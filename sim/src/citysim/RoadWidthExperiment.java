@@ -57,6 +57,14 @@ public final class RoadWidthExperiment {
         // by the prototype cycle in the same way: commit candidates through the engine.
         // SettlementEngine does not accept a custom config, so the width experiment drives a
         // CityPlan with the scenario's RoadSpec and the same deterministic frontier policy.
+        var p = planFor(s, targetCells);
+        return audit(s.id(), p.plan, p.rules, p.terrain, p.ms);
+    }
+
+    public record Built(CityPlan plan, SettlementEngine.Rules rules, TerrainMap terrain, long ms) {}
+
+    /** Builds the scenario's plan with the prototype frontier policy; used by the fit probe. */
+    public static Built planFor(Scenario s, int targetCells) {
         var terrain = TerrainMap.infiniteFlat(64);
         var cfg = new SpatialConfig(0, 0, 0, SpatialConfig.Strategy.ORTHOGONAL, HierarchicalGrid.BASE,
                 SpatialConfig.GENERATOR_VERSION, new SpatialConfig.RoadSpec(s.reserved(), s.built()));
@@ -84,7 +92,7 @@ public final class RoadWidthExperiment {
             if (!committed) break;
         }
         long ms = (System.nanoTime() - t0) / 1_000_000;
-        return audit(s.id(), plan, rules, terrain, ms);
+        return new Built(plan, rules, terrain, ms);
     }
 
     private record Candidate(HierarchicalGrid.Cell cell, double score) {}

@@ -92,10 +92,17 @@ public final class SettlementEngine {
     /** Player-protected (or otherwise blocked) base cells: candidates here are refused, never committed. */
     private final java.util.HashSet<HierarchicalGrid.Cell> blocked = new java.util.HashSet<>();
 
-    private long terrainEpoch = 1, ownershipEpoch = 1, rulesEpoch = 1;
+    /**
+     * Optional formal spatial index queried for {@link SpatialIndex.Role#PLAYER_PROTECTED} claims
+     * (Stage A.3 A3-7). {@code null} means the legacy {@link #block} set only. Any claim whose
+     * rectangular footprint (in world blocks) intersects a candidate's footprint refuses it.
+     */
+    private SpatialIndex spatialIndex;
+
+    private long terrainEpoch = 1, ownershipEpoch = 1, rulesEpoch = 1, protectionEpoch = 1;
     private final Map<String, Memory> memory = new LinkedHashMap<>();
 
-    private record Memory(long terrainEpoch, long ownershipEpoch, long rulesEpoch, String reason, boolean deferrable) {}
+    private record Memory(long terrainEpoch, long ownershipEpoch, long rulesEpoch, long protectionEpoch, String reason, boolean deferrable) {}
 
     /** The building demand currently driving the planner, or null for default growth. */
     private Demand demand;
@@ -105,15 +112,34 @@ public final class SettlementEngine {
 
     public java.util.Set<HierarchicalGrid.Cell> blockedCells() { return java.util.Set.copyOf(blocked); }
 
+    /** Attaches (or detaches with null) a formal spatial index consulted for player protection. */
+    public void protectionIndex(SpatialIndex index) { this.spatialIndex = index; protectionEpoch++; }
+
+    public SpatialIndex protectionIndex() { return spatialIndex; }
+
+    /** Call after the index's PROTECTED claims changed (no per-claim version in SpatialIndex). */
+    public void protectionChanged() { protectionEpoch++; memory.clear(); }
+
     public SettlementEngine(TerrainMap terrain, Territory territory, Rules rules) {
+        this(terrain, territory, rules, SpatialConfig.founding(0, 0, 0));
+    }
+
+    /**
+     * Engine with an explicit spatial configuration (e.g. a non-default {@code RoadSpec} for
+     * the A.3 width experiments). All other behaviour is identical to the default constructor.
+     */
+    public SettlementEngine(TerrainMap terrain, Territory territory, Rules rules, SpatialConfig config) {
         this.terrain = Objects.requireNonNull(terrain);
         this.territory = Objects.requireNonNull(territory);
         this.rules = Objects.requireNonNull(rules);
-        this.plan = new CityPlan(SpatialConfig.founding(0, 0, 0));
+        this.plan = new CityPlan(Objects.requireNonNull(config));
         this.promotion = new Promotion(new Promotion.Materialisation());
     }
 
     public CityPlan plan() { return plan; }
+
+    /** Builds a plan with an explicit RoadSpec without constructing an engine (experiments). */
+    public static CityPlan planWith(SpatialConfig config) { return new CityPlan(config); }
     public Rules rules() { return rules; }
     public Territory territory() { return territory; }
     public TerrainMap terrain() { return terrain; }
@@ -161,12 +187,18 @@ public final class SettlementEngine {
      */
     public List<Candidate> frontier(int ring) {
         var occupied = occupiedBase();
-        if (occupied.isEmpty()) return ring == 1 ? List.of(new Candidate(new HierarchicalGrid.Cell(0, 0, 0), 0, 0, 0)) : List.of();
+        var origin = new HierarchicalGrid.Cell(0, 0, 0);
+        if (occupied.isEmpty()) {
+            if (ring != 1) return List.of();
+            if (protectedByIndex(origin)) return frontier(ring, origin); // search outward from the blocked origin
+            return List.of(new Candidate(origin, 0, 0, 0));
+        }
         var out = new ArrayList<Candidate>();
         if (ring == 1) {
             var seen = new java.util.HashSet<HierarchicalGrid.Cell>();
             for (var c : occupied) for (var n : HierarchicalGrid.neighbors(c)) {
-                if (occupied.contains(n) || blocked.contains(n) || !seen.add(n)) continue;
+                if (occupied.contains(n) || !seen.add(n)) continue;
+                if (blocked.contains(n) || protectedByIndex(n)) continue;
                 out.add(score(occupied, n, 1));
             }
         } else {
@@ -177,7 +209,35 @@ public final class SettlementEngine {
                 for (var c : current) for (var n : HierarchicalGrid.neighbors(c)) {
                     if (!reached.add(n)) continue;
                     next.add(n);
-                    if (r == ring && !occupied.contains(n) && !blocked.contains(n)) out.add(score(occupied, n, ring));
+                    if (r == ring && !occupied.contains(n) && !blocked.contains(n) && !protectedByIndex(n)) out.add(score(occupied, n, ring));
+                }
+                current = next;
+            }
+        }
+        out.sort(ORDER);
+        return List.copyOf(out);
+    }
+
+    /**
+     * Ring frontier starting from a protected origin (only when the origin cannot be developed
+     * because a PLAYER_PROTECTED claim covers it): the ring cells around the origin are offered
+     * as normal when they are not themselves protected.
+     */
+    private List<Candidate> frontier(int ring, HierarchicalGrid.Cell seed) {
+        var out = new ArrayList<Candidate>();
+        var occupied = new java.util.HashSet<HierarchicalGrid.Cell>();
+        occupied.add(seed);
+        if (ring == 1) {
+            for (var n : HierarchicalGrid.neighbors(seed)) if (!protectedByIndex(n) && !blocked.contains(n)) out.add(score(occupied, n, 1));
+        } else {
+            var reached = new java.util.HashSet<HierarchicalGrid.Cell>(occupied);
+            var current = new ArrayList<HierarchicalGrid.Cell>(occupied);
+            for (int r = 1; r <= ring; r++) {
+                var next = new ArrayList<HierarchicalGrid.Cell>();
+                for (var c : current) for (var n : HierarchicalGrid.neighbors(c)) {
+                    if (!reached.add(n)) continue;
+                    next.add(n);
+                    if (r == ring && !protectedByIndex(n) && !blocked.contains(n)) out.add(score(occupied, n, ring));
                 }
                 current = next;
             }
@@ -262,6 +322,7 @@ public final class SettlementEngine {
                 if (plan.occupied(cell) || !seen.add(cell)) continue;
                 boolean free = true;
                 for (var b : CityPlan.baseCells(cell)) if (occupied.contains(b) || blocked.contains(b)) { free = false; break; }
+                if (free && protectedByIndex(cell)) continue;
                 if (!free) continue;
                 int shared = 0;
                 for (var b : CityPlan.baseCells(cell)) for (var m : HierarchicalGrid.neighbors(b)) if (occupied.contains(m)) shared++;
@@ -380,7 +441,7 @@ public final class SettlementEngine {
     }
 
     private boolean parcelFits(HierarchicalGrid.Cell cell) {
-        if (!plan.grid().hasClearArea(cell)) return false;
+        if (!plan.hasClearArea(cell)) return false;
         var clear = plan.clearArea(cell);
         var spec = rules.parcels();
         // A parcel could also face any side; check the clear rectangle against the spec.
@@ -390,7 +451,7 @@ public final class SettlementEngine {
     /** Terrain must be fully observed, dry and within slope limits before a sliver can become open space. */
     private boolean sliverClearance(HierarchicalGrid.Cell cell) {
         var grid = grid();
-        if (!grid.hasClearArea(cell)) {
+        if (!plan.hasClearArea(cell)) {
             // No buildable land at all (the cell is entirely road corridor). Adopting it claims
             // nothing buildable, but the cell must still lie on sane terrain: check its rectangle.
             int lim = rules.foundation().maxLocalSlope();
@@ -549,7 +610,7 @@ public final class SettlementEngine {
 
     private boolean demandFitsCell(HierarchicalGrid.Cell cell, Demand demand) {
         var clear = plan.clearArea(cell);
-        if (!grid().hasClearArea(cell)) return false;
+        if (!plan.hasClearArea(cell)) return false;
         // Required net footprint is the demand; the parcel generator adds setbacks separately.
         return clear.width() >= demand.width() && clear.depth() >= demand.depth();
     }
@@ -583,17 +644,19 @@ public final class SettlementEngine {
         String key = key(cell);
         var remembered = memory.get(key);
         if (remembered != null) {
-            boolean sameWorld = remembered.rulesEpoch == rulesEpoch && remembered.ownershipEpoch == ownershipEpoch;
+            boolean sameWorld = remembered.rulesEpoch == rulesEpoch && remembered.ownershipEpoch == ownershipEpoch
+                    && remembered.protectionEpoch == protectionEpoch;
             if (!remembered.deferrable && sameWorld) { stats.memoryHits++; stats.rejected++; return null; }
             if (remembered.deferrable && sameWorld && remembered.terrainEpoch == terrainEpoch) { stats.memoryHits++; stats.deferred++; return null; }
             memory.remove(key);
         }
         var clear = plan.clearArea(cell);
-        if (!grid().hasClearArea(cell) || clear.width() <= 0 || clear.depth() <= 0) { defer(cell, "街区净空为零", false); return null; }
+        if (!plan.hasClearArea(cell) || clear.width() <= 0 || clear.depth() <= 0) { defer(cell, "街区净空为零", false); return null; }
         // Player-protected / blocked cells: a candidate touching any of them is refused.
         if (!blocked.isEmpty()) {
             for (var b : CityPlan.baseCells(cell)) if (blocked.contains(b)) { defer(cell, "候选范围含玩家保护区", false); return null; }
         }
+        if (protectedByIndex(cell)) { defer(cell, "候选范围含玩家保护区", false); return null; }
         int minChunkX = Math.floorDiv(grid().west(cell), 16), maxChunkX = Math.floorDiv(grid().east(cell), 16);
         int minChunkZ = Math.floorDiv(grid().north(cell), 16), maxChunkZ = Math.floorDiv(grid().south(cell), 16);
         for (int cz = minChunkZ; cz <= maxChunkZ; cz++) for (int cx = minChunkX; cx <= maxChunkX; cx++) {
@@ -654,6 +717,19 @@ public final class SettlementEngine {
 
     private HierarchicalGrid grid() { return plan.grid(); }
 
+    /**
+     * True when the formal spatial index holds a PLAYER_PROTECTED claim whose footprint overlaps
+     * the candidate cell's rectangle (in world blocks). Query uses the SpatialIndex Rect API on a
+     * 16-block bucket grid; the planner still discovers protected cells via its own logic.
+     */
+    private boolean protectedByIndex(HierarchicalGrid.Cell cell) {
+        if (spatialIndex == null) return false;
+        var g = grid();
+        var rect = new SpatialIndex.Rect(g.west(cell), g.north(cell), cell.size(), cell.size());
+        for (var hit : spatialIndex.query(rect)) if (hit.claim().role() == SpatialIndex.Role.PLAYER_PROTECTED) return true;
+        return false;
+    }
+
     /** Road elevation: terrain at the centre of the clear area, fallback 64. */
     private int roadElevation(HierarchicalGrid.Cell cell) {
         var c = plan.clearArea(cell);
@@ -663,7 +739,7 @@ public final class SettlementEngine {
     }
 
     private void defer(HierarchicalGrid.Cell cell, String reason, boolean deferrable) {
-        memory.put(key(cell), new Memory(terrainEpoch, ownershipEpoch, rulesEpoch, reason, deferrable));
+        memory.put(key(cell), new Memory(terrainEpoch, ownershipEpoch, rulesEpoch, protectionEpoch, reason, deferrable));
         if (deferrable) stats.deferred++; else stats.rejected++;
     }
 
