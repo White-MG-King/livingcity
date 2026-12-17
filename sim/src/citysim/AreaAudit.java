@@ -131,10 +131,10 @@ public final class AreaAudit {
         var roads = new HashSet<String>();
         // 1. Union of the four wall corridors of this cell (reserved widths from the plan spec).
         var corridor = new SpatialIndex.Rect[4];
-        corridor[0] = grid.verticalCorridor(cell.lowLineX(), n0, s0);
-        corridor[1] = grid.verticalCorridor(cell.highLineX(), n0, s0);
-        corridor[2] = grid.horizontalCorridor(cell.lowLineZ(), w0, e0);
-        corridor[3] = grid.horizontalCorridor(cell.highLineZ(), w0, e0);
+        corridor[0] = plan.wallCorridor(cell, true, true);
+        corridor[1] = plan.wallCorridor(cell, true, false);
+        corridor[2] = plan.wallCorridor(cell, false, true);
+        corridor[3] = plan.wallCorridor(cell, false, false);
         int setback = rules.parcels().setback();
         var buckets = new EnumMap<Bucket, Long>(Bucket.class);
         for (var b : Bucket.values()) buckets.put(b, 0L);
@@ -142,10 +142,13 @@ public final class AreaAudit {
         var parcelRects = new ArrayList<SpatialIndex.Rect>();
         int parcelsArea = 0;
         boolean anyFoundationAccepted = false;
+        var parcelAccepted = new HashMap<SpatialIndex.Rect, Boolean>();
         for (var p : unit.parcels()) {
             parcelRects.add(p.rect());
             parcelsArea += p.area();
-            if (foundationAccepted(plan, rules, terrain, cell, p.rect())) anyFoundationAccepted = true;
+            boolean ok = foundationAccepted(plan, rules, terrain, cell, p.rect());
+            parcelAccepted.put(p.rect(), ok);
+            if (ok) anyFoundationAccepted = true;
         }
         int clearW = plan.clearArea(cell).width(), clearD = plan.clearArea(cell).depth();
         for (int z = n0; z < n0 + side; z++) {
@@ -177,7 +180,7 @@ public final class AreaAudit {
                     continue;
                 }
                 // 4. foundation refusal (whole envelope counted here, checked once per parcel)
-                if (!foundationAccepted(plan, rules, terrain, cell, parcel)) {
+                if (!parcelAccepted.getOrDefault(parcel, false)) {
                     buckets.put(Bucket.FOUNDATION_REJECTIONS, buckets.get(Bucket.FOUNDATION_REJECTIONS) + 1);
                     fRej++;
                     continue;

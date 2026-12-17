@@ -156,10 +156,22 @@ public final class HierarchicalGrid {
         return new SpatialIndex.Rect(lineX(line) - before, fromZ, width, toZ - fromZ);
     }
 
+    /** Vertical corridor with a caller-supplied reserved width (e.g. a non-default RoadSpec). */
+    public SpatialIndex.Rect verticalCorridor(long line, int fromZ, int toZ, int reservedWidth) {
+        int before = (reservedWidth - 1) / 2;
+        return new SpatialIndex.Rect(lineX(line) - before, fromZ, reservedWidth, toZ - fromZ);
+    }
+
     public SpatialIndex.Rect horizontalCorridor(long line, int fromX, int toX) {
         int width = reservedWidth(roadLevel(line));
         int before = (width - 1) / 2;
         return new SpatialIndex.Rect(fromX, lineZ(line) - before, toX - fromX, width);
+    }
+
+    /** Horizontal corridor with a caller-supplied reserved width (e.g. a non-default RoadSpec). */
+    public SpatialIndex.Rect horizontalCorridor(long line, int fromX, int toX, int reservedWidth) {
+        int before = (reservedWidth - 1) / 2;
+        return new SpatialIndex.Rect(fromX, lineZ(line) - before, toX - fromX, reservedWidth);
     }
 
     public List<Wall> walls(Cell c) {

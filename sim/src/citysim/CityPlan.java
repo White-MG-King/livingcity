@@ -156,6 +156,9 @@ public final class CityPlan {
 
     private Street build(boolean vertical, long line, int from, int to, int index) {
         int level = HierarchicalGrid.roadLevel(line);
+        // Street reserved corridor follows the plan's RoadSpec (experiment parameter); the
+        // built width is the era width of the level. The reserved corridor here is the street
+        // redline the parcel must face; the cell's clear area uses the same reserved widths.
         int reserved = config.roadSpec().reserved(level), built = config.roadSpec().built(level);
         int before = (reserved - 1) / 2, bBefore = (built - 1) / 2;
         long id = index == 0 ? streetId(vertical, line) : streetId(vertical, line) + ((long) index << 48);
@@ -198,11 +201,21 @@ public final class CityPlan {
      */
     public SpatialIndex.Rect wallCorridor(HierarchicalGrid.Cell cell, boolean vertical, boolean low) {
         long line = vertical ? (low ? cell.lowLineX() : cell.highLineX()) : (low ? cell.lowLineZ() : cell.highLineZ());
-        if (vertical) return grid.verticalCorridor(line, grid.north(cell), grid.south(cell));
-        return grid.horizontalCorridor(line, grid.west(cell), grid.east(cell));
+        int width = config.roadSpec().reserved(HierarchicalGrid.roadLevel(line));
+        return vertical ? grid.verticalCorridor(line, grid.north(cell), grid.south(cell), width)
+                : grid.horizontalCorridor(line, grid.west(cell), grid.east(cell), width);
     }
 
+    /** Reserved widths of a line's corridor, per the plan's own {@link SpatialConfig.RoadSpec}. */
+    public int reservedWidth(long line) { return config.roadSpec().reserved(HierarchicalGrid.roadLevel(line)); }
+
     /** The street of a wall of a cell, available even before the cell is committed (read-only projection). */
+    /**
+     * The street a candidate cell's wall would get if committed. Its reserved corridor uses this
+     * plan's {@code RoadSpec} (the same width as {@link #wallCorridor}), while the built width is
+     * the era width. Not dependent on {@link #streets()} because wall street segments are split
+     * where a promoted parent cancels a middle line.
+     */
     public Street projectedStreet(HierarchicalGrid.Cell cell, Parcel.Side side) {
         long line = switch (side) {
             case WEST -> cell.lowLineX();
@@ -211,7 +224,20 @@ public final class CityPlan {
             case SOUTH -> cell.highLineZ();
         };
         boolean vertical = side == Parcel.Side.WEST || side == Parcel.Side.EAST;
-        return build(vertical, line, vertical ? grid.north(cell) : grid.west(cell), vertical ? grid.south(cell) : grid.east(cell), 0);
+        int from = vertical ? grid.north(cell) : grid.west(cell), to = vertical ? grid.south(cell) : grid.east(cell);
+        int level = HierarchicalGrid.roadLevel(line);
+        int reserved = config.roadSpec().reserved(level), built = config.roadSpec().built(level);
+        int before = (reserved - 1) / 2, bBefore = (built - 1) / 2;
+        if (vertical) {
+            int x = grid.lineX(line);
+            return new Street(CityPlan.streetId(true, line), true, line, level, from, to,
+                    new SpatialIndex.Rect(x - before, from, reserved, to - from),
+                    new SpatialIndex.Rect(x - bBefore, from, built, to - from), reserved, built);
+        }
+        int z = grid.lineZ(line);
+        return new Street(CityPlan.streetId(false, line), false, line, level, from, to,
+                new SpatialIndex.Rect(from, z - before, to - from, reserved),
+                new SpatialIndex.Rect(from, z - bBefore, to - from, built), reserved, built);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -344,7 +370,28 @@ public final class CityPlan {
     // Geometry queries
     // ------------------------------------------------------------------------------------------
 
-    public SpatialIndex.Rect clearArea(HierarchicalGrid.Cell cell) { return grid.clearArea(cell); }
+    /**
+     * Clear buildable rectangle: strictly inside the four reserved wall corridors, with widths
+     * from this plan's own {@link SpatialConfig.RoadSpec} (so experiments can pass a custom
+     * spec). For the default spec this equals {@link HierarchicalGrid#clearArea}.
+     */
+    public SpatialIndex.Rect clearArea(HierarchicalGrid.Cell cell) {
+        var westC = wallCorridor(cell, true, true);
+        var eastC = wallCorridor(cell, true, false);
+        var northC = wallCorridor(cell, false, true);
+        var southC = wallCorridor(cell, false, false);
+        int x = westC.maxX() + 1, z = northC.maxZ() + 1;
+        int w = eastC.x() - x, d = southC.z() - z;
+        if (w < 1 || d < 1) return new SpatialIndex.Rect(x, z, 1, 1);
+        return new SpatialIndex.Rect(x, z, w, d);
+    }
+
+    /** True when the cell has any positive clear area at all under this plan's RoadSpec. */
+    public boolean hasClearArea(HierarchicalGrid.Cell cell) {
+        var westC = wallCorridor(cell, true, true);
+        var eastC = wallCorridor(cell, true, false);
+        return eastC.x() > westC.maxX() + 1 && wallCorridor(cell, false, false).z() > wallCorridor(cell, false, true).maxZ() + 1;
+    }
 
     /** Whether any committed unit covers the given base cell. */
     public boolean baseOccupied(HierarchicalGrid.Cell base) {
