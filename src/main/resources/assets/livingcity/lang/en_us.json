@@ -123,5 +123,7 @@
 	"screen.livingcity.inspector.building.HOUSE": "House",
 	"screen.livingcity.inspector.building.WELL": "Well",
 	"screen.livingcity.inspector.building.PLAZA": "Plaza",
-	"block.livingcity.warehouse": "City Warehouse"
+	"block.livingcity.warehouse": "City Warehouse",
+	"command.livingcity.city.map": "Open the live web map (single-player only) and print a clickable address",
+	"command.livingcity.city.nations": "List nations with their city and resident counts"
 }

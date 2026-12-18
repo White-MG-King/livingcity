@@ -123,5 +123,7 @@
 	"screen.livingcity.inspector.building.HOUSE": "住宅",
 	"screen.livingcity.inspector.building.WELL": "水井",
 	"screen.livingcity.inspector.building.PLAZA": "广场",
-	"block.livingcity.warehouse": "城市仓库"
+	"block.livingcity.warehouse": "城市仓库",
+	"command.livingcity.city.map": "打开实时网页地图（仅本机单人存档），并打印可点击地址",
+	"command.livingcity.city.nations": "列出各国城市与国民数量"
 }

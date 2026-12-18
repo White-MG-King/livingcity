@@ -1,9 +1,11 @@
 package com.livingcity.command;
 
+import com.livingcity.LivingCityMod;
 import com.livingcity.ai.HomeManager;
 import com.livingcity.block.LivingCityBlocks;
 import com.livingcity.data.CityData;
 import com.livingcity.data.CityRegistry;
+import com.livingcity.web.LiveCityMap;
 import com.livingcity.sensor.CitySensorBus;
 import com.livingcity.sensor.CitySimTicker;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -35,6 +37,7 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.GlobalPos;
 
+import java.net.URI;
 import java.util.Optional;
 import java.util.TreeSet;
 import java.util.UUID;
@@ -48,6 +51,8 @@ public final class CityCommand {
 			LiteralArgumentBuilder<ServerCommandSource> root = CommandManager.literal("city")
 					.requires(source -> source.hasPermissionLevel(2) && source.getWorld()==source.getServer().getOverworld())
 					.then(CommandManager.literal("list").executes(ctx -> list(ctx.getSource())))
+			.then(mapNode())
+			.then(nationsNode())
 					.then(NationCommand.node())
 					.then(CommandManager.literal("relocate").then(CommandManager.argument("cityId",IntegerArgumentType.integer(1))
 						.then(CommandManager.argument("pos",BlockPosArgumentType.blockPos()).executes(ctx -> relocate(ctx.getSource(),
@@ -142,6 +147,65 @@ public final class CityCommand {
 
 	private static CityData local(ServerCommandSource source) {
 		return CityRegistry.get(source.getServer()).at(BlockPos.ofFloored(source.getPosition()));
+	}
+
+	private static LiteralArgumentBuilder<ServerCommandSource> mapNode() {
+		return CommandManager.literal("map")
+				.executes(ctx -> openMap(ctx.getSource()))
+				.then(CommandManager.literal("url").executes(ctx -> mapUrl(ctx.getSource())));
+	}
+
+	private static LiteralArgumentBuilder<ServerCommandSource> nationsNode() {
+		return CommandManager.literal("nations").executes(ctx -> nations(ctx.getSource()));
+	}
+
+	/** Opens the live web map session for the local single-player host and prints its URL. */
+	private static int openMap(ServerCommandSource source) {
+		try {
+			var puri = mapUri(source);
+			var link = Text.literal(puri.toString()).styled(style -> style
+					.withClickEvent(new net.minecraft.text.ClickEvent(
+							net.minecraft.text.ClickEvent.Action.OPEN_URL, puri.toString()))
+					.withUnderline(true));
+			var message = Text.translatable("command.livingcity.city.map").append(Text.literal(" ")).append(link);
+			source.sendFeedback(() -> message, false);
+			return 1;
+		} catch (Exception e) {
+			LivingCityMod.LOGGER.warn("Could not open the live city map from /city map", e);
+			source.sendError(Text.translatable("message.livingcity.world_map.local_only"));
+			return 0;
+		}
+	}
+
+	private static int mapUrl(ServerCommandSource source) {
+		try {
+			var puri = mapUri(source);
+			source.sendFeedback(() -> Text.literal(puri.toString()), false);
+			return 1;
+		} catch (Exception e) {
+			source.sendError(Text.translatable("message.livingcity.world_map.local_only"));
+			return 0;
+		}
+	}
+
+	private static java.net.URI mapUri(ServerCommandSource source) throws Exception {
+		var player = source.getPlayer();
+		return LiveCityMap.open(source.getServer(), player.getUuid(), () -> false);
+	}
+
+	private static int nations(ServerCommandSource source) {
+		var registry = CityRegistry.get(source.getServer());
+		var list = registry.nations().summaries(registry);
+		if (list.isEmpty()) {
+			source.sendFeedback(() -> Text.literal("暂无已建国家的城市。"), false);
+			return 0;
+		}
+		for (var nation : list) {
+			source.sendFeedback(() -> Text.translatable("message.livingcity.nation.summary",
+					Text.translatable("message.livingcity.nation.named", nation.id(), nation.name()),
+					nation.id(), nation.cities(), nation.residents()), false);
+		}
+		return list.size();
 	}
 
 	private static int list(ServerCommandSource source) {
